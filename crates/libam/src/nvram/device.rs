@@ -5,11 +5,12 @@
 //! initialised, `-5` OS failure, `-6` short read, `-7` short write. The original opens the files with
 //! write-through and no buffering; here every write is followed by `sync_data`, which keeps the same durability.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use backend::Fs;
+use backend::fs::{FileAccess, FileDisposition, FileOpen, ShareMode};
 
 /// Alignment of both devices (`0x200`).
 pub const ALIGNMENT: u32 = 0x200;
@@ -45,7 +46,7 @@ impl DeviceFile {
     /// the file is opened read/write with share mode read|write and its size is forced to `size` (a short or new
     /// file is zero-extended, a longer one truncated). A directory at the path fails.
     pub fn open(host_fs: &dyn Fs, path: &Path, size: u32) -> io::Result<Self> {
-        if !path.exists() {
+        if host_fs.metadata(path).is_err() {
             if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
                 match fs::create_dir(parent) {
                     Ok(()) => {}
@@ -53,7 +54,15 @@ impl DeviceFile {
                     Err(error) => return Err(error),
                 }
             }
-            OpenOptions::new().read(true).write(true).create_new(true).open(path)?;
+            host_fs.open(
+                path,
+                FileOpen {
+                    access: FileAccess::ReadWrite,
+                    share: ShareMode::ALL,
+                    disposition: FileDisposition::CreateNew,
+                    write_through: false,
+                },
+            )?;
         }
         let file = host_fs.open_backup_file(path)?;
         if file.metadata()?.len() != u64::from(size) {

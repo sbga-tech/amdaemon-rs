@@ -1,5 +1,7 @@
 //! The 60-byte trace-log records and their text lines (`allnet.md` part 9 "Trace-log record serialisation", part 10
 //! section 4).
+//! Appended records leave `rn` zero; read-all assigns the circular slot number only in the report buffer.
+//! The message field is space-padded on the device, and its first 32 bytes are preserved in report traffic.
 
 use std::fmt::Write as _;
 
@@ -13,7 +15,7 @@ pub const ALIB_VERSION: u16 = 1314;
 /// One trace-log record.
 pub type Record = [u8; RECORD_LEN];
 
-/// Local date and time as the records store it (year relative to 2000).
+/// RTC-derived UTC calendar used by trace records (encoded year relative to 2000).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stamp {
     /// Year, 2000..=2099.
@@ -33,15 +35,7 @@ pub struct Stamp {
 impl Stamp {
     /// The 14-digit text `YYYYMMDDhhmmss`.
     pub fn digits(self) -> String {
-        format!(
-            "20{:02}{:02}{:02}{:02}{:02}{:02}",
-            self.year.saturating_sub(2000),
-            self.month,
-            self.day,
-            self.hour,
-            self.minute,
-            self.second
-        )
+        format!("{:04}{:02}{:02}{:02}{:02}{:02}", self.year, self.month, self.day, self.hour, self.minute, self.second)
     }
 
     fn write(self, record: &mut Record) {
@@ -135,10 +129,11 @@ pub fn play_record(
     record
 }
 
-/// A type-1 record carrying a report message of at most 32 characters (`0x1403EACA0`).
+/// A type-1 record with a 33-byte space-padded field, of which reports emit the first 32 bytes (`0x1403EACA0`).
 pub fn message_record(identity: &Identity, stamp: Stamp, synced: bool, message: &str) -> Record {
     let mut record = header(1, synced, stamp);
-    copy_text(&mut record[7..39], message);
+    record[7..40].fill(b' ');
+    copy_text(&mut record[7..39], message.split('\0').next().unwrap_or_default());
     record[40..48].copy_from_slice(&pack_id(&identity.keychip));
     record[48..50].copy_from_slice(&ALIB_VERSION.to_le_bytes());
     record
@@ -209,7 +204,7 @@ pub fn render(record: &Record, serial: u32) -> Option<String> {
             );
         }
         1 => {
-            let message: String = read_text(&record[7..39]).chars().take(32).collect();
+            let message: String = record[7..39].iter().map(|&byte| char::from(byte)).collect();
             let _ = write!(
                 line,
                 "tt=1&rn={rn}&sn={serial}&dt={dt}&ds={synced}&kn={}&alib={}&cs=0&me={message}",

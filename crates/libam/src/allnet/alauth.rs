@@ -1,10 +1,15 @@
 //! alAuth, the Auth 2.0 client (`spec/libam/allnet.md` part 6 sections 2 to 5): the single-instance state machine
 //! that sends `packet_data` to `at.auth.sys-all.net` twice and verifies the signed `auth_data` that comes back.
+//! Renewal and offline grace use calendar UTC; signature validity uses the TLS provider's independent clock.
+//! Packet replies require a nonempty bounded cookie; signed answers use the connected session's X.509 store.
+//! Pending transport operations leave the connect/send/receive substep unchanged; all backend I/O is off-frame.
 
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use openssl::x509::store::X509Store;
 
 use super::abex::lenient_base64;
 use super::exchange::{Exchange, Poll, Target, parse_http};
@@ -78,6 +83,7 @@ pub struct AlAuth {
     exchange: Option<Exchange>,
     raw: Vec<u8>,
     chain: Vec<Vec<u8>>,
+    store: Option<Arc<X509Store>>,
     pending_cookie: Option<String>,
 }
 
@@ -101,6 +107,7 @@ impl Default for AlAuth {
             exchange: None,
             raw: Vec::new(),
             chain: Vec::new(),
+            store: None,
             pending_cookie: None,
         }
     }
@@ -133,6 +140,8 @@ impl AlAuth {
             return Err(2);
         }
         self.exchange = None;
+        self.chain.clear();
+        self.store = None;
         self.state = State::Uninitialised;
         self.error = 0;
         self.limit_valid = false;
@@ -250,8 +259,15 @@ impl AlAuth {
             1 => self.substep = 2,
             2 => {
                 let request = self.request_bytes();
-                let target = Target { addr: self.server, port: 443, tls: true, server_name: NAME_PATTERN.to_owned() };
-                self.exchange = Some(Exchange::new(env.tls, target, request));
+                let target = Target {
+                    addr: self.server,
+                    port: 443,
+                    tls: true,
+                    server_name: NAME_PATTERN.to_owned(),
+                    ca: None,
+                    ocsp: true,
+                };
+                self.exchange = Some(Exchange::new(env.tls.open(), target, request));
                 self.substep = 3;
             }
             3..=5 => {
@@ -260,10 +276,11 @@ impl AlAuth {
                     self.substep = 7;
                     return;
                 };
-                match exchange.step() {
-                    Poll::Pending => self.substep += 1,
+                match exchange.step(env.tick) {
+                    Poll::Pending => {}
+                    Poll::Advanced => self.substep += 1,
                     Poll::Done(raw) => {
-                        self.chain = exchange.chain();
+                        (self.chain, self.store) = exchange.take_certificate_evidence();
                         self.raw = raw;
                         self.substep = 6;
                     }
@@ -296,6 +313,8 @@ impl AlAuth {
         if let Some(mut exchange) = self.exchange.take() {
             exchange.close();
         }
+        self.chain.clear();
+        self.store = None;
         if self.error != 0 {
             self.state = if self.error == 1 { State::Finished } else { State::Failed };
             self.tick = env.tick;
@@ -324,16 +343,14 @@ impl AlAuth {
             tracing::error!("allnet auth 2.0: the response is too large");
             return false;
         }
-        let cookie = answer.header("Set-Cookie").map(str::to_owned);
-        if cookie.as_ref().is_some_and(|c| c.len() >= 128) {
-            return false;
-        }
+        // The first native cookie is bounded as a C string; only packet answers require it.
+        let cookie = answer.header("Set-Cookie").map(|value| value.split('\0').next().unwrap_or_default());
         let Some((packet, auth)) = parse_response(&answer.body) else {
             tracing::error!("allnet auth 2.0: the response has no valid key");
             return false;
         };
         if auth.is_empty() {
-            let Some(cookie) = cookie else {
+            let Some(cookie) = cookie.filter(|value| !value.is_empty() && value.len() < 128) else {
                 tracing::error!("allnet auth 2.0: the response carries no session id");
                 return false;
             };
@@ -342,14 +359,16 @@ impl AlAuth {
                 tracing::error!("allnet auth 2.0: the packet data is invalid");
                 return false;
             }
-            self.pending_cookie = Some(cookie);
+            self.pending_cookie = Some(cookie.to_owned());
             self.data = decoded;
             self.kind = Kind::Packet;
             return true;
         }
         let der = lenient_base64(&auth);
-        let anchors = env.tls.trust_anchors();
-        let Some(content) = verify_auth_data(&der, &self.chain, anchors.as_deref(), env.now) else {
+        // Certificate validity uses the independent FILETIME-derived TLS clock, not calendar UTC reads.
+        let now = env.tls.verification_time().unix_seconds();
+        let Some(store) = self.store.as_deref() else { return false };
+        let Some(content) = verify_auth_data(&der, &self.chain, store, now) else {
             tracing::error!("allnet auth 2.0: the auth data failed verification");
             return false;
         };

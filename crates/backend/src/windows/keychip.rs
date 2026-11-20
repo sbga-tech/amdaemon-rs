@@ -6,6 +6,9 @@
 //! overlapped flag). What stays raw `windows-sys`, each in one `unsafe` block on buffers this module owns for the
 //! duration of the call: `DeviceIoControl` (overlapped) and the overlapped result and cancel calls (no crate wraps
 //! a driver request pipeline).
+//!
+//! The request supplies the initial output contents. Completion returns the whole retained buffer separately from
+//! the reported transfer count: fixed-width libam replies accept successful short transfers without clearing the tail.
 
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
@@ -20,7 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, FILE_SHARE_R
 use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 
 use super::registry::WindowsRegistry;
-use crate::keychip::{Failure, KeychipDriver, OpenError, Poll, Property, PropertyError, Request, SubmitError};
+use crate::keychip::{Failure, KeychipDriver, OpenError, Poll, Property, PropertyError, Reply, Request, SubmitError};
 use crate::{KeyMode, RegValue, RegistryError};
 
 /// The calling thread's last Win32 error, read straight after a failed call.
@@ -101,11 +104,8 @@ impl KeychipDriver for WindowsKeychip {
         let Some(device) = self.device.as_ref() else {
             return Err(SubmitError::Failed(6));
         };
-        let mut pending = Box::new(Pending {
-            overlapped: OVERLAPPED::default(),
-            input: request.input,
-            output: vec![0; request.output_len],
-        });
+        let mut pending =
+            Box::new(Pending { overlapped: OVERLAPPED::default(), input: request.input, output: request.output });
         let input = if pending.input.is_empty() { null() } else { pending.input.as_ptr().cast::<c_void>() };
         let output = if pending.output.is_empty() { null_mut() } else { pending.output.as_mut_ptr().cast::<c_void>() };
         // SAFETY: the buffers and the overlapped record live in the box stored in `self.pending` until the request
@@ -151,11 +151,10 @@ impl KeychipDriver for WindowsKeychip {
             self.pending = None;
             return Poll::Done(Err(Failure { last_error: error }));
         }
-        let Some(mut pending) = self.pending.take() else {
+        let Some(pending) = self.pending.take() else {
             return Poll::Done(Err(Failure { last_error: 0 }));
         };
-        pending.output.truncate(transferred as usize);
-        Poll::Done(Ok(std::mem::take(&mut pending.output)))
+        Poll::Done(Ok(Reply { output: pending.output, transferred: transferred as usize }))
     }
 
     /// One attempt under the named guard mutex of `core.md` B.4.5 (the key path without `\` followed by the value

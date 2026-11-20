@@ -126,9 +126,10 @@ pub struct Header {
 }
 
 impl Header {
-    /// Reads `cmd`, `len` and `status`; the other fields are not checked by the client (B.2).
+    /// Reads `cmd`, `len` and `status` from the first decrypted AES block, including an unknown reply whose
+    /// zero table size completes before the full 32-byte header arrives. Other fields are not checked (B.2).
     pub fn parse(frame: &[u8]) -> Option<Self> {
-        if frame.len() < HEADER_LEN {
+        if frame.len() < 16 {
             return None;
         }
         Some(Self {
@@ -153,6 +154,16 @@ pub fn build_frame(params: &DbParams, command: u16, status: u16, payload: &[u8])
     frame[16..20].copy_from_slice(&params.board_arg.to_le_bytes());
     frame[20..31].copy_from_slice(&params.serial);
     frame[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
+    frame
+}
+
+/// The identity-free goodbye (`0x14035EBD0`): only magic, version, command and length are populated.
+pub fn goodbye() -> [u8; HEADER_LEN] {
+    let mut frame = [0; HEADER_LEN];
+    frame[0..2].copy_from_slice(&MAGIC.to_le_bytes());
+    frame[2..4].copy_from_slice(&VERSION.to_le_bytes());
+    frame[4..6].copy_from_slice(&cmd::GOODBYE.to_le_bytes());
+    frame[6..8].copy_from_slice(&(HEADER_LEN as u16).to_le_bytes());
     frame
 }
 

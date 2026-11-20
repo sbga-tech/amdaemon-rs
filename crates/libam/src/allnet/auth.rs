@@ -1,7 +1,10 @@
 //! The alw authentication phases (`spec/libam/allnet.md` parts 3 and 4): network bring-up after the network
 //! module, the DNS service, the Auth 2.0 leg, the alAbEx launch, the response parse and the latched error codes.
 //! One phase handler runs per frame, then the alAbEx pump and the alAuth pump (part 2.5).
+//! App-status operation changes suspend rearming, not exchanges already in flight. A root fatal latch stops
+//! vendor callbacks only on subsequent frames; outer manager publication remains live.
 
+use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 
 use crate::allnet::{AuthLocation, TimeSlot};
@@ -12,13 +15,15 @@ use super::abex::{Mode, Notice, ServerTime, Session};
 use super::alauth::{self, AlAuth, Env, Kind, State};
 use super::billing::{AuthLink, BillingToAuth, Identity};
 use super::client::{Abex, Pump, stat};
+use super::netinfo::{NetClass, classify_address};
 use super::services::KeychipIdentity;
 use super::trace::{Trace, Tracer};
-use crate::clock::Clock;
 use crate::module::Cx;
-use crate::platform::keychip::Link;
+use crate::network::{AmNetwork, PropertyBuffer};
+use crate::platform::keychip::{KeychipError, Link};
 use crate::platform::rtc::{Rtc, RtcTime};
-use backend::Dns;
+use backend::Clock;
+use backend::dns::{DnsTickets, TicketResult};
 
 const NETWORK_TIMEOUT_MS: u64 = 120_000;
 const LOC_WAIT_MS: u64 = 20_000;
@@ -33,8 +38,16 @@ const JST_MINUTES: i32 = 540;
 pub enum Phase {
     /// Waits for the keychip identity.
     Setup,
-    /// Waits for the network module.
-    WaitNetwork,
+    /// 4: asynchronous eth0 link/property requests.
+    LinkUp,
+    /// 5: address validation and keychip-network classification.
+    IpAddress,
+    /// 6: waits at most 20 seconds for the default route to exist.
+    DefaultGateway,
+    /// 7: asynchronous ICMP traceroute to the default gateway.
+    Gateway,
+    /// 8: gateway back-off, beginning with the native 5 ms table entry.
+    GatewayRetryWait,
     /// 9: router discovery by the `.loc` names.
     DnsLan,
     /// 11: traceroute to the router.
@@ -59,6 +72,8 @@ pub enum Phase {
     AuthOk,
     /// 27: the WAN is unusable.
     Offline,
+    /// 28: the cabinet address or gateway configuration is unusable.
+    OfflineLan,
     /// 29.
     Fatal,
 }
@@ -71,8 +86,17 @@ pub struct Auth {
     entered: u64,
     allnet_type: u8,
     identity: Option<KeychipIdentity>,
-    local_ip: Ipv4Addr,
+    property: Option<PropertyBuffer>,
+    network_class: Option<NetClass>,
+    keychip_network: u32,
+    link_up: bool,
+    ip_obtained: bool,
+    gateway_retry: usize,
+    /// Suppresses power-on pumping while an unknown-hop retry revalidates line/DNS/auth inputs.
+    retracing: bool,
     tenpo: Option<Ipv4Addr>,
+    /// Title activation's unvalidated inet_addr result; never a .loc discovery result.
+    title_location_ip: Option<Ipv4Addr>,
     mobi: Option<Ipv4Addr>,
     bb: Option<Ipv4Addr>,
     dsl: Option<Ipv4Addr>,
@@ -98,8 +122,6 @@ pub struct Auth {
     text: Option<[u8; 1536]>,
     client_id: u32,
     wan_latched: bool,
-    date_synced: bool,
-    bias_minutes: i32,
     rtc: Rtc,
     generation: u32,
     restarted: bool,
@@ -111,11 +133,14 @@ pub struct Auth {
     dl_waiting: bool,
     /// `AW+426232`: `22` no order yet, `24` refused, `25` timed out, `26` answered.
     dl_result: u32,
-    /// `AW+5104`: the `uri=` text of the last answered download order; the original only serves it while
-    /// `AW+20 == 1 && AW+24 == 1`, which the failure paths clear.
-    dl_uri: Option<String>,
+    /// `AW+5104`: up to 257 raw non-NUL URI bytes; only served while the owning auth is valid.
+    dl_uri: Option<Vec<u8>>,
     /// `AW+426300`: the network-retry option (`alwSetOption` kind 0) is on; libam sets it for accounting mode 3.
     recovery_enabled: bool,
+    /// The effective billing operating mode; no billing object leaves all switches clear.
+    operating_mode: Option<u32>,
+    /// Error classes 8001/2, 8006/8301, 8008, mixed-line 8005, and auth 8201/2.
+    fatal_switches: [bool; 5],
     /// `AW+426304`: the wait-recovery mode; `alwGetStatus(0)` answers 2 while it lasts.
     recovering: bool,
     /// `AW+426216`: the Auth 2.0 progress code (18 working, 20 communication error, 21 timeout, 0 none).
@@ -125,6 +150,19 @@ pub struct Auth {
     test_flag: bool,
     /// `R+276`: the latched fatal error code (0 none). Only a restart clears it.
     fatal: u32,
+    /// App-status operation table: entries 0..3 enable retry, entry 4 suspends it.
+    suspended: bool,
+    /// Accounting's explicit router-mode publication wakes WAIT_START_SETUP.
+    router_determined: bool,
+    /// Root DNS service, shared with accounting; auth releases only its own tickets on a restart.
+    dns: Option<DnsTickets>,
+    dns_tickets: [Option<usize>; 8],
+    /// Real accounting host-publication recovery gate, independent of auth's router-address slots.
+    billing_recovery_eligible: bool,
+    /// Receive-response protocol messages awaiting the live accounting frame queue.
+    billing_messages: VecDeque<String>,
+    /// Optional root service-file error; network injection has a distinct 8001..8099 predicate.
+    test_error: u32,
 }
 
 impl Default for Auth {
@@ -136,8 +174,15 @@ impl Default for Auth {
             entered: 0,
             allnet_type: 1,
             identity: None,
-            local_ip: Ipv4Addr::UNSPECIFIED,
+            property: None,
+            network_class: None,
+            keychip_network: 0,
+            link_up: false,
+            ip_obtained: false,
+            gateway_retry: 0,
+            retracing: false,
             tenpo: None,
+            title_location_ip: None,
             mobi: None,
             bb: None,
             dsl: None,
@@ -162,7 +207,6 @@ impl Default for Auth {
             text: None,
             client_id: 0,
             wan_latched: false,
-            date_synced: false,
             rtc: Rtc::new(),
             generation: 0,
             restarted: false,
@@ -172,43 +216,111 @@ impl Default for Auth {
             dl_result: 0,
             dl_uri: None,
             recovery_enabled: false,
+            operating_mode: None,
+            fatal_switches: [false; 5],
             recovering: false,
             al_progress: 0,
             test_flag: false,
             fatal: 0,
-            bias_minutes: -540,
+            suspended: false,
+            router_determined: false,
+            dns: None,
+            dns_tickets: [None; 8],
+            billing_recovery_eligible: true,
+            billing_messages: VecDeque::new(),
+            test_error: 0,
         }
     }
 }
 
-/// `[u16; N]` text of `s`, truncated and NUL-filled.
-fn wide<const N: usize>(s: &[u8]) -> [u16; N] {
+/// Strict UTF-8 publication: conversion/capacity failures leave the native zeroed field unset.
+fn wide<const N: usize>(bytes: &[u8]) -> [u16; N] {
     let mut out = [0u16; N];
-    for (slot, ch) in out.iter_mut().zip(String::from_utf8_lossy(s).chars().take(N - 1)) {
-        *slot = u32::from(ch) as u16;
+    let Ok(text) = std::str::from_utf8(bytes) else { return out };
+    let mut units = text.encode_utf16();
+    for slot in out.iter_mut().take(N - 1) {
+        let Some(unit) = units.next() else { return out };
+        *slot = unit;
     }
-    out
+    if units.next().is_some() { [0; N] } else { out }
 }
 
 fn local_secs(clock: &dyn Clock) -> i64 {
-    clock.local_now().0 / 1_000_000
+    DateTime::from(clock.local_now()).0 / 1_000_000
 }
 
-fn number(bytes: &[u8]) -> u32 {
-    std::str::from_utf8(bytes).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+/// `strtoul` that must consume the whole text (the vendor getters' check of the end pointer).
+fn number(bytes: &[u8], radix: u32) -> Option<u32> {
+    let (value, rest) = crate::util::strtoul(bytes, radix);
+    rest.is_empty().then_some(value)
+}
+
+/// Decimal `strtol` that must consume the whole text; the unset signed sentinel, which junk and `LONG_MIN` leave, is
+/// not a published region code.
+fn region_code(bytes: &[u8]) -> i32 {
+    match crate::util::strtol(bytes, 10) {
+        (value, []) if value != i32::MIN => value,
+        _ => 0,
+    }
+}
+
+/// The two 56-byte nickname lines; explicit `#` splitting is byte-based, automatic splitting keeps characters.
+fn nickname_lines(bytes: &[u8]) -> [&[u8]; 2] {
+    if let Some(at) = bytes.iter().position(|&byte| byte == b'#') {
+        let rest = &bytes[at + 1..];
+        return [&bytes[..at.min(56)], &rest[..rest.len().min(56)]];
+    }
+    let boundary = |text: &[u8]| {
+        let mut at = 0;
+        while at < text.len() && at < 56 {
+            let width = match text[at] {
+                0..=0x7f => 1,
+                0xc0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf7 => 4,
+                0xf8..=0xfb => 5,
+                0xfc..=0xfd => 6,
+                _ => return None,
+            };
+            if at + width > 56 || at + width > text.len() {
+                break;
+            }
+            at += width;
+        }
+        Some(at)
+    };
+    if bytes.len() <= 56 {
+        return [bytes, &[]];
+    }
+    let Some(first) = boundary(bytes) else { return [&[], &[]] };
+    let rest = &bytes[first..];
+    let Some(second) = boundary(rest) else { return [&bytes[..first], &[]] };
+    [&bytes[..first], &rest[..second]]
 }
 
 impl Auth {
+    /// Context initialization takes the already validated dongle network once; later registry changes belong
+    /// only to native LAN-install acquisition, not this context's first successful classification.
+    pub(crate) fn set_keychip_network(&mut self, address: u32) {
+        self.keychip_network = address;
+    }
+
     /// `OperatingState::enter`; the RTC is initialised here.
     pub fn initialize(&mut self, cx: &Cx<'_>, cfg: &AllnetAuthConfig, test_mode: bool) {
         *self = Self {
             cfg: cfg.clone(),
             recovery_enabled: cx.config.allnet_accounting.mode == 3,
+            operating_mode: match cx.config.allnet_accounting.mode {
+                0 => None,
+                3 => Some(2),
+                _ => Some(1),
+            },
             test_flag: test_mode,
             ..Self::default()
         };
+        self.derive_fatal_switches();
         // `amRtcInit` over the system file; without one the RTC stays uninitialised and never reports a sync.
-        let _ = self.rtc.init(cx.nvram);
+        let _ = self.rtc.init(cx.backend.fs.as_ref(), cx.nvram);
     }
 
     /// Terminate: closes alAuth and alAbEx (`0x1403C5BD0`).
@@ -257,15 +369,29 @@ impl Auth {
     pub fn latched(&self) -> u32 {
         self.latched
     }
+    /// Supplies the service-file error. Validation belongs to the native transition that consumes it.
+    pub fn set_test_error(&mut self, code: u32) {
+        self.test_error = code;
+    }
+
+    /// The vendor-root fatal latch; callbacks resume only after an accepted restart clears it.
+    pub fn fatal_error(&self) -> u32 {
+        self.fatal
+    }
+
+    /// Synchronizes the effective app operation without cancelling a running authentication exchange.
+    pub fn set_app_status(&mut self, status: u32) {
+        self.suspended = status == 4;
+    }
 
     /// The current phase.
     pub fn phase(&self) -> Phase {
         self.phase
     }
 
-    /// Whether the server time was applied (`amRtcIsServerSync`: the RTC takes the server time of the answer).
-    pub fn date_synced(&self) -> bool {
-        self.date_synced
+    /// Current persisted RTC server-synchronization validity, independent of auth notices.
+    pub fn date_synced(&self, clock: &dyn Clock) -> bool {
+        self.rtc.is_server_synchronised(clock)
     }
 
     /// The allnet type (1 allnet, 2 title router).
@@ -283,7 +409,12 @@ impl Auth {
         }
         match self.phase {
             Phase::Setup => 0,
-            Phase::WaitNetwork | Phase::DnsLan => 1,
+            Phase::LinkUp
+            | Phase::IpAddress
+            | Phase::DefaultGateway
+            | Phase::Gateway
+            | Phase::GatewayRetryWait
+            | Phase::DnsLan => 1,
             Phase::Traceroute
             | Phase::LineType
             | Phase::DnsWan
@@ -305,6 +436,7 @@ impl Auth {
             },
             Phase::AuthOk => 4,
             Phase::Offline => 7,
+            Phase::OfflineLan => 8,
             Phase::Fatal => 25,
         }
     }
@@ -329,11 +461,26 @@ impl Auth {
         self.rtc.is_server_synchronised(clock)
     }
 
-    /// `alwGetDlUri` (`0x1403B9BB0`): the `uri=` text of the last download order, or the alw error code: `6`
-    /// when no download order was answered since the last authentication, `10` when the text is empty or `null`.
-    pub fn download_uri(&self) -> Result<&str, u32> {
+    /// The RTC continuous clock, not the frame tick or local wall clock, drives accounting command waits.
+    pub fn continuous_seconds(&self, clock: &dyn Clock) -> Option<i64> {
+        self.rtc.continuous_time(clock).ok()?.to_time_t().ok()
+    }
+
+    /// RTC server calendar and location bias for delivery's independent schedule and UTC gates.
+    pub fn delivery_clock(&self, clock: &dyn Clock) -> Option<(i64, i32)> {
+        Some((self.rtc.server_time_and_bias(clock).ok()?.0, self.rtc.time_zone().ok()?.location_bias))
+    }
+
+    /// Accounting uses live RTC validity and server bias, including persisted and failed-set semantics.
+    /// Read failures are -9; native accounting calendar-conversion failures are -801.
+    pub fn accounting_clock(&self, clock: &dyn Clock) -> Result<super::billing::ReportClock, i32> {
+        let (time, synced, bias) = self.rtc.server_time_and_bias(clock).map_err(|_| -9)?;
+        super::billing::ReportClock::from_server(time, synced, bias).map_err(|_| -801)
+    }
+    /// `alwGetDlUri`: native raw C-string key of the last order (`6` unavailable, `10` empty/`null`).
+    pub fn download_uri(&self) -> Result<&[u8], u32> {
         let uri = self.dl_uri.as_deref().ok_or(6u32)?;
-        if uri.is_empty() || uri == "null" { Err(10) } else { Ok(uri) }
+        if uri.is_empty() || uri == b"null" { Err(10) } else { Ok(uri) }
     }
 
     /// `alwRequestDownloadInstruction` (`0x1403B31C0`): asks for a download order. Refused with `6` unless the
@@ -364,11 +511,12 @@ impl Auth {
         }
     }
 
-    /// `AW+20 = AW+24 = 0`, `AW+44 = AW+52 = 0` (7.1, 6.5): the authentication failed, so neither a download
-    /// order nor its URI is available.
+    /// Authentication loss invalidates cached shop metadata and Auth2 text; last-auth time has separate validity.
     fn lose_authentication(&mut self) {
         self.dl_uri = None;
         self.dl_allowed = false;
+        self.location = None;
+        self.text = None;
     }
 
     /// What billing reads from this module each frame.
@@ -376,12 +524,18 @@ impl Auth {
         let identity = self.identity.clone().unwrap_or_default();
         AuthLink {
             done: self.done,
-            offline: self.phase == Phase::Offline || self.offline_from_billing,
+            offline: matches!(self.phase, Phase::Offline | Phase::OfflineLan) || self.offline_from_billing,
             good: self.good,
             line_byte: self.line,
             test_mode: self.test_flag,
             server: self.op_host,
-            tenpo: if self.line & 0x0B != 0 { self.tenpo } else { self.mobi },
+            tenpo: if self.allnet_type == 2 {
+                self.title_location_ip
+            } else if self.line & 0x0B != 0 {
+                self.tenpo
+            } else {
+                self.mobi
+            },
             identity: Identity {
                 keychip: identity.keychip,
                 board: identity.board,
@@ -389,9 +543,12 @@ impl Auth {
                 game_version: identity.game_version,
                 function_type: identity.function_type,
             },
-            date_synced: self.date_synced,
-            bias_minutes: self.bias_minutes,
+            accounting_clock: None,
+            accounting_clock_error: 0,
+            rtc_synced: false,
             operating_mode,
+            router_mode: self.allnet_type,
+            continuous_seconds: None,
         }
     }
 
@@ -399,6 +556,8 @@ impl Auth {
     pub fn apply(&mut self, back: &BillingToAuth) {
         if let Some(t) = back.allnet_type {
             self.allnet_type = t;
+            self.router_determined = true;
+            self.derive_fatal_switches();
         }
         if let Some(offline) = back.offline {
             self.offline_from_billing = offline;
@@ -406,18 +565,27 @@ impl Auth {
         if let Some(cause) = back.offline_cause {
             self.latched = cause;
         }
+        if let Some(eligible) = back.recovery_eligible {
+            self.billing_recovery_eligible = eligible;
+        }
+        if let Some(code) = back.fatal {
+            self.fatal = code;
+            self.phase = Phase::Fatal;
+            self.latch(code);
+            self.generation = self.status();
+            self.restarted = false;
+        }
     }
 
     fn latch(&mut self, code: u32) {
         self.latched = code;
         self.good = false;
+        self.lose_authentication();
     }
 
-    /// `0x1403C6EA0`: recovery is allowed while the accounting side has not been handed a tenpo address yet
-    /// (`billing+2098084 == 0`; `billing+20 != 4` is the same DnsProc progress) [INFERENCE: billing's DnsProc
-    /// state is not modelled separately, it follows the address `link()` publishes].
+    /// Native recovery depends on accounting's host-publication procedure, not auth's router address.
     fn recovery_allowed(&self) -> bool {
-        (if self.line & 0x0B != 0 { self.tenpo } else { self.mobi }).is_none()
+        self.billing_recovery_eligible
     }
 
     /// `AW+426304 := 1` when the option is on, the mode is not set yet and the predicate holds.
@@ -425,6 +593,13 @@ impl Auth {
         if self.recovery_enabled && !self.recovering && self.recovery_allowed() {
             self.recovering = true;
             tracing::error!(router, "allnet: router is unreachable; waiting for the network to recover");
+        }
+    }
+
+    /// Auth2/alAbEx title recovery does not use the billing DnsProc eligibility predicate.
+    fn enter_title_recovery(&mut self) {
+        if self.allnet_type == 2 && self.recovery_enabled {
+            self.recovering = true;
         }
     }
 
@@ -443,6 +618,7 @@ impl Auth {
         &mut self,
         cx: &mut Cx<'_>,
         link: &mut Link,
+        net: &mut AmNetwork,
         network_ready: bool,
         supplied: Option<&KeychipIdentity>,
     ) -> Option<u32> {
@@ -450,12 +626,32 @@ impl Auth {
             return None;
         }
         let tick = cx.clock.tick_ms();
-        let fatal = self.run_phase(cx, link, network_ready, tick, supplied);
+        if let Some(dns) = &mut self.dns {
+            dns.update(tick);
+        }
+        // Initialization can reset either client's operation field, so apply before dispatch and before pumping.
+        self.abex.set_paused(self.suspended);
+        self.al.set_operation(self.suspended);
+        let fatal = self.run_phase(cx, link, net, network_ready, tick, supplied);
+        self.abex.set_paused(self.suspended);
+        self.al.set_operation(self.suspended);
         let epoch = local_secs(cx.clock) - UNIX_OFFSET;
         let tls = cx.backend.tls.as_ref();
-        self.abex.pump(&Pump { tls, tick, epoch });
-        let env = Env { tls, tick, now: u64::try_from(epoch).unwrap_or(0) };
-        self.al.exec(&env);
+        if !self.retracing {
+            self.abex.pump(&Pump { tls, fs: cx.backend.fs.as_ref(), tick, epoch });
+            let utc_epoch = DateTime::from(cx.clock.utc_now()).0 / 1_000_000 - UNIX_OFFSET;
+            let env = Env { tls, tick, now: u64::try_from(utc_epoch).unwrap_or(0) };
+            self.al.exec(&env);
+        }
+        if let Some(notice) = self.abex.take_notice() {
+            match notice {
+                Notice::Time(server) => self.set_rtc(cx, &server),
+                Notice::Code(_) if self.operating_mode.is_some() => {
+                    self.billing_messages.push_back("Sys Auth NG".into())
+                }
+                Notice::Code(_) => {}
+            }
+        }
         if let Some(code) = fatal {
             self.phase = Phase::Fatal;
             self.fatal = code;
@@ -463,13 +659,17 @@ impl Auth {
         }
         // The generation snapshot of `AuthInfo +0x20` and its "just became 3" flag (`+0x24`).
         let generation = self.status();
+        if generation != self.generation && !self.good {
+            self.location = None;
+            self.text = None;
+        }
         self.restarted = generation == 3 && self.generation != 3;
         self.generation = generation;
         fatal
     }
 
-    /// `amRtcSetServerTime(0, t + 32400, -tz_minutes, -540)` (`0x1403BA9C0`, allnet.md 5.6): the RTC keeps the
-    /// server time. A failure is only logged by the original.
+    /// The receive-response callback records the server/local clock pair before RTC adjustment,
+    /// repeats it only after success, then records system authentication even if RTC adjustment failed.
     fn set_rtc(&mut self, cx: &mut Cx<'_>, server: &ServerTime) {
         let field = |value: i32| u8::try_from(value).ok();
         let utc = (|| {
@@ -482,48 +682,83 @@ impl Auth {
                 second: field(server.second)?,
             })
         })();
-        let Some(shifted) =
-            utc.and_then(|t| t.to_time_t().ok()).and_then(|t| RtcTime::from_time_t(t + JST_SECONDS).ok())
-        else {
-            return;
-        };
-        let clock = cx.clock;
-        let system = &mut *cx.backend.system;
-        let _ = self.rtc.set_server_time(clock, system, &shifted, -server.tz_minutes, -JST_MINUTES);
+        let Some(epoch) = utc.and_then(|time| time.to_time_t().ok()) else { return };
+        let Ok(display) = RtcTime::from_time_t(epoch + 60 * i64::from(server.tz_minutes)) else { return };
+        if self.operating_mode.is_some() {
+            self.queue_clock_message(display, cx.clock);
+        }
+        let Ok(shifted) = RtcTime::from_time_t(epoch + JST_SECONDS) else { return };
+        let result = self.rtc.set_server_time(
+            cx.backend.fs.as_ref(),
+            cx.clock,
+            &mut *cx.backend.system,
+            &shifted,
+            -server.tz_minutes,
+            -JST_MINUTES,
+        );
+        if self.operating_mode.is_some() {
+            if result.is_ok() {
+                self.queue_clock_message(display, cx.clock);
+            }
+            self.billing_messages.push_back("Sys Auth OK".into());
+        }
+    }
+
+    fn queue_clock_message(&mut self, server: RtcTime, clock: &dyn Clock) {
+        let local = DateTime::from(clock.local_now()).civil();
+        self.billing_messages.push_back(format!(
+            "Clock {:02}{:02}{:02}{:02}{:02}{:02} {:02}{:02}{:02}{:02}{:02}{:02}",
+            server.year % 100,
+            server.month,
+            server.day,
+            server.hour,
+            server.minute,
+            server.second,
+            local.year % 100,
+            local.month,
+            local.day,
+            local.hour,
+            local.minute,
+            local.second,
+        ));
+    }
+
+    /// Transfers each callback message once; accounting stamps records when its FIFO head is built.
+    pub(crate) fn drain_billing_messages(&mut self) -> impl Iterator<Item = String> + '_ {
+        self.billing_messages.drain(..)
     }
 
     fn run_phase(
         &mut self,
         cx: &mut Cx<'_>,
         link: &mut Link,
+        net: &mut AmNetwork,
         network_ready: bool,
         tick: u64,
         supplied: Option<&KeychipIdentity>,
     ) -> Option<u32> {
         match self.phase {
-            Phase::Setup => {
-                if let Some(identity) = supplied {
-                    self.identity = Some(identity.clone());
-                    self.local_ip = cx.backend.adapters.local_address().unwrap_or(Ipv4Addr::UNSPECIFIED);
-                    self.phase = Phase::WaitNetwork;
-                }
-            }
-            Phase::WaitNetwork => {
+            Phase::Setup => return self.setup(cx, link, supplied),
+            Phase::LinkUp => {
                 if network_ready {
-                    self.sub = 0;
-                    self.entered = tick;
-                    if self.allnet_type == 2 {
-                        self.line = 2;
-                        self.phase = Phase::DnsWan;
-                    } else {
-                        self.phase = Phase::DnsLan;
-                    }
+                    return self.link_up(cx, net, tick);
                 }
             }
-            Phase::DnsLan => self.dns_lan(cx, tick),
+            Phase::IpAddress => return self.ip_address(cx),
+            Phase::DefaultGateway => self.default_gateway(cx, tick),
+            Phase::Gateway => return self.gateway(cx, tick),
+            Phase::GatewayRetryWait => {
+                const DELAYS: [u64; 5] = [5, 60_000, 120_000, 240_000, 480_000];
+                if tick.wrapping_sub(self.entered) > DELAYS[self.gateway_retry] {
+                    self.gateway_retry = (self.gateway_retry + 1).min(4);
+                    self.sub = 0;
+                    self.phase = Phase::Gateway;
+                }
+            }
+            Phase::DnsLan => return self.dns_lan(tick),
             Phase::Traceroute => self.traceroute(cx),
-            Phase::LineType => self.line_type(),
-            Phase::DnsWan => self.dns_wan(cx, tick),
+            Phase::LineType => return self.line_type(),
+            Phase::DnsWan => self.dns_wan(tick),
             Phase::Auth20Init => {
                 let _ = self.al.reset();
                 let Some(server) = self.auth_host else { return Some(800) };
@@ -536,6 +771,7 @@ impl Auth {
                 self.al_progress = 18;
                 if matches!(self.al.state(), State::Idle | State::PacketReady) {
                     self.round = 0;
+                    self.sub = 0;
                     self.phase = Phase::Auth20Dongle;
                 } else if self.al.state() != State::Running {
                     return self.al_error();
@@ -546,42 +782,324 @@ impl Auth {
             Phase::AuthInit => return self.auth_init(cx),
             Phase::Authentication => return self.authentication(cx),
             Phase::AuthOk => return self.auth_ok(),
-            Phase::Offline | Phase::Fatal => {}
+            Phase::Offline | Phase::OfflineLan | Phase::Fatal => {}
         }
         None
     }
 
-    /// `alDns`: a dotted IPv4 literal completes without DNS traffic; anything else is one A lookup with no
-    /// time limit (`alDnsSetHostName`). Blocking, on the frame thread, as the name service was.
-    fn resolve(dns: &dyn Dns, host: &str) -> Option<Ipv4Addr> {
-        host.parse().ok().or_else(|| dns.lookup_a(host, None))
+    /// The root service remains available to accounting while auth waits or retries; one worker serializes
+    /// both subsystems' tickets, including the persistent accounting host.
+    pub fn dns_tickets_mut(&mut self) -> Option<&mut DnsTickets> {
+        self.dns.as_mut()
     }
 
-    fn dns_lan(&mut self, cx: &mut Cx<'_>, tick: u64) {
+    /// Accounting's decision, not identity readiness, wakes setup. Otherwise the cached flag getter uses
+    /// the shared asynchronous request/Busy lifecycle; Link serialization replaces the native lock.
+    fn setup(&mut self, cx: &Cx<'_>, link: &mut Link, supplied: Option<&KeychipIdentity>) -> Option<u32> {
+        if self.identity.is_none() {
+            let identity = supplied?;
+            self.identity = Some(identity.clone());
+        }
+        if self.dns.is_none() {
+            let identity = self.identity.as_ref()?;
+            match DnsTickets::new(std::sync::Arc::clone(&cx.backend.dns), identity.keychip.as_bytes()) {
+                Ok(dns) => self.dns = Some(dns),
+                Err(_) => return Some(800),
+            }
+        }
+        if self.operating_mode.is_some() {
+            if self.router_determined {
+                self.sub = 0;
+                self.phase = Phase::LinkUp;
+            }
+            return None;
+        }
+        if self.sub == 12 && !link.is_ready() {
+            return Some(949);
+        }
+        match self.sub {
+            0 => match link.properties() {
+                Ok(_) => self.sub = 11,
+                Err(KeychipError::Busy) => {}
+                Err(_) => return Some(800),
+            },
+            11 => match link.request_system_flag() {
+                Ok(()) => self.sub = 12,
+                Err(KeychipError::Busy) => {}
+                Err(_) => return Some(949),
+            },
+            _ => match link.poll_request() {
+                std::task::Poll::Pending | std::task::Poll::Ready(Err(KeychipError::Busy)) => {}
+                std::task::Poll::Ready(Ok(flag)) => {
+                    let Some(flag) = flag.first() else { return Some(949) };
+                    self.allnet_type = 1 + u8::from(flag & 0x10 != 0);
+                    self.router_determined = true;
+                    self.derive_fatal_switches();
+                    self.sub = 0;
+                    self.phase = Phase::LinkUp;
+                }
+                std::task::Poll::Ready(Err(_)) => return Some(949),
+            },
+        }
+        None
+    }
+
+    /// Derives the five native fatal switches from effective operating mode, router mode, test and retry.
+    fn derive_fatal_switches(&mut self) {
+        let active = !self.test_flag;
+        self.fatal_switches = match self.operating_mode {
+            None | Some(1) => [false; 5],
+            Some(2) if self.recovery_enabled => [active, false, false, active, false],
+            Some(2) => [active, active, active, active, active && self.allnet_type == 2],
+            Some(_) => [false, false, false, active, false],
+        };
+    }
+
+    /// Uses the process-wide async property slot, retaining the original link/DHCP timeout across retries.
+    fn link_up(&mut self, cx: &mut Cx<'_>, net: &mut AmNetwork, tick: u64) -> Option<u32> {
+        if self.sub == 0 {
+            self.entered = tick;
+            self.sub = 11;
+        }
+        if self.sub == 11 {
+            if net.start_get_property(&cx.backend.adapters) == 0 {
+                self.sub = 12;
+            }
+            return None;
+        }
+        if tick.wrapping_sub(self.entered) > NETWORK_TIMEOUT_MS {
+            let code = if self.link_up { 8006 } else { 8301 };
+            self.latch(code);
+            if self.fatal_switches[1] && self.recovery_allowed() {
+                return Some(code);
+            }
+            self.enter_recovery("title router");
+        }
+        match net.result() {
+            1 => {}
+            0 => {
+                let property = net.property();
+                self.link_up = property.flags & PropertyBuffer::LINK_DOWN == 0;
+                if self.link_up {
+                    self.property = Some(property);
+                    self.sub = 0;
+                    self.phase = Phase::IpAddress;
+                    if (8001..=8099).contains(&self.test_error) {
+                        return Some(self.test_error);
+                    }
+                } else {
+                    self.sub = 11;
+                }
+            }
+            -13 => {
+                self.link_up = true;
+                self.sub = 11;
+            }
+            _ => {
+                self.link_up = false;
+                self.sub = 11;
+            }
+        }
+        None
+    }
+
+    fn ip_address(&mut self, cx: &mut Cx<'_>) -> Option<u32> {
+        let Some(property) = self.property else { return Some(800) };
+        if self.sub == 0 {
+            if property.ip == 0 || property.ip.to_le_bytes()[..2] == [169, 254] {
+                self.phase = Phase::LinkUp;
+                self.sub = 11;
+            } else {
+                self.sub = 14;
+            }
+            return None;
+        }
+        self.ip_obtained = true;
+        self.leave_recovery();
+        let class = classify_address(&property, self.keychip_network, self.allnet_type == 2);
+        self.network_class = Some(class);
+        let accepted = match cx.config.network.location_router_directly {
+            0 => class == NetClass::Keychip,
+            1 => class == NetClass::Net10,
+            2 => class != NetClass::Other,
+            _ => true,
+        };
+        if !accepted {
+            let code = if property.flags & PropertyBuffer::DHCP != 0 { 8001 } else { 8002 };
+            return self.offline_lan(code);
+        }
+        self.latched = 0;
+        self.sub = 0;
+        self.phase = Phase::DefaultGateway;
+        None
+    }
+
+    fn offline_lan(&mut self, code: u32) -> Option<u32> {
+        self.latch(code);
+        if self.fatal_switches[0] && self.recovery_allowed() {
+            Some(code)
+        } else {
+            self.phase = Phase::OfflineLan;
+            None
+        }
+    }
+
+    /// Route readiness is a bounded wait, not a failure: gateway probing begins even after 20 seconds.
+    fn default_gateway(&mut self, cx: &Cx<'_>, tick: u64) {
+        if self.sub == 0 {
+            self.entered = tick;
+            self.sub = 12;
+        } else if self.sub == 14 {
+            self.phase = Phase::Gateway;
+            self.sub = 0;
+        } else if self
+            .property
+            .is_some_and(|property| cx.backend.adapters.route_ready(Ipv4Addr::from(property.ip.to_le_bytes())))
+            || tick.wrapping_sub(self.entered) > LOC_WAIT_MS
+        {
+            self.sub = 14;
+        }
+    }
+
+    /// Reuses altr's worker and the backend ICMP boundary; no echo wait runs on the frame thread.
+    fn gateway(&mut self, cx: &Cx<'_>, tick: u64) -> Option<u32> {
+        let Some(property) = self.property else { return Some(800) };
+        if self.sub == 0 {
+            if property.flags & PropertyBuffer::DHCP == 0
+                && property.mask & property.gateway != property.mask & property.ip
+            {
+                return self.offline_lan(8002);
+            }
+            self.hops = 0;
+            self.sub = 12;
+            return None;
+        }
+        match self.tracer.poll(&cx.backend.icmp, Ipv4Addr::from(property.gateway.to_le_bytes())) {
+            Trace::Running => None,
+            Trace::Done(Some(hops)) if hops > 0 => {
+                self.leave_recovery();
+                self.latched = 0;
+                self.gateway_retry = 0;
+                self.sub = 0;
+                if self.allnet_type == 2 {
+                    self.hops = 1;
+                    self.line |= 2;
+                    self.phase = Phase::DnsWan;
+                } else {
+                    self.phase = Phase::DnsLan;
+                }
+                None
+            }
+            Trace::Done(_) => {
+                self.latch(8301);
+                if self.fatal_switches[1] && self.recovery_allowed() {
+                    return Some(8301);
+                }
+                self.enter_recovery("title router");
+                self.entered = tick;
+                self.phase = Phase::GatewayRetryWait;
+                self.sub = 0;
+                None
+            }
+        }
+    }
+
+    /// Eth0 property facts after the address was validated, shared with the manager's immutable publication.
+    pub(super) fn network_info(&self) -> Option<(PropertyBuffer, NetClass)> {
+        Some((self.property?, self.network_class?))
+    }
+
+    /// Native network status kind 3's IP-obtained result, including OFFLINE_LAN.
+    pub(super) fn ip_obtained(&self) -> bool {
+        self.link_up && self.ip_obtained
+    }
+
+    /// Polls a completed ticket and releases its slot; failed attempts remain pending in the service's timer.
+    fn dns_answer(&mut self, slot: usize) -> TicketResult {
+        let Some(ticket) = self.dns_tickets[slot] else { return TicketResult::Pending };
+        let Some(dns) = &mut self.dns else { return TicketResult::Pending };
+        let result = dns.result(ticket);
+        if result != TicketResult::Pending {
+            dns.release(ticket);
+            self.dns_tickets[slot] = None;
+        }
+        result
+    }
+
+    fn queue_dns(&mut self, slot: usize, host: &str, tick: u64, lifetime: i32) {
+        if self.dns_tickets[slot].is_none()
+            && let Some(dns) = &mut self.dns
+        {
+            self.dns_tickets[slot] = dns.queue(host, tick, lifetime);
+        }
+    }
+
+    fn release_auth_dns(&mut self) {
+        if let Some(dns) = &mut self.dns {
+            for ticket in &mut self.dns_tickets {
+                if let Some(ticket) = ticket.take() {
+                    dns.release(ticket);
+                }
+            }
+        }
+    }
+
+    fn dns_lan(&mut self, tick: u64) -> Option<u32> {
         match self.sub {
             0 => {
                 self.entered = tick;
+                self.queue_dns(0, "tenporouter.loc", tick, -1);
+                self.queue_dns(2, "mobirouter.loc", tick, -1);
                 self.sub = 1;
             }
             1 => {
-                self.tenpo = self.tenpo.or_else(|| Self::resolve(cx.backend.dns.as_ref(), "tenporouter.loc"));
-                self.mobi = self.mobi.or_else(|| Self::resolve(cx.backend.dns.as_ref(), "mobirouter.loc"));
+                if let TicketResult::Address(address) = self.dns_answer(0) {
+                    self.tenpo = Some(address);
+                }
+                if let TicketResult::Address(address) = self.dns_answer(2) {
+                    self.mobi = Some(address);
+                }
                 let waited = tick.wrapping_sub(self.entered);
                 if (self.tenpo.is_some() || self.mobi.is_some()) && waited > LOC_WAIT_MS {
-                    self.sub = 2;
+                    self.sub = if self.tenpo.is_some() { 2 } else { 6 };
                 } else if waited > NETWORK_TIMEOUT_MS {
                     if !self.wan_latched {
                         self.wan_latched = true;
                         self.latch(8008);
                     }
+                    if self.fatal_switches[2] && self.recovery_allowed() {
+                        return Some(8008);
+                    }
                     self.enter_recovery("ALL.Net router");
                 }
             }
-            _ => {
-                if self.tenpo.is_some() {
-                    self.bb = Self::resolve(cx.backend.dns.as_ref(), "bbrouter.loc");
-                    self.dsl = Self::resolve(cx.backend.dns.as_ref(), "dslrouter.loc");
+            2 => {
+                self.leave_recovery();
+                self.queue_dns(1, "bbrouter.loc", tick, 0);
+                self.sub = 3;
+            }
+            3 => match self.dns_answer(1) {
+                TicketResult::Address(address) => {
+                    self.bb = Some(address);
+                    self.sub = 6;
                 }
+                TicketResult::Timeout => self.sub = 4,
+                TicketResult::Pending => {}
+            },
+            4 => {
+                self.queue_dns(3, "dslrouter.loc", tick, 0);
+                self.sub = 5;
+            }
+            5 => match self.dns_answer(3) {
+                TicketResult::Address(address) => {
+                    self.dsl = Some(address);
+                    self.sub = 6;
+                }
+                TicketResult::Timeout => self.sub = 6,
+                TicketResult::Pending => {}
+            },
+            _ => {
+                self.release_auth_dns();
                 self.line = self.classify();
                 self.leave_recovery();
                 self.good = false;
@@ -589,6 +1107,7 @@ impl Auth {
                 self.phase = Phase::Traceroute;
             }
         }
+        None
     }
 
     /// `0x1403C56D0`: bit 1 tenporouter only, 2 tenpo == bbrouter, 8 tenpo == dslrouter, 4 mobirouter present.
@@ -633,39 +1152,55 @@ impl Auth {
         }
     }
 
-    fn line_type(&mut self) {
+    fn line_type(&mut self) -> Option<u32> {
         let f = self.line;
         let mask = (self.cfg.support_line & 0x0E) as u8;
-        if (f & 4 != 0 && f & 0xFB != 0) || (f & mask) == 0 {
+        let mixed = f & 4 != 0 && f & 0xFB != 0;
+        if mixed || f & mask == 0 {
             self.latch(8005);
+            if mixed && self.fatal_switches[3] {
+                return Some(8005);
+            }
             self.phase = Phase::Offline;
+            self.retracing = false;
         } else {
+            self.latched = 0;
             self.sub = 0;
             self.phase = Phase::DnsWan;
         }
+        None
     }
 
-    fn dns_wan(&mut self, cx: &mut Cx<'_>, tick: u64) {
+    fn dns_wan(&mut self, tick: u64) {
+        let auth20 = self.auth20();
         if self.sub == 0 {
             self.entered = tick;
+            if auth20 && self.auth_host.is_none() {
+                self.queue_dns(7, alauth::HOST, tick, -1);
+            }
+            if self.op_host.is_none() {
+                self.queue_dns(4, if auth20 { "op.auth.sys-all.net" } else { "naominet.jp" }, tick, -1);
+            }
+            if self.allnet_type == 2 && self.title_host.is_none() {
+                self.queue_dns(6, "at.sys-all.net", tick, -1);
+            }
             self.sub = 1;
         }
-        let auth20 = self.auth20();
-        if auth20 && self.auth_host.is_none() {
-            self.auth_host = Self::resolve(cx.backend.dns.as_ref(), alauth::HOST);
+        if let TicketResult::Address(address) = self.dns_answer(7) {
+            self.auth_host = Some(address);
         }
-        if self.op_host.is_none() {
-            self.op_host =
-                Self::resolve(cx.backend.dns.as_ref(), if auth20 { "op.auth.sys-all.net" } else { "naominet.jp" });
+        if let TicketResult::Address(address) = self.dns_answer(4) {
+            self.op_host = Some(address);
         }
-        if self.allnet_type == 2 && self.title_host.is_none() {
-            self.title_host = Self::resolve(cx.backend.dns.as_ref(), "at.sys-all.net");
+        if let TicketResult::Address(address) = self.dns_answer(6) {
+            self.title_host = Some(address);
         }
         let ready = (!auth20 || self.auth_host.is_some())
             && self.op_host.is_some()
             && (self.allnet_type != 2 || self.title_host.is_some());
         if ready {
             self.sub = 0;
+            self.latched = 0;
             self.phase = if auth20 { Phase::Auth20Init } else { Phase::AuthInit };
         } else if tick.wrapping_sub(self.entered) > NETWORK_TIMEOUT_MS && !self.wan_latched {
             self.wan_latched = true;
@@ -675,35 +1210,49 @@ impl Auth {
 
     /// The `E` handling shared by the Auth 2.0 phases. `Some(code)` when fatal.
     fn al_error(&mut self) -> Option<u32> {
-        match self.al.error() {
-            0 => None,
-            1 => Some(800),
-            e => {
-                if !self.al.limit_valid() {
-                    // The title router mode enters the wait recovery, then the failure is latched.
-                    if self.allnet_type == 2 {
-                        self.enter_recovery("title router");
-                    }
-                    self.lose_authentication();
-                    self.al_progress = if e == 2 { 21 } else { 20 };
-                    self.latch(if e == 2 { 8201 } else { 8202 });
-                }
-                None
-            }
+        let error = self.al.error();
+        if error == 0 || self.al.limit_valid() {
+            return None;
         }
+        if error == 1 {
+            return Some(800);
+        }
+        let code = if error == 2 { 8201 } else { 8202 };
+        self.lose_authentication();
+        self.al_progress = if error == 2 { 21 } else { 20 };
+        self.latch(code);
+        if self.fatal_switches[4] {
+            return Some(code);
+        }
+        self.enter_title_recovery();
+        None
     }
 
-    /// Round 0 asks the keychip for the first packet, later rounds answer the server's packet. The request
-    /// layer is `link`; the device is `cx.backend.keychip`. A failed dongle call sends 64 (round 0) or 32 random
-    /// bytes instead; a failed generator is fatal (800).
+    /// Issues one dongle request and consumes its completion on a later frame. Contention and pending
+    /// completion leave the phase unchanged; only genuine failure uses the native 64/32-byte random fallback.
     fn dongle_round(&mut self, cx: &mut Cx<'_>, link: &mut Link) -> Option<u32> {
-        let device = cx.backend.keychip.as_mut();
-        let from_dongle = if self.round == 0 {
-            link.auth_start(device).ok()
-        } else {
-            match self.al.get_data(Kind::Packet, 256) {
-                Ok(server) => link.auth_packet(device, &server).ok(),
+        let from_dongle = if self.sub == 0 {
+            let device = cx.backend.keychip.as_mut();
+            let issued = if self.round == 0 {
+                link.issue_auth_start(device)
+            } else {
+                match self.al.get_data(Kind::Packet, 256) {
+                    Ok(server) => link.issue_auth_packet(device, &server),
+                    Err(_) => Err(KeychipError::InvalidArgument),
+                }
+            };
+            match issued {
+                Ok(()) => {
+                    self.sub = 1;
+                    return None;
+                }
+                Err(KeychipError::Busy) => return None,
                 Err(_) => None,
+            }
+        } else {
+            match link.poll_auth() {
+                std::task::Poll::Pending | std::task::Poll::Ready(Err(KeychipError::Busy)) => return None,
+                std::task::Poll::Ready(result) => result.ok(),
             }
         };
         let fallback = if self.round == 0 { 64 } else { 32 };
@@ -758,20 +1307,26 @@ impl Auth {
         };
         let server_ip =
             if mode == Mode::Title { self.title_host } else { self.op_host }.unwrap_or(Ipv4Addr::UNSPECIFIED);
+        // Native power-on ip= is the discovered shop/mobile router, not this cabinet's eth0 address;
+        // the title request format ignores the field.
         let session = Session {
             mode,
             game_id: identity.game_id,
             version: identity.game_version,
             serial: identity.keychip,
-            client_ip: self.local_ip,
+            client_ip: (if self.line & 0x0B != 0 { self.tenpo } else { self.mobi }).unwrap_or(Ipv4Addr::UNSPECIFIED),
             server_ip,
             server_ip2: self.op_host.unwrap_or(Ipv4Addr::UNSPECIFIED),
             hops: self.hops,
             auth_data: (auth20 && !self.auth_text.is_empty()).then(|| self.auth_text.clone()),
             encode: "UTF-8",
         };
-        let _ = cx;
-        self.abex.init(session, u32::from(!auth20));
+        self.retracing = false;
+        if self.abex.init(session, u32::from(!auth20), local_secs(cx.clock) - UNIX_OFFSET, cx.clock.tick_ms()).is_err()
+        {
+            return Some(800);
+        }
+        self.abex.stage_title_certificate(cx.backend.fs.as_ref());
         if self.abex.start() != 0 {
             return Some(800);
         }
@@ -785,42 +1340,58 @@ impl Auth {
             stat::AUTH_OK => self.succeed(cx),
             stat::START_WAIT => {
                 if self.auth20() && self.al.state() == State::Idle {
-                    self.phase = Phase::Auth20Wait;
+                    self.retry_authentication(Phase::Auth20Wait);
+                } else if self.hops == 0 {
+                    self.retry_authentication(Phase::Authentication);
                 }
             }
-            stat::AUTH_NG => {
-                if self.allnet_type == 2 {
-                    self.enter_recovery("title router");
-                }
-                self.lose_authentication();
-                self.latch(8202);
-            }
-            stat::AUTH_TIMEOUT | stat::AUTH_COMMUNICATION => {
-                if self.allnet_type == 2 {
-                    self.enter_recovery("title router");
-                }
-                self.lose_authentication();
-                self.latch(8201);
-            }
+            stat::AUTH_NG => return self.auth_failure(8202),
+            stat::AUTH_TIMEOUT | stat::AUTH_COMMUNICATION => return self.auth_failure(8201),
             stat::RETRY_WAIT => {
-                self.lose_authentication();
                 let code = if self.abex.last_failure_timeout() == Some(true) { 8201 } else { 8202 };
-                self.latch(code);
+                return self.auth_failure(code);
             }
             _ => return Some(800),
         }
         None
     }
 
-    /// Phases 22 and 23 (`0x1403C48A0`, `0x1403C4CB0`).
+    fn auth_failure(&mut self, code: u32) -> Option<u32> {
+        self.lose_authentication();
+        self.latch(code);
+        if self.fatal_switches[4] {
+            Some(code)
+        } else {
+            self.enter_title_recovery();
+            None
+        }
+    }
+
+    /// Unknown hops get two trace attempts before normal line/DNS/auth initialization regenerates the request.
+    fn retry_authentication(&mut self, next: Phase) {
+        self.sub = 0;
+        if self.hops == 0 {
+            self.trace_failures = 0;
+            self.retracing = true;
+            self.phase = Phase::Traceroute;
+        } else {
+            self.phase = next;
+        }
+    }
+
+    /// Phases 22 and 23: Auth2 Idle has priority over alAbEx's independent daily renewal trigger.
     fn auth_ok(&mut self) -> Option<u32> {
         if self.dl_waiting {
             self.download_wait();
             return None;
         }
+        if self.auth20() && self.al.state() == State::Idle {
+            self.retry_authentication(Phase::Auth20Wait);
+            return None;
+        }
         match self.abex.state() {
             stat::START_WAIT => {
-                self.phase = if self.auth20() { Phase::Auth20Wait } else { Phase::Authentication };
+                self.retry_authentication(Phase::Authentication);
             }
             stat::AUTH_BUSY => self.phase = Phase::Authentication,
             // 6.3: authenticated and idle; a requested download order starts.
@@ -847,10 +1418,10 @@ impl Auth {
             _ => 24,
         };
         if result == 26 {
-            // `0x1403C60B0`: the `uri=` text, up to 0x102 bytes with the terminator.
+            // The native 258-byte C buffer preserves at most 257 raw bytes before any decoding.
             self.dl_uri = self.abex.dl_response().map(|response| {
-                let text = String::from_utf8_lossy(&response.dl_uri()).into_owned();
-                text.chars().take(257).collect()
+                let uri = response.dl_uri();
+                uri[..uri.len().min(257)].to_vec()
             });
         } else {
             self.dl_uri = None;
@@ -865,40 +1436,32 @@ impl Auth {
         // 6.2 step 2: a committed authentication leaves the wait recovery.
         self.leave_recovery();
         let Some(response) = self.abex.response() else { return };
-        let title = self.allnet_type == 2;
-        let value = |i: usize| response.value(i);
-        let nick = value(3);
+        let value = |i: usize, capacity: usize| response.value(i, capacity).unwrap_or_default();
+        let nicknames = nickname_lines(value(3, 109));
+        self.client_id = number(value(12, 12), 10).unwrap_or(0);
+        if self.allnet_type == 2
+            && let Ok(bytes) = response.value(15, 256)
+        {
+            self.title_location_ip = Some(super::services::inet_addr(bytes));
+        }
         let location = AuthLocation {
-            id: number(&value(9)),
-            develop: false,
-            name: Some(wide::<61>(&value(2))),
-            nicknames: [Some(wide::<41>(nick.split(|&c| c == b',').next().unwrap_or_default())), None],
-            region_code: i32::try_from(number(&value(4))).unwrap_or(0),
+            id: number(value(9, 5), 16).filter(|&id| id <= 0xffff).unwrap_or(0),
+            develop: self.client_id & 0x8000_0000 != 0,
+            name: Some(wide::<61>(value(2, 161))),
+            nicknames: [Some(wide::<41>(nicknames[0])), Some(wide::<41>(nicknames[1]))],
+            region_code: region_code(value(4, 12)),
             region_names: [
-                Some(wide::<49>(&value(5))),
-                Some(wide::<49>(&value(6))),
-                Some(wide::<49>(&value(7))),
-                Some(wide::<49>(&value(8))),
+                Some(wide::<49>(value(5, 65))),
+                Some(wide::<49>(value(6, 65))),
+                Some(wide::<49>(value(7, 65))),
+                Some(wide::<49>(value(8, 65))),
             ],
-            country: Some(wide::<4>(&value(11))),
-            uri: Some(wide::<129>(&value(0))),
-            host: Some(wide::<129>(&value(1))),
+            country: Some(wide::<4>(value(11, 257))),
+            uri: Some(wide::<129>(value(0, 1025))),
+            host: Some(wide::<129>(value(1, 257))),
         };
-        let _ = title;
-        self.client_id = number(&value(12));
-        self.location = Some(location).filter(|l| l.id != 0 || self.client_id != 0);
-        let shown = match response.notice {
-            Some(Notice::Time(server)) => {
-                // `alwOnReceiveAuthResponse` (`0x1403BA9C0`): the RTC takes the server time and the negated zone.
-                self.date_synced = true;
-                self.bias_minutes = -server.tz_minutes;
-                self.set_rtc(cx, &server);
-                DateTime::make(server.year, server.month, server.day, server.hour, server.minute, server.second, 0)
-                    .map(|utc| DateTime(utc.0 + i64::from(server.tz_minutes) * 60_000_000).civil())
-            }
-            _ => None,
-        };
-        let civil = shown.unwrap_or_else(|| cx.clock.local_now().civil());
+        self.location = Some(location).filter(|l| l.id != 0);
+        let civil = DateTime::from(cx.clock.local_now()).civil();
         self.time = Some(TimeSlot {
             valid: true,
             tm: Tm {
@@ -911,11 +1474,11 @@ impl Auth {
                 ..Tm::default()
             },
         });
-        if !self.auth_text.is_empty() {
+        self.text = None;
+        if !self.auth_text.is_empty() && self.auth_text.len() < 1536 {
             let mut text = [0u8; 1536];
             let bytes = self.auth_text.as_bytes();
-            let n = bytes.len().min(1535);
-            text[..n].copy_from_slice(&bytes[..n]);
+            text[..bytes.len()].copy_from_slice(bytes);
             self.text = Some(text);
         }
         self.done = true;
@@ -949,19 +1512,25 @@ impl Auth {
         self.test_flag
     }
 
-    /// `0x1403C6D20(kind, R+276)`: whether the latched error allows the soft restart. Kind 1 always does; kind 8
-    /// does for the retryable codes, and for 8001/8002 when the network-retry option is on (accounting mode 3) in
-    /// game mode while the accounting side has no tenpo address yet (class 0 of the fatal switches,
-    /// `0x1403C7590`; the switches of the other classes are 0 in this configuration).
+    /// `0x1403C6D20`: fatal retryable errors always permit a soft restart; latched network/auth errors additionally
+    /// use their corresponding fatal switch (network classes also require billing DNS recovery eligibility).
     fn recoverable(&self, request: Restart) -> bool {
         match request {
             Restart::Recheck => true,
             Restart::Network { .. } => {
+                let class = match self.latched {
+                    8001 | 8002 => Some(0),
+                    8006 | 8301 => Some(1),
+                    8008 => Some(2),
+                    8201 | 8202 => Some(4),
+                    _ => None,
+                };
                 matches!(self.fatal, 800 | 901 | 8001..=8008 | 8201 | 8202)
-                    || (self.recovery_enabled
-                        && !self.test_flag
-                        && matches!(self.latched, 8001 | 8002)
-                        && self.recovery_allowed())
+                    || class.is_some_and(|index| {
+                        self.operating_mode == Some(2)
+                            && self.fatal_switches[index]
+                            && (index == 4 || self.recovery_allowed())
+                    })
             }
         }
     }
@@ -983,6 +1552,7 @@ impl Auth {
         }
         if let Restart::Network { test_mode } = request {
             self.test_flag = test_mode;
+            self.derive_fatal_switches();
         }
         // `0x1403C71E0`: a re-check is refused (6, which the caller treats as done) while the alw phase is
         // INITIALIZE, WAIT_START_SETUP or SETUP.
@@ -1002,15 +1572,28 @@ impl Auth {
         self.good = false;
         self.abex.terminate();
         let _ = self.al.reset();
-        // The alw root keeps the init parameters (the identity): the set-up phases are only waited for when the
-        // identity never arrived.
-        self.phase = if self.identity.is_some() { Phase::WaitNetwork } else { Phase::Setup };
+        // A network-mode restart repeats native setup and accounting's explicit wakeup; a recheck keeps
+        // the already-decided router mode but restarts network bring-up.
+        if matches!(request, Restart::Network { .. }) {
+            self.router_determined = false;
+            self.phase = Phase::Setup;
+        } else {
+            self.phase = if self.identity.is_some() { Phase::LinkUp } else { Phase::Setup };
+        }
         self.sub = 0;
         self.round = 0;
         self.packet.clear();
         self.line = 0;
         self.hops = 0;
         self.trace_failures = 0;
+        self.property = None;
+        self.network_class = None;
+        self.link_up = false;
+        self.ip_obtained = false;
+        self.gateway_retry = 0;
+        self.retracing = false;
+        self.tracer = Tracer::default();
+        self.release_auth_dns();
         self.latched = 0;
         self.wan_latched = false;
         self.recovering = false;
@@ -1061,5 +1644,59 @@ impl std::fmt::Debug for Auth {
             .field("done", &self.done)
             .field("good", &self.good)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod accounting_clock_tests {
+    use super::*;
+    use crate::platform::rtc::{RtcTime, TimeZoneRecord};
+    use backend::mock::SimClock;
+
+    #[test]
+    fn accounting_clock_uses_persisted_rtc_validity_utc_and_server_bias() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let path = root.path().join("sysfile.dat");
+        std::fs::write(&path, vec![0u8; 24_576]).expect("system file");
+        let clock = SimClock::with_wall_times(
+            backend::WallTime { year: 2024, month: 5, day: 14, hour: 8, minute: 0, second: 0 },
+            backend::WallTime { year: 2024, month: 5, day: 14, hour: 7, minute: 0, second: 0 },
+        );
+        let mut auth = Auth::default();
+        assert_eq!(auth.accounting_clock(&clock).expect_err("RTC not initialized"), -9);
+        let stamp =
+            RtcTime { year: 2024, month: 5, day: 14, hour: 7, minute: 0, second: 0 }.to_time_t().expect("stamp");
+        let mut record = TimeZoneRecord::default();
+        record.sync_stamp = stamp;
+        record.location_bias = -60;
+        record.server_bias = -540;
+        record.store(&backend::fs::NativeFs, &path).expect("persisted stamp");
+        auth.rtc.init_file(&backend::fs::NativeFs, &path).expect("RTC initialization");
+        assert!(auth.date_synced(&clock), "no new auth notice is required");
+        let report = auth.accounting_clock(&clock).expect("report clock");
+        assert_eq!(report.stamp.digits(), "20240514070000");
+        assert_eq!((report.synced, report.server_bias), (true, -540));
+        let backwards = SimClock::with_wall_times(
+            backend::WallTime { year: 2024, month: 5, day: 14, hour: 7, minute: 59, second: 59 },
+            backend::WallTime { year: 2024, month: 5, day: 14, hour: 6, minute: 59, second: 59 },
+        );
+        assert!(!auth.date_synced(&backwards));
+        assert!(!auth.accounting_clock(&backwards).expect("live clock").synced);
+
+        let fresh_path = root.path().join("fresh.dat");
+        std::fs::write(&fresh_path, vec![0u8; 24_576]).expect("fresh system file");
+        let mut fresh = Auth::default();
+        fresh.rtc.init_file(&backend::fs::NativeFs, &fresh_path).expect("fresh RTC");
+        let mut system = backend::mock::SimSystem::new();
+        system.state.borrow_mut().fail = true;
+        let server = RtcTime { year: 2024, month: 5, day: 14, hour: 16, minute: 0, second: 0 };
+        assert!(fresh.rtc.set_server_time(&backend::fs::NativeFs, &clock, &mut system, &server, -60, -540).is_err());
+        assert!(!fresh.date_synced(&clock), "failed RTC setters cannot latch synchronization");
+        assert!(!fresh.accounting_clock(&clock).expect("clock after failed update").synced);
+        let outside_trace_years = SimClock::with_wall_times(
+            backend::WallTime { year: 2100, month: 1, day: 1, hour: 9, minute: 0, second: 0 },
+            backend::WallTime { year: 2100, month: 1, day: 1, hour: 0, minute: 0, second: 0 },
+        );
+        assert_eq!(fresh.accounting_clock(&outside_trace_years).expect_err("invalid trace year"), -801);
     }
 }

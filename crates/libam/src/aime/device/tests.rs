@@ -1,6 +1,12 @@
 //! Driver tests over the simulated reader: card flows, firmware updates, timeouts.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::rc::Rc;
+use std::time::Duration;
+
+use backend::serial::{SerialPort, SerialPorts, SerialSettings};
 
 use super::lites::descramble;
 use super::wire::cmd;
@@ -25,10 +31,14 @@ impl Rig {
     }
 
     fn with(serial: SimSerial) -> Self {
+        Self::with_transport(serial.clone(), Rc::new(serial))
+    }
+
+    fn with_transport(serial: SimSerial, transport: Rc<dyn SerialPorts>) -> Self {
         let sim = serial.aime_reader(COM);
-        let ports = ReaderPorts::new(Rc::new(serial), false);
-        assert_eq!(ports.open(&[u32::from(COM)]).opened, vec![COM]);
-        let reader = ports.bind(u32::from(COM), ReaderConfig::default()).expect("port open");
+        let ports = ReaderPorts::new(transport, false);
+        assert_eq!(ports.open(&[u32::from(COM)]), vec![COM]);
+        let reader = ports.bind(u32::from(COM), ReaderConfig::default()).expect("port context");
         Self { sim, ports, reader, now: 1000 }
     }
 
@@ -408,14 +418,257 @@ fn led_commands_carry_the_board_and_the_colour() {
 }
 
 #[test]
-fn ports_that_fail_to_open_cannot_be_bound() {
+fn contested_ports_still_create_bindable_contexts() {
     let serial = SimSerial::new();
     serial.aime_reader(7).fail_open();
     let ports = ReaderPorts::new(Rc::new(serial), true);
-    let report = ports.open(&[3, 1007, 7, 1003]);
-    assert_eq!(report.opened, vec![3]);
-    assert_eq!(report.failed, vec![7]);
-    assert!(ports.bind(1007, ReaderConfig::default()).is_none());
+    assert_eq!(ports.open(&[3, 1007, 7, 1003]), vec![3, 7]);
+    assert!(ports.bind(1007, ReaderConfig::default()).is_some());
     assert!(ports.bind(1003, ReaderConfig::default()).is_some());
     assert_eq!(ports.close(), 0);
+}
+
+/// Programs only the external serial-device replies; the production driver and manager remain real.
+#[derive(Debug, Default)]
+struct Script {
+    replies: HashMap<u8, VecDeque<(u8, Vec<u8>)>>,
+    requests: Vec<wire::Request>,
+}
+
+#[derive(Debug, Clone)]
+struct ScriptSerial {
+    serial: SimSerial,
+    script: Rc<RefCell<Script>>,
+}
+
+impl ScriptSerial {
+    fn new(serial: SimSerial) -> Self {
+        Self { serial, script: Rc::default() }
+    }
+
+    fn reply(&self, command: u8, status: u8, payload: Vec<u8>) {
+        self.script.borrow_mut().replies.entry(command).or_default().push_back((status, payload));
+    }
+
+    fn rig(&self) -> Rig {
+        Rig::with_transport(self.serial.clone(), Rc::new(self.clone()))
+    }
+}
+
+impl SerialPorts for ScriptSerial {
+    fn open(&self, com: u16, settings: &SerialSettings) -> io::Result<Box<dyn SerialPort>> {
+        assert_eq!(settings.write_timeout, Duration::ZERO);
+        Ok(Box::new(ScriptPort {
+            line: self.serial.open(com, settings)?,
+            script: Rc::clone(&self.script),
+            assembler: wire::RequestAssembler::default(),
+            pending: VecDeque::new(),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct ScriptPort {
+    line: Box<dyn SerialPort>,
+    script: Rc<RefCell<Script>>,
+    assembler: wire::RequestAssembler,
+    pending: VecDeque<u8>,
+}
+
+impl SerialPort for ScriptPort {
+    fn bytes_to_read(&mut self) -> io::Result<usize> {
+        Ok(self.pending.len() + self.line.bytes_to_read()?)
+    }
+
+    fn bytes_to_write(&mut self) -> io::Result<usize> {
+        self.line.bytes_to_write()
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pending.is_empty() {
+            return self.line.read(buf);
+        }
+        let count = buf.len().min(self.pending.len());
+        for (slot, byte) in buf.iter_mut().zip(self.pending.drain(..count)) {
+            *slot = byte;
+        }
+        Ok(count)
+    }
+
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        let request = self.assembler.push(data).pop().expect("complete request");
+        let reply = {
+            let mut script = self.script.borrow_mut();
+            script.requests.push(request.clone());
+            script.replies.get_mut(&request.cmd).and_then(VecDeque::pop_front)
+        };
+        if let Some((status, payload)) = reply {
+            let mut frame = vec![
+                wire::SYNC,
+                (payload.len() + 6) as u8,
+                request.dst,
+                request.seq,
+                request.cmd,
+                status,
+                payload.len() as u8,
+            ];
+            frame.extend(payload);
+            frame.push(wire::checksum(&frame[1..]));
+            self.pending.extend(wire::stuff(&frame));
+            Ok(())
+        } else {
+            self.line.write(data)
+        }
+    }
+
+    fn drain(&mut self, timeout: Duration) -> io::Result<bool> {
+        assert_eq!(timeout, Duration::MAX, "synchronous writes have no drain cutoff");
+        self.line.drain(timeout)
+    }
+
+    fn purge(&mut self) -> io::Result<()> {
+        self.pending.clear();
+        self.line.purge()
+    }
+}
+
+#[test]
+fn context_survives_contention_and_releases_ownership_between_reader_and_led_work() {
+    let serial = SimSerial::new();
+    serial.aime_reader(COM);
+    let settings = SerialSettings { baud: 38400, ..Default::default() };
+    let competing_owner = serial.open(COM, &settings).expect("external owner");
+    let mut rig = Rig::with(serial.clone());
+    drop(competing_owner);
+    assert_eq!(rig.init(), InitStep::Done);
+    assert!(serial.open(COM, &settings).is_err());
+    rig.now += 2101;
+    rig.ports.tick(rig.now);
+    drop(serial.open(COM, &settings).expect("reader hold released"));
+    rig.reader.set_led_colour([1, 2, 3]).expect("queued after physical close");
+    rig.now += 20;
+    rig.ports.tick(rig.now);
+    assert!(serial.open(COM, &settings).is_err());
+    rig.ports.tick(rig.now + 351);
+    drop(serial.open(COM, &settings).expect("LED hold released"));
+    assert_eq!(rig.sim.requests().last().map(|entry| entry.request.payload.as_slice()), Some(&[1, 2, 3][..]));
+}
+
+#[test]
+fn identity_recognition_preserves_exact_prefix_version_and_led_presence_rules() {
+    let scripted = ScriptSerial::new(SimSerial::new());
+    scripted.reply(cmd::GET_FW_VERSION, 0, vec![0x9A]);
+    scripted.reply(cmd::GET_HW_VERSION, 0, b"TN32MSEC003S H/W".to_vec());
+    scripted.reply(cmd::LED_BOARD_INFO, 0, vec![b'A'; 63]);
+    let mut rig = scripted.rig();
+    assert_eq!(rig.init(), InitStep::Done);
+    let info = rig.reader.info();
+    assert_eq!(info.generation, 0);
+    assert_eq!(info.fw_version, "9a");
+    assert!(!info.led_present);
+    assert_eq!(info.led_fw_version, 0);
+
+    let scripted = ScriptSerial::new(SimSerial::new());
+    scripted.reply(cmd::LED_BOARD_INFO, 0, vec![b'L', 0xFF]);
+    let mut rig = scripted.rig();
+    assert_eq!(rig.init(), InitStep::Done);
+    let info = rig.reader.info();
+    let request = scripted
+        .script
+        .borrow()
+        .requests
+        .iter()
+        .find(|request| request.cmd == cmd::LED_BOARD_INFO)
+        .expect("board request")
+        .clone();
+    let checksum = wire::checksum(&[8, request.dst, request.seq, cmd::LED_BOARD_INFO, 0, 2, b'L', 0xFF]);
+    assert!(info.led_present);
+    assert_eq!(info.led_board_name, "L");
+    assert_eq!(info.led_fw_version, checksum);
+}
+
+#[test]
+fn binary_completion_status_not_image_size_controls_transfer() {
+    let serial = SimSerial::new();
+    serial.aime_reader(COM).set_generation(2);
+    let scripted = ScriptSerial::new(serial);
+    for _ in 0..48 {
+        scripted.reply(cmd::BIN_BLOCK, 0, Vec::new());
+    }
+    scripted.reply(cmd::BIN_BLOCK, 8, Vec::new());
+    let mut rig = scripted.rig();
+    let mut next_image = image(0x96);
+    next_image[..256].fill(0xA5);
+    rig.reader
+        .load_firmware(
+            &FirmwareFiles { bin_gen2: Some(image(0x95)), bin_gen3: Some(next_image), ..Default::default() },
+            true,
+        )
+        .expect("two images");
+    assert_eq!(drive_firmware(&mut rig), FirmwareStep::Done);
+    let script = scripted.script.borrow();
+    let blocks: Vec<_> = script.requests.iter().filter(|request| request.cmd == cmd::BIN_BLOCK).collect();
+    assert_eq!(blocks.len(), 49);
+    assert_eq!(blocks[48].payload, [0xA5; 256]);
+    assert_eq!(rig.reader.firmware_progress(), (48, 48));
+}
+
+#[test]
+fn a_new_firmware_load_resets_the_guard_but_restarting_the_same_update_does_not() {
+    let scripted = ScriptSerial::new(SimSerial::new());
+    scripted.reply(cmd::HEX_DATA, 2, Vec::new());
+    scripted.reply(cmd::HEX_DATA, 2, Vec::new());
+    let mut rig = scripted.rig();
+    let files =
+        FirmwareFiles { hex: Some(hex_file("TN32MSEC003S H/W Ver3.0", "F/W Ver1.3", 12)), ..Default::default() };
+    rig.reader.load_firmware(&files, false).expect("valid update");
+    assert_eq!(drive_firmware(&mut rig), FirmwareStep::Failed);
+    assert_eq!(scripted.script.borrow().requests.iter().filter(|request| request.cmd == cmd::HEX_DATA).count(), 2);
+    rig.reader.load_firmware(&files, false).expect("new update");
+    assert_eq!(drive_firmware(&mut rig), FirmwareStep::Done);
+}
+
+#[test]
+fn firmware_loaders_ignore_suffixes_after_the_native_data_limits() {
+    let mut rig = Rig::new();
+    let mut hex = hex_file("TN32MSEC003S H/W Ver3.0", "F/W Ver1.3", 350);
+    hex.extend_from_slice(b"not an Intel HEX record\n");
+    let mut bin = image(0x95);
+    bin.extend_from_slice(b"unused suffix");
+    rig.reader
+        .load_firmware(&FirmwareFiles { hex: Some(hex), bin_gen2: Some(bin), ..Default::default() }, true)
+        .expect("native loaders inspect only their bounded prefix");
+    assert_eq!(drive_firmware(&mut rig), FirmwareStep::Done);
+    assert_eq!(rig.reader.firmware_progress(), (350, 350));
+}
+
+#[test]
+fn mifare_block_two_family_replaces_the_key_b_authentication_kind() {
+    for (first, expected, valid) in [(0x01, 1, true), (0x21, 0, true), (0x31, 2, false)] {
+        let mut rig = Rig::new();
+        let mut code = [0x11; 10];
+        code[0] = first;
+        rig.sim.place_aime_card(code);
+        assert_eq!(rig.init(), InitStep::Done);
+        let (step, card) = rig.scan(3, 1000);
+        assert_eq!(step, PollStep::Finished);
+        assert_eq!(card.auth_kind, expected);
+        assert_eq!(card.cards[0].valid, valid);
+    }
+}
+
+#[test]
+fn felica_status_three_invalidates_physical_reader_readiness_before_retry_delivery() {
+    let scripted = ScriptSerial::new(SimSerial::new());
+    scripted.reply(cmd::FELICA_THROUGH, 3, Vec::new());
+    let mut rig = scripted.rig();
+    rig.sim.place_card(SimCard::FeliCaLite { idm: IDM, value: 2_000_000, slot: 5 });
+    assert_eq!(rig.init(), InitStep::Done);
+    let commands = rig.ports.unit_commands(rig.reader.id(), UnitSlot::default()).expect("bound reader");
+    assert!(commands.usable());
+    let (step, _) = rig.scan(2, 1000);
+    assert_eq!(step, PollStep::Finished);
+    assert!(!commands.usable());
+    assert_eq!(rig.init(), InitStep::Done);
+    assert!(commands.usable());
 }

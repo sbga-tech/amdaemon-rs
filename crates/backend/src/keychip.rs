@@ -22,8 +22,9 @@ pub struct Request {
     pub code: u32,
     /// The input buffer.
     pub input: Vec<u8>,
-    /// The capacity of the output buffer.
-    pub output_len: usize,
+    /// The retained output buffer; its length is the capacity supplied to the driver.
+    /// Bytes not written by a short-success reply remain unchanged.
+    pub output: Vec<u8>,
 }
 
 /// A failed request: the `GetLastError` value the completion rules test.
@@ -44,13 +45,22 @@ pub enum SubmitError {
     Failed(u32),
 }
 
+/// A successful completion: the full retained buffer and the driver's independent byte count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    /// Full output buffer, including bytes outside the reported transfer.
+    pub output: Vec<u8>,
+    /// Bytes reported by the driver, used only by variable-size operations.
+    pub transferred: usize,
+}
+
 /// State of the one request in flight.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Poll {
     /// `WaitForSingleObject(event, 0)` timed out.
     Pending,
-    /// The request finished: the reply bytes (as many as the driver returned) or the failure.
-    Done(Result<Vec<u8>, Failure>),
+    /// The request finished; fixed-width consumers must not truncate the retained output buffer.
+    Done(Result<Reply, Failure>),
 }
 
 /// A value of the keychip registry store.

@@ -265,7 +265,7 @@ impl ProcessPort for ProcessHandle {
     }
 
     fn local_now(&mut self) -> DateTime {
-        self.0.read(|core| core.clock.local_now())
+        self.0.read(|core| DateTime::from(core.clock.local_now()))
     }
 }
 
@@ -307,7 +307,7 @@ impl CommonPort for CommonHandle {
         self.0.guard()
     }
 
-    /// The platform reboot (`0x14024B8F0`): request, wait 20 s, latch 4105.
+    /// The platform reboot (`0x14024B8F0`): prepare, request and wait only when prepared, always latch 4105.
     fn reboot(&mut self) {
         self.0.with(|core| {
             let mut cx = Cx {

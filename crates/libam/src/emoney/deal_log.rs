@@ -5,6 +5,9 @@ use crate::emoney::{EMoneyDealInfo, LibamBrand};
 use crate::time::Tm;
 
 use crate::util::{tm_from_date_time, wide_array, wide_to_string};
+use aes::Aes128;
+use cbc::Decryptor;
+use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::NoPadding};
 
 /// Size of a persisted deal record.
 pub const RECORD_SIZE: usize = 68;
@@ -426,9 +429,25 @@ pub struct EmoneyInfo {
 }
 
 impl EmoneyInfo {
-    /// Wraps a stored image.
-    pub fn from_image(image: Vec<u8>) -> Self {
-        Self { image }
+    /// Loads the stored image, decrypting only flagged legacy ring-0 entries in memory.
+    /// Returns original load status 1 on key setup failure or 2 on record decryption failure.
+    pub fn from_image(image: Vec<u8>) -> Result<Self, u32> {
+        const KEY: [u8; 16] =
+            [0x35, 0x4b, 0x79, 0xc3, 0x1f, 0x23, 0x93, 0xb5, 0xbd, 0x78, 0x61, 0x57, 0x55, 0xd7, 0x0b, 0x03];
+        let mut info = Self { image };
+        let cap = info.ring_capacity();
+        for index in 0..info.ring_count(0) {
+            let at = info.slot(0, (info.head(0) + cap - 1 - index) % cap);
+            let record = &mut info.image[at..at + RECORD_SIZE];
+            if record[39] & 0x04 != 0 {
+                let mut iv = [0u8; 16];
+                iv.copy_from_slice(&record[40..56]);
+                let cipher = Decryptor::<Aes128>::new_from_slices(&KEY, &iv).map_err(|_| 1u32)?;
+                cipher.decrypt_padded_mut::<NoPadding>(&mut record[7..39]).map_err(|_| 2u32)?;
+                record[39] &= !0x04;
+            }
+        }
+        Ok(info)
     }
 
     /// The factory default image (`0x5555AAAA` placeholder, `0x1402C7CA0`).
@@ -533,12 +552,20 @@ impl EmoneyInfo {
         Some(DealRecord::from_bytes(&self.image[at..at + RECORD_SIZE]))
     }
 
-    /// Appends (`0x14025E200`), overwriting the oldest entry of a full ring.
-    pub fn ring_append(&mut self, ring: usize, record: &DealRecord) {
+    /// Appends (`0x14025E200`) with the native 36-byte TASMS extra record or legacy eight-byte IDM slot.
+    /// Ring-1 appends clear the corresponding legacy IDM slot; updates leave existing metadata intact.
+    pub fn ring_append(&mut self, ring: usize, record: &DealRecord, extra: &[u8; 36]) {
         let cap = self.ring_capacity();
         let head = self.head(ring);
         let at = self.slot(ring, head);
         self.image[at..at + RECORD_SIZE].copy_from_slice(&record.to_bytes());
+        if self.tasms() {
+            let at = Self::base(ring) + 344 + head * 36;
+            self.image[at..at + 36].copy_from_slice(extra);
+        } else {
+            let at = 1264 + head * 8;
+            self.image[at..at + 8].copy_from_slice(if ring == 0 { &extra[15..23] } else { &[0; 8] });
+        }
         let count = (self.ring_count(ring) + 1).min(cap);
         let base = Self::base(ring);
         self.image[base..base + 2].copy_from_slice(&(count as u16).to_le_bytes());
@@ -608,11 +635,14 @@ impl EmoneyInfo {
         if use_proxy { flag == 0 } else { flag == 1 }
     }
 
-    /// `0x14025F120` (2.5): stores the activation result. With the TASMS flag clear the authenticated-brand mask and
-    /// the raw server mask go to their own fields; with it set the low 24 bits of the raw mask replace the mask and the
-    /// flag is stored. The URL is always stored. `false` (nothing to save) when nothing changed.
+    /// `0x14025F120`: saves only when the existing format's masks or URL differ. A format-flag change alone
+    /// does not cause a save; a changed record adopts the requested format and URL.
     pub fn save_activation_info(&mut self, auth_mask: u32, raw_mask: u32, url: &str, tasms: bool) -> bool {
-        let before = self.image.clone();
+        let masks_changed = (!self.tasms() && u32::from_le_bytes(le32(&self.image[ENABLE_MASK..])) != auth_mask)
+            || self.raw_mask() != raw_mask;
+        if !masks_changed && self.url() == url {
+            return false;
+        }
         if tasms {
             self.image[ENABLE_MASK..ENABLE_MASK + 3].copy_from_slice(&raw_mask.to_le_bytes()[..3]);
             self.image[TASMS_FLAG] = 1;
@@ -621,7 +651,7 @@ impl EmoneyInfo {
             self.image[RAW_MASK..RAW_MASK + 4].copy_from_slice(&raw_mask.to_le_bytes());
         }
         self.set_url(url);
-        self.image != before
+        true
     }
 
     /// `0x14025F5E0`: zeroes the payload and keeps the TASMS flag.

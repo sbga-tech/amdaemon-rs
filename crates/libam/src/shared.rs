@@ -15,7 +15,6 @@ use crate::allnet::{AirPort, AuthPort};
 use crate::apm::ApmPort;
 use crate::appimage::AppImagePort;
 use crate::can::CanPort;
-use crate::clock::Clock;
 use crate::config::ConfigLoader;
 use crate::core::Core;
 use crate::credit::CreditPort;
@@ -62,6 +61,39 @@ impl Shared {
     }
 }
 
+/// The file loader shares the cabinet's backend without keeping a RefCell borrow across a callback.
+struct ConfigFs(Shared);
+
+impl backend::Fs for ConfigFs {
+    fn map(&self, path: &str) -> std::path::PathBuf {
+        self.0.read(|core| core.backend.fs.map(path))
+    }
+
+    fn full_path(&self, path: &str) -> String {
+        self.0.read(|core| core.backend.fs.full_path(path))
+    }
+
+    fn open(&self, path: &std::path::Path, options: backend::fs::FileOpen) -> std::io::Result<std::fs::File> {
+        self.0.read(|core| core.backend.fs.open(path, options))
+    }
+
+    fn metadata(&self, path: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
+        self.0.read(|core| core.backend.fs.metadata(path))
+    }
+
+    fn is_system(&self, metadata: &std::fs::Metadata) -> bool {
+        self.0.read(|core| core.backend.fs.is_system(metadata))
+    }
+
+    fn create_dir_link(&self, target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+        self.0.read(|core| core.backend.fs.create_dir_link(target, link))
+    }
+
+    fn remove_dir_link(&self, link: &std::path::Path) -> std::io::Result<()> {
+        self.0.read(|core| core.backend.fs.remove_dir_link(link))
+    }
+}
+
 /// The one shared libam. Every handle it returns shares the same state.
 #[derive(Debug, Clone)]
 pub struct Libam {
@@ -69,9 +101,9 @@ pub struct Libam {
 }
 
 impl Libam {
-    /// A libam that has not been initialised yet, on the given external interfaces and internal clock.
-    pub fn new(backend: Backend, clock: Box<dyn Clock>) -> Self {
-        Self { shared: Shared(Rc::new(RefCell::new(Core::new(backend, clock)))) }
+    /// A libam that has not been initialised yet, on the given external interfaces.
+    pub fn new(backend: Backend) -> Self {
+        Self { shared: Shared(Rc::new(RefCell::new(Core::new(backend)))) }
     }
 
     /// `am::Interface`.
@@ -81,7 +113,7 @@ impl Libam {
 
     /// The configuration loader behind the cabinet-type callback.
     pub fn config_loader(&self) -> Box<dyn ConfigLoader> {
-        Box::new(crate::config::FileConfigLoader::new())
+        Box::new(crate::config::FileConfigLoader::new(Box::new(ConfigFs(self.shared.clone()))))
     }
 
     /// `ErrorPort`.

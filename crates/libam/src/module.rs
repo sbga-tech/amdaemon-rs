@@ -21,8 +21,8 @@
 use crate::config::AmConfig;
 use crate::interface::LibamEvent;
 
-use crate::clock::Clock;
 use backend::Backend;
+use backend::Clock;
 
 /// `am::*::Manager` state word as the original numbers it: 0 uninitialised, 1 initialised/setting up, 2 ready,
 /// 3 ready with an error latched (modules differ in which values they use; see each module).

@@ -1,10 +1,11 @@
 //! NVRAM: the two backup files and the record library on top of them (`spec/libam/storage.md` part 3,
 //! `spec/libam/usbio.md` 6), and the `AppInfo` backup area manager.
 //!
-//! * [`NvramContext`]: `amSysFileInit` + `amBackupInit` (`sysfile.dat`, 24576 bytes, in the directory the registry
-//!   value `AMFS` names) plus the application file `appfile.dat` (8 MiB, one per game id, below the registry value
-//!   `APPDATA`). Both files are plain files forced to their exact size; records are CRC-32 framed with a mirror
-//!   copy ([`records`]).
+//! * [`NvramContext`]: `amSysFileInit` + `amBackupInit` (`sysfile.dat`, 24576 bytes, below AMFS) plus
+//!   `appfile.dat` (8 MiB, one per game id, below APPDATA). Registry roots use the native raw byte bounds
+//!   (AMFS522, APPDATA520) and missing-terminator-room checks before normalization; AMFS has retry100,
+//!   APPDATA retry5, separately for metadata/data. Files are forced to their exact size; records are
+//!   CRC-32 framed with a mirror copy ([`records`]).
 //! * [`AppInfoManager`]: the daemon-visible backup area (`storage.md` 3.7) with its journal. Its state word
 //!   reaches 6 when the area is loaded; `allReady` needs exactly that (`core.main.allready`).
 //!
@@ -46,7 +47,7 @@ mod tests;
 use std::path::{Path, PathBuf};
 
 use crate::registry_keys::MOUNT_KEY;
-use backend::{Backend, KeyMode, RegValue};
+use backend::{Backend, KeyMode, RegistryOptions};
 
 pub use app_info::{AppInfoManager, SetupInputs};
 pub use device::{ALIGNMENT, Device};
@@ -76,8 +77,8 @@ pub enum NvramError {
     /// The application file needs a valid game id (`Game ID is invalid.`).
     #[error("invalid game id")]
     NoGameId,
-    /// The root and game id do not fit the 260-character path limit (`storage.md` 3.3.2 step 4).
-    #[error("application file path too long")]
+    /// The system/application root and final path exceed their separate UTF-16 capacities.
+    #[error("NVRAM file path too long")]
     PathTooLong,
     /// A device file could not be created or opened.
     #[error("device file unavailable: {0}")]
@@ -141,24 +142,29 @@ impl NvramContext {
         self.open_app_file(backend, game_id)
     }
 
-    /// Closes the application file (the last holder released it) and opens the one of `game_id`
-    /// (`amAppFileInitEx`, `storage.md` 3.3.2). A failure leaves the application file closed. Every successful
-    /// open bumps [`Self::app_generation`].
+    /// Opens the application file (`amAppFileInitEx`, `storage.md` 3.3.2). Cabinet root/final-path limits count
+    /// UTF-16 units, but the game id contributes its CP932 narrow-byte length. Checks precede mapping and IO.
+    /// A failure leaves it closed; successful opens bump [`Self::app_generation`].
     pub fn open_app_file(&mut self, backend: &mut Backend, game_id: Option<GameId>) -> Result<(), NvramError> {
         self.close_app_file();
         let id = game_id.ok_or(NvramError::NoGameId)?;
-        let root = match backend.registry.read(MOUNT_KEY, KeyMode::CreateVolatile, "APPDATA") {
-            Ok(RegValue::Text(text)) => text,
-            _ => return Err(NvramError::NoAppData),
-        };
+        let options = RegistryOptions::read(MOUNT_KEY, KeyMode::CreateVolatile, "APPDATA");
+        let root = backend.registry.read_text(MOUNT_KEY, options, "APPDATA", 520).map_err(|_| NvramError::NoAppData)?;
+        let id_text = id.to_string();
+        let id_bytes = crate::platform::storage::cp932_bytes(&id_text);
+        if id_bytes > 4 {
+            return Err(NvramError::NoGameId);
+        }
         let mut cabinet_path = root;
         if !cabinet_path.is_empty() && !cabinet_path.ends_with('\\') {
             cabinet_path.push('\\');
         }
-        if cabinet_path.len() + id.to_string().len() + 12 >= 260 {
+        if cabinet_path.encode_utf16().count() + id_bytes + 12 >= 260 {
             return Err(NvramError::PathTooLong);
         }
-        cabinet_path.push_str(&format!("{id}\\{APP_FILE_NAME}"));
+        cabinet_path.push_str(&id_text);
+        cabinet_path.push('\\');
+        cabinet_path.push_str(APP_FILE_NAME);
         let file = DeviceFile::open(backend.fs.as_ref(), &backend.fs.map(&cabinet_path), Device::Application.size())?;
         self.app = Some(file);
         self.app_game_id = Some(id);
@@ -192,13 +198,16 @@ impl NvramContext {
         self.generation
     }
 
+    /// `amSysFileInitEx`: a 261-unit root buffer, then root (including any separator) + 11 < 261.
     fn open_system_file(backend: &mut Backend) -> Result<(PathBuf, DeviceFile), NvramError> {
-        let mut mount = match backend.registry.read(MOUNT_KEY, KeyMode::CreateVolatile, "AMFS") {
-            Ok(RegValue::Text(text)) => text,
-            _ => return Err(NvramError::NoMountPath),
-        };
+        let options = RegistryOptions::read(MOUNT_KEY, KeyMode::CreateVolatile, "AMFS");
+        let mut mount =
+            backend.registry.read_text(MOUNT_KEY, options, "AMFS", 522).map_err(|_| NvramError::NoMountPath)?;
         if !mount.is_empty() && !mount.ends_with('\\') {
             mount.push('\\');
+        }
+        if mount.encode_utf16().count() + 11 >= 261 {
+            return Err(NvramError::PathTooLong);
         }
         mount.push_str(SYS_FILE_NAME);
         let path = backend.fs.map(&mount);

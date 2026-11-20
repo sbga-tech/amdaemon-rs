@@ -1,5 +1,5 @@
-//! The vendor video DLL `amVideo` (`spec/libam/platform.md` part C 2.7): the one call that applies the display
-//! setting. The registry bookkeeping around it is libam's (`libam::platform::video`).
+//! The vendor video DLL `amVideo` (`spec/libam/platform.md` C 2.7). An initialized session remains alive while
+//! libam maps the command result and commits the registry, then closes the DLL.
 
 use crate::Unsupported;
 
@@ -49,17 +49,25 @@ pub enum VideoError {
     Failed,
 }
 
+/// An initialized vendor session. Callers close it after result mapping and any registry commit.
+pub trait VideoSession {
+    /// Ordinal 3 `Command(ctx, request)` (command 2): codes 0 and 8..=12 commit settings before close.
+    fn command(&mut self, request: &DisplayRequest) -> Result<u32, VideoError>;
+
+    /// Ordinal 2 `Exit(ctx)`, then unload the DLL. The return from Exit is ignored.
+    fn close(self: Box<Self>);
+}
+
 /// The vendor video DLL (`amVideo`).
 pub trait VideoDriver {
-    /// `LoadLibraryW(library)`, ordinal 1 `Init`, ordinal 3 `Command(ctx, request)` (command 2), ordinal 2 `Exit`,
-    /// `FreeLibrary`. Returns the DLL's return code: 0 applied, 1 invalid argument, 4/5 unsupported, 8..=12 the
-    /// output verdicts.
-    fn apply(&mut self, library: &str, request: &DisplayRequest) -> Result<u32, VideoError>;
+    /// Load and validate mandatory Init/Exit exports, then initialize. Missing Command is checked only after
+    /// successful Init: return NotFound without Exit/unload, retaining the original module-lifetime exception.
+    fn begin(&mut self, library: &str) -> Result<Box<dyn VideoSession>, VideoError>;
 }
 
 /// No vendor display library.
 impl VideoDriver for Unsupported {
-    fn apply(&mut self, _library: &str, _request: &DisplayRequest) -> Result<u32, VideoError> {
+    fn begin(&mut self, _library: &str) -> Result<Box<dyn VideoSession>, VideoError> {
         Err(VideoError::NotFound)
     }
 }

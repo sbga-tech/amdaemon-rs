@@ -6,7 +6,7 @@ use flate2::read::ZlibDecoder;
 
 use super::*;
 use crate::abaas::wire::{HEADER_LEN, derive_key, encode_response};
-use crate::mock::SimClock;
+use backend::mock::SimClock;
 use backend::mock::{SimFs, SimHttp};
 
 const FOLDER: &str = r"Y:\SDEY\abaas\";
@@ -111,7 +111,7 @@ fn polling_posts_the_encrypted_file_list_and_adopts_the_answer() {
     rig.engine.allow_execution(true, rig.clock.tick_ms());
     rig.update(8);
 
-    let requests = rig.http.requests();
+    let requests = rig.http.curl_requests();
     assert_eq!(requests[0].url, "http://SDEY.amlog.sys-all.net/api/polling");
     assert_eq!(requests[0].method, Method::Post);
     assert!(requests[0].headers.contains(&("User-Agent".to_owned(), "ABS/SDEY/ABCD0123456".to_owned())));
@@ -131,14 +131,22 @@ fn polling_posts_the_encrypted_file_list_and_adopts_the_answer() {
 fn an_upload_instruction_sends_one_segment_and_is_removed_after_the_last() {
     let mut rig = rig();
     rig.write_log("sub/b.log", b"abc");
-    rig.answer(r#"{"upload":[{"path":"sub\\b.log","next_segment":1}]}"#);
+    rig.answer(r#"{"settings":{"max_bandwidth":16},"upload":[{"path":"sub\\b.log","next_segment":1}]}"#);
     rig.answer("{}");
     rig.engine.allow_execution(true, rig.clock.tick_ms());
     rig.update(16);
 
-    let requests = rig.http.requests();
+    let requests = rig.http.curl_requests();
     assert_eq!(requests.len(), 2, "{requests:?}");
     assert_eq!(requests[1].url, "http://SDEY.d-amlog.sys-all.net/up/logdata");
+    assert_eq!(requests[0].options.connect_timeout, Duration::from_secs(30));
+    assert_eq!(requests[0].options.total_timeout, None);
+    assert_eq!(requests[0].options.low_speed, Some(LowSpeed { bytes_per_second: 1024, time: Duration::from_secs(30) }));
+    assert_eq!(requests[0].options.proxy, ProxyPolicy::CurlEnvironment);
+    assert_eq!(requests[0].options.max_send_speed, Some(128 << 10));
+    assert_eq!(requests[0].options.max_receive_speed, Some(128 << 10));
+    assert_eq!(requests[1].options.max_send_speed, Some(2 << 10));
+    assert_eq!(requests[1].options.max_receive_speed, Some(2 << 10));
     let json = request_json(&requests[1].body);
     assert!(json.contains(r#""file":{"path":"sub\\b.log","size":3,"mtime":""#), "{json}");
     assert!(json.contains(r#""md5":"900150983CD24FB0D6963F7D28E17F72","#), "{json}");
@@ -152,22 +160,22 @@ fn a_server_failure_retries_after_the_table_wait() {
     rig.engine.allow_execution(true, rig.clock.tick_ms());
     rig.update(8);
     // No answer is queued: the poll fails, the retry wait of 60 s starts.
-    assert_eq!(rig.http.requests().len(), 1);
+    assert_eq!(rig.http.curl_requests().len(), 1);
     assert!(!rig.engine.alive());
     assert_eq!(rig.engine.file_count(), -1);
     rig.clock.advance_ms(59_000);
     rig.update(4);
-    assert_eq!(rig.http.requests().len(), 1);
+    assert_eq!(rig.http.curl_requests().len(), 1);
     rig.clock.advance_ms(2_000);
     rig.update(8);
-    assert_eq!(rig.http.requests().len(), 2);
+    assert_eq!(rig.http.curl_requests().len(), 2);
     // The second failure waits 120 s.
     rig.clock.advance_ms(100_000);
     rig.update(8);
-    assert_eq!(rig.http.requests().len(), 2);
+    assert_eq!(rig.http.curl_requests().len(), 2);
     rig.clock.advance_ms(21_000);
     rig.update(8);
-    assert_eq!(rig.http.requests().len(), 3);
+    assert_eq!(rig.http.curl_requests().len(), 3);
 }
 
 #[test]
@@ -186,7 +194,7 @@ fn error_messages_are_queued_and_sent_in_notices_of_ten() {
     rig.engine.allow_execution(true, rig.clock.tick_ms());
     rig.update(24);
 
-    let requests = rig.http.requests();
+    let requests = rig.http.curl_requests();
     assert_eq!(requests.len(), 3, "{requests:?}");
     assert_eq!(requests[1].url, "http://SDEY.amlog.sys-all.net/api/notice");
     let first = request_json(&requests[1].body);
@@ -208,7 +216,7 @@ fn the_application_queue_holds_one_hundred_messages() {
     rig.answer("{}");
     rig.engine.allow_execution(true, rig.clock.tick_ms());
     rig.update(16);
-    let json = request_json(&rig.http.requests()[1].body);
+    let json = request_json(&rig.http.curl_requests()[1].body);
     assert!(json.contains(r#""content":"[LIB MESSAGE] 100 error messages were detected.""#), "{json}");
 }
 
@@ -218,7 +226,7 @@ fn a_missing_log_folder_fails_the_poll_and_reports_it() {
     std::fs::remove_dir_all(rig.paths.map(FOLDER)).unwrap();
     rig.engine.allow_execution(true, rig.clock.tick_ms());
     rig.update(2);
-    assert!(rig.http.requests().is_empty());
+    assert!(rig.http.curl_requests().is_empty());
     assert_eq!(rig.engine.lib_messages.len(), 1);
     assert_eq!(rig.engine.lib_messages[0].content, format!("[LIB MESSAGE] cannot open {FOLDER}*"));
     let _ = &rig.dir;
@@ -230,7 +238,7 @@ fn a_server_delete_instruction_removes_only_an_unchanged_file() {
     rig.write_log("old.log", b"x");
     rig.write_log("new.log", b"y");
     let host_old = rig.paths.map(&format!("{FOLDER}old.log"));
-    let stamp = files::file_stamp(std::fs::metadata(&host_old).unwrap().modified().unwrap());
+    let stamp = files::file_stamp(std::fs::metadata(&host_old).unwrap().modified().unwrap(), &rig.clock);
     rig.answer(&format!(
         r#"{{"delete":[{{"path":"old.log","mtime":"{stamp}"}},{{"path":"new.log","mtime":"19990101000000"}}]}}"#
     ));
@@ -239,4 +247,31 @@ fn a_server_delete_instruction_removes_only_an_unchanged_file() {
     assert!(!host_old.exists());
     assert!(rig.paths.map(&format!("{FOLDER}new.log")).exists());
     assert!(rig.engine.deletes.is_empty());
+}
+
+#[test]
+fn a_pending_response_does_not_hold_frames_and_is_cancelled_when_execution_stops() {
+    let mut rig = rig();
+    rig.http.pause_curl(true);
+    rig.answer("{}");
+    rig.engine.allow_execution(true, rig.clock.tick_ms());
+    rig.update(8);
+    // Frames and application messages remain usable while the network is pending, even past 30 seconds.
+    rig.clock.advance_ms(120_000);
+    rig.update(100);
+    assert_eq!(rig.engine.set_error_message("still updating", &rig.clock), 0);
+    assert!(!rig.engine.alive());
+    assert_eq!(rig.engine.file_count(), -1);
+    rig.engine.allow_execution(false, rig.clock.tick_ms());
+    rig.http.pause_curl(false);
+    rig.update(8);
+    assert!(!rig.engine.alive());
+    assert_eq!(rig.engine.file_count(), -1);
+    // The abandoned success must not leak into the next sequence.
+    rig.answer("{}");
+    rig.answer("{}"); // The application message queued while pending is then delivered as a notice.
+    rig.engine.allow_execution(true, rig.clock.tick_ms());
+    rig.update(8);
+    assert!(rig.engine.alive());
+    assert_eq!(rig.engine.file_count(), 0);
 }

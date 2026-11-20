@@ -18,7 +18,8 @@ struct State {
 }
 
 /// Scripted DNS. [`SimDns::set_host`] with `None` makes the name fail; an unscripted name fails too. Lookups
-/// answer at once and ignore the time limit.
+/// answer at once and ignore the time limit. State is shared with the auth DNS worker, so changing a host
+/// affects the next scheduled ticket attempt, not a result or back-off already in progress.
 #[derive(Debug, Clone)]
 pub struct SimDns {
     state: Arc<Mutex<State>>,

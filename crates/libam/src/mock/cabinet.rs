@@ -32,8 +32,11 @@ pub(super) fn seed_healthy_cabinet(root: &Path, registry: &SimRegistry, system: 
     registry.set(MOUNT_KEY, "AMFS", RegValue::Text(r"C:\amfs".into()));
     registry.set(MOUNT_KEY, "APPDATA", RegValue::Text(r"C:\appdata\".into()));
     system.state.borrow_mut().computer_name = Some("ABCD01234567890".into());
-    // amNetwork reads the keychip's network (`serverIpIpv4`) through the registry, not the keychip driver.
+    // Classification uses the setup-validated driver snapshot; LAN/delivery query the independent raw store.
     registry.set(r"System\Sega\SystemProperty\keychip", "serverIpIpv4", RegValue::Binary(vec![192, 168, 0, 0]));
+    registry.set(r"System\Sega\SystemProperty\keychip", "gameId", RegValue::Binary(b"SDAA".to_vec()));
+    registry.set(r"System\Sega\SystemProperty\keychip", "keychipId", RegValue::Binary(b"A63E-01E12345678".to_vec()));
+    registry.set(crate::registry_keys::MASTER_KEY, "AppLoaderCount", RegValue::Dword(1));
     // A failure leaves the directory or file missing, which libam reports like a cabinet without it.
     for dir in ["amfs", "appdata"] {
         let _ = std::fs::create_dir_all(root.join("c").join(dir));

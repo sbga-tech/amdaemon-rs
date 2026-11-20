@@ -12,9 +12,9 @@
 
 mod deliver_beacon;
 mod deliver_dli;
-mod deliver_fetcher;
-mod deliver_icf;
-mod deliver_image;
+pub mod deliver_fetcher;
+pub(crate) mod deliver_icf;
+pub(crate) mod deliver_image;
 mod delivery_port;
 mod engine;
 mod net_manager;
@@ -33,6 +33,7 @@ pub use delivery_port::{
     DELIVERY_SOURCE_CAPACITY, DownloadProgress, ImageInfo, ImageKind, LanInstallHandle, LanInstallMode, LanInstallPort,
     NetDeliveryHandle, NetDeliveryPort, TimeInfo,
 };
+pub(crate) use engine::ProbeTrace;
 pub use engine::{AmNetwork, PropertyBuffer, TraceState};
 pub use laninstall::NetInstall;
 pub use netdeliver::NetDeliver;
@@ -151,9 +152,10 @@ impl Network {
         self.state = 1;
     }
 
-    /// `0x140246E20`, once per Operating frame. `keychip_done` is the keychip state in {2, 3} and
-    /// `keychip_error` its error cell (M.6.3).
-    pub fn update(&mut self, cx: &mut Cx<'_>, keychip_done: bool, keychip_error: ErrorCell) {
+    /// `0x140246E20`, once per Operating frame. The keychip gate and its setup-validated network snapshot are
+    /// supplied together; setup never substitutes a later registry value or zero on a failed property read.
+    pub fn update(&mut self, cx: &mut Cx<'_>, keychip_done: bool, keychip_error: ErrorCell, network_address: u32) {
+        self.engine.set_keychip_address(network_address);
         if !self.config.enable {
             return;
         }
@@ -194,7 +196,7 @@ impl Network {
             match load {
                 Ok(image) => {
                     self.stored = Some(Property::from_words(record_words(&image)));
-                    self.ip.keychip_net = self.engine.keychip_address(&mut *cx.backend.registry);
+                    self.ip.keychip_net = self.engine.keychip_address();
                     self.restart(cx);
                     self.stage = 2;
                 }

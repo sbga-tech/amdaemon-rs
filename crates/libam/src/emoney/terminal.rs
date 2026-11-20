@@ -1,18 +1,20 @@
-//! The terminal info of the Manager (`spec/libam/payment.md` PayEmSvc 9.2 / 9.3): the certificate directory below
-//! the AMFS mount, the terminal id and serial, the client certificate and its password.
+//! Terminal identity and certificate staging below AMFS. Directory creation uses the shared cabinet-path
+//! UTF-16/CP932 preconditions; certificate writes deny other handles and request durability before SDK import.
 
+use std::io::Write;
 use std::time::SystemTime;
 
 use crate::registry_keys::MOUNT_KEY;
-use backend::{Backend, Fs, KeyMode, RegValue};
+use backend::{Backend, Fs, KeyMode, RegistryAccess, RegistryGuard, RegistryOptions};
 
 /// Longest terminal id (31 wide characters including the terminator).
 const ID_MAX: usize = 30;
 
-/// `0x140270250`: `<AMFS>\emoney\` from the registry value `AMFS` of the mount key; `None` when the key or the value
-/// cannot be read.
+/// `0x140270250`: `<AMFS>\emoney\` from a direct, unguarded REG_SZ query with a 520-byte bound.
+/// This wrapper does not participate in the ordinary AMFS amy contention/retry protocol.
 pub fn resolve_dir(backend: &mut Backend) -> Option<String> {
-    let Ok(RegValue::Text(mount)) = backend.registry.read(MOUNT_KEY, KeyMode::Open, "AMFS") else { return None };
+    let options = RegistryOptions { mode: KeyMode::Open, access: RegistryAccess::Read, guard: RegistryGuard::Direct };
+    let mount = backend.registry.read_text(MOUNT_KEY, options, "AMFS", 520).ok()?;
     let mut dir = mount;
     if !dir.is_empty() && !dir.ends_with('\\') {
         dir.push('\\');
@@ -42,9 +44,9 @@ pub struct Terminal {
 }
 
 impl Terminal {
-    /// `0x140270B20`: the directory exists or can be created.
+    /// `0x140270B20`: the directory exists or passes the shared UTF-16/CP932 creation boundary.
     pub fn ensure_dir(&self, paths: &dyn Fs) -> bool {
-        std::fs::create_dir_all(paths.map(&self.dir)).is_ok()
+        crate::platform::storage::create_folder(paths, &self.dir) == 0
     }
 
     /// `0x140270430(serial, password, rescan, keychipBlock)` (state 3): `false` without a serial. With `rescan`
@@ -92,17 +94,20 @@ impl Terminal {
         }
     }
 
-    /// `0x1402707B0`: writes `<dir><id>.p12`; the id and the certificate path are then set (the caller sends the
-    /// certificate to the SDK). `false` on a file error or an unusable id.
+    /// `0x1402707B0`: exclusively creates/truncates `<dir><id>.p12`, requires a complete write, requests a flush
+    /// (its result is ignored), and closes before the caller imports the certificate into the SDK.
     pub fn store(&mut self, paths: &dyn Fs, id: &str, certificate: &[u8]) -> bool {
         let id: String = id.chars().take(ID_MAX).collect();
         if id.is_empty() || id.contains(['\\', '/', ':']) {
             return false;
         }
         let path = format!("{}{}.p12", self.dir, id);
-        if std::fs::write(paths.map(&path), certificate).is_err() {
+        let Ok(mut file) = paths.create_exclusive(&paths.map(&path)) else { return false };
+        if file.write(certificate).ok() != Some(certificate.len()) {
             return false;
         }
+        let _ = paths.flush(&file);
+        drop(file);
         self.id = id;
         self.certificate = path;
         self.certificate_accepted = false;
@@ -115,5 +120,31 @@ impl Terminal {
             let _ = std::fs::remove_file(paths.map(&self.certificate));
             self.certificate.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use backend::mock::SimFs;
+
+    #[test]
+    fn certificate_directory_capacity_counts_cp932_and_existing_directories_bypass_it() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = SimFs::new(root.path());
+        let base = format!("R:\\{}\\{}\\{}", "日".repeat(50), "日".repeat(50), "日".repeat(25));
+        // 260 CP932 bytes including trailing separator and NUL fits; 261 does not. Each host component
+        // fits its byte limit, so the cabinet conversion boundary decides.
+        let mut terminal = Terminal { dir: format!("{base}aaa\\"), ..Terminal::default() };
+        assert!(terminal.ensure_dir(&paths));
+        assert!(paths.map(&terminal.dir).is_dir());
+        assert!(terminal.store(&paths, "TERM", b"complete certificate"));
+        assert_eq!(std::fs::read(paths.map(&terminal.certificate)).unwrap(), b"complete certificate");
+
+        terminal.dir = format!("{base}aaaa\\");
+        assert!(!terminal.ensure_dir(&paths));
+        assert!(!paths.map(&terminal.dir).exists());
+        std::fs::create_dir_all(paths.map(&terminal.dir)).unwrap();
+        assert!(terminal.ensure_dir(&paths));
     }
 }

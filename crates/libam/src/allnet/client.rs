@@ -1,9 +1,36 @@
 //! The alAbEx job machine (`spec/libam/allnet.md` part 5 sections 2.1 to 2.4): the power-on and the download
-//! order, one HTTP stage per pump, the retry wait and the daily re-authentication.
+//! order, one nonblocking HTTP stage poll per pump, the retry wait and the daily re-authentication.
+//! Initialized power-on bytes and their token survive retries and daily jobs; only a new initialization rebuilds them.
+//! Title activation stages the original 787-byte PEM (including its NUL) and later loads that file alone.
+//! Staging failure is ignored, preserving the later CA-load failure/stale-file behavior rather than adding
+//! a new initialization failure. Title TLS has neither a CN pattern nor OCSP validation.
+//! Pending connect/send/receive work never advances a job; only a completed transport stage does.
+//! Parsed power-on notices are consumed once by alw immediately after pumping, including refusals;
+//! accounting's persistent system-auth trace is not tied to the later successful-auth commit.
 
-use super::abex::{self, Kind, Mode, Response, Session};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use super::abex::{self, Kind, Mode, Notice, Response, Session};
 use super::exchange::{Exchange, Poll, Target};
 use backend::tls::{TlsError, TlsProvider};
+
+const TITLE_CERT_DIR: &str = r"C:\Users\AppUser\temp\";
+// Original .rdata 0x140738AB0, written by 0x1403D8A60 with fwrite(..., 0x313, 1).
+const TITLE_CERTIFICATE: &[u8; 787] = b"-----BEGIN CERTIFICATE-----\n\
+MIICFzCCAYACCQC+7zNhYM/xVTANBgkqhkiG9w0BAQsFADBPMQswCQYDVQQGEwJK\n\
+UDEOMAwGA1UECAwFVG9reW8xEjAQBgNVBAcMCVNoaW5hZ2F3YTEcMBoGA1UECgwT\n\
+RGVmYXVsdCBDb21wYW55IEx0ZDAgFw0yMDAxMjMwMjA4MTlaGA8yMTE5MTIzMDAy\n\
+MDgxOVowTzELMAkGA1UEBhMCSlAxDjAMBgNVBAgMBVRva3lvMRIwEAYDVQQHDAlT\n\
+aGluYWdhd2ExHDAaBgNVBAoME0RlZmF1bHQgQ29tcGFueSBMdGQwgZ8wDQYJKoZI\n\
+hvcNAQEBBQADgY0AMIGJAoGBAKOMa21XOJCj2cUPlheloorZ2l2YdE78nx2WWD39\n\
+ms6sxY7XhDeu1YHRNN2AJhw4T3eXQCzmZhASbY1QvEOR9w9LCqQHSckVd3sUjosX\n\
+YZa8qr9SSBypTyZRxCfK84ImKc88cGGGmcDbtpSJWLZIrX3Vx2tg04O+aF4sO8QV\n\
+LaqXAgMBAAEwDQYJKoZIhvcNAQELBQADgYEAI+hvYxWempExqWCr/y+VBAUk0nkL\n\
+QgOt7jLgBSbB/sL+Jw+13n0xGlvpgBBVA7pUFB1LRhWUf1yBeBazJAroZDtu3xQ/\n\
+zd+MmhR5H/ZAsdagv4wTQ2foUhc6LfdPERFUGfmScuNCre2X0YpR++GkHqaXz7EV\n\
+rQsD6xKAYAh6Mbw=\n\
+-----END CERTIFICATE-----\n\0";
 
 /// `ALE_ABEX_STAT_*` values.
 pub mod stat {
@@ -74,7 +101,7 @@ struct Job {
     op: Op,
     step: Step,
     exchange: Option<Exchange>,
-    request: Vec<u8>,
+    request: Arc<[u8]>,
     raw: Vec<u8>,
 }
 
@@ -82,6 +109,8 @@ struct Job {
 pub struct Pump<'a> {
     /// The TLS provider.
     pub tls: &'a dyn TlsProvider,
+    /// The cabinet file system, where the title CA file lives.
+    pub fs: &'a dyn backend::Fs,
     /// `GetTickCount`.
     pub tick: u64,
     /// Local epoch seconds (`seconds since 1970 from the local fields`).
@@ -102,13 +131,17 @@ pub struct Abex {
     rand_off: u32,
     rand_wait: u32,
     response: Option<Response>,
+    pending_notice: Option<Notice>,
     dl: Option<Response>,
     token: u32,
+    /// Encoded request (including its token) built once in the native initialization/options window.
+    power_on: Option<Arc<[u8]>>,
     next_reauth: i64,
     triggered: bool,
     auth_mode: u32,
     socket_timeout: bool,
     failed_kind: Option<bool>,
+    title_ca: Option<PathBuf>,
 }
 
 impl Default for Abex {
@@ -124,23 +157,52 @@ impl Default for Abex {
             rand_off: 60,
             rand_wait: 0,
             response: None,
+            pending_notice: None,
             dl: None,
             token: 0,
+            power_on: None,
             next_reauth: 0,
             triggered: false,
             auth_mode: 1,
             socket_timeout: false,
             failed_kind: None,
+            title_ca: None,
         }
     }
 }
 
 impl Abex {
-    /// `alAbExInit` plus the options: `auth_mode` 1 queues the daily re-authentication itself.
-    pub fn init(&mut self, session: Session, auth_mode: u32) {
+    /// `alAbExInit` plus the options: prebuild the cached request; `auth_mode` 1 queues daily re-authentication.
+    pub fn init(&mut self, session: Session, auth_mode: u32, epoch: i64, tick: u64) -> Result<(), i32> {
         let (rand_off, rand_wait) = abex::serial_delays(&session.serial);
-        *self =
-            Self { session: Some(session), state: stat::START_WAIT, auth_mode, rand_off, rand_wait, ..Self::default() };
+        let token = abex::token(epoch as u32, &session.game_id, &session.serial, session.client_ip, tick);
+        let power_on = Arc::from(session.power_on_request(token)?);
+        *self = Self {
+            session: Some(session),
+            state: stat::START_WAIT,
+            auth_mode,
+            rand_off,
+            rand_wait,
+            token,
+            power_on: Some(power_on),
+            ..Self::default()
+        };
+        Ok(())
+    }
+
+    /// Stages title activation's exclusive CA file after initialization. The original ignores all helper errors.
+    pub fn stage_title_certificate(&mut self, fs: &dyn backend::Fs) {
+        if !self.session.as_ref().is_some_and(|session| session.mode == Mode::Title) {
+            return;
+        }
+        let directory = fs.map(TITLE_CERT_DIR);
+        self.title_ca = Some(directory.clone());
+        if std::fs::create_dir_all(&directory).is_err() {
+            return;
+        }
+        let path = directory.join("server.crt");
+        let _ = fs.write(&path, TITLE_CERTIFICATE);
+        self.title_ca = Some(path);
     }
 
     /// `alAbExTerminate`.
@@ -148,23 +210,14 @@ impl Abex {
         *self = Self::default();
     }
 
-    /// Replaces the `auth_data` text of the session (the Auth 2.0 token).
-    pub fn set_auth_data(&mut self, text: Option<String>) {
-        if let Some(session) = self.session.as_mut() {
-            session.auth_data = text;
-        }
-    }
-
-    /// Updates the traceroute hop count the request carries.
-    pub fn set_hops(&mut self, hops: i32) {
-        if let Some(session) = self.session.as_mut() {
-            session.hops = hops;
-        }
-    }
-
     /// `alAbExGetState`.
     pub fn state(&self) -> i32 {
         self.state
+    }
+
+    /// The receive-response callback payload, consumed exactly once for each parsed power-on.
+    pub fn take_notice(&mut self) -> Option<Notice> {
+        self.pending_notice.take()
     }
 
     /// Whether the first power-on finished and the session is authenticated.
@@ -198,7 +251,7 @@ impl Abex {
     }
 
     fn push(&mut self, op: Op) {
-        self.jobs.push(Job { op, step: Step::Start, exchange: None, request: Vec::new(), raw: Vec::new() });
+        self.jobs.push(Job { op, step: Step::Start, exchange: None, request: Arc::from([]), raw: Vec::new() });
     }
 
     /// `alAbExStart` (`0x1403D8B60`).
@@ -312,12 +365,23 @@ impl Abex {
                 let (addr, tls) = if op == Op::PowerOn { session.power_on_target() } else { session.dl_order_target() };
                 let name = match (session.mode, tls) {
                     (Mode::AuthData, true) => "*.auth.sys-all.net".to_owned(),
-                    (Mode::Title, true) => "at.sys-all.net".to_owned(),
+                    (Mode::Title, true) => String::new(),
                     _ => String::new(),
                 };
-                let target = Target { addr, port: if tls { 443 } else { 80 }, tls, server_name: name };
+                let target = Target {
+                    addr,
+                    port: if tls { 443 } else { 80 },
+                    tls,
+                    server_name: name,
+                    ca: (tls && session.mode == Mode::Title).then(|| {
+                        let path =
+                            self.title_ca.clone().unwrap_or_else(|| env.fs.map(&format!("{TITLE_CERT_DIR}server.crt")));
+                        env.fs.read(&path).map_err(|_| TlsError::Setup)
+                    }),
+                    ocsp: tls && session.mode == Mode::AuthData,
+                };
                 let request = std::mem::take(&mut self.jobs[0].request);
-                self.jobs[0].exchange = Some(Exchange::new(env.tls, target, request));
+                self.jobs[0].exchange = Some(Exchange::new(env.tls.open(), target, request));
                 self.jobs[0].step = Step::Connect;
             }
             Step::Connect | Step::Send | Step::Receive => {
@@ -325,8 +389,9 @@ impl Abex {
                     self.fail(env, kind, stat::SYSTEM);
                     return;
                 };
-                match exchange.step() {
-                    Poll::Pending => {
+                match exchange.step(env.tick) {
+                    Poll::Pending => {}
+                    Poll::Advanced => {
                         self.jobs[0].step = if step == Step::Connect { Step::Send } else { Step::Receive };
                     }
                     Poll::Done(raw) => {
@@ -369,10 +434,9 @@ impl Abex {
     fn build(&mut self, env: &Pump<'_>, op: Op, kind: Kind) {
         let Some(session) = self.session.as_ref() else { return };
         let built = if op == Op::PowerOn {
-            self.token = abex::token(env.epoch as u32, &session.game_id, &session.serial, session.client_ip, env.tick);
-            session.power_on_request(self.token)
+            self.power_on.as_ref().cloned().ok_or(-99)
         } else {
-            session.dl_order_request()
+            session.dl_order_request().map(Arc::from)
         };
         match built {
             Ok(request) => {
@@ -408,6 +472,7 @@ impl Abex {
         if op == Op::PowerOn {
             let mode = self.session.as_ref().map_or(Mode::Plain, |s| s.mode);
             let response = abex::parse_power_on(&text, mode, self.token);
+            self.pending_notice = response.notice;
             if response.result < 0 {
                 let rc = response.result;
                 self.response = Some(response);

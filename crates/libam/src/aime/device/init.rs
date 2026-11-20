@@ -3,7 +3,7 @@
 use super::InitStep;
 use super::ReaderInfo;
 use super::hub::Hub;
-use super::wire::cmd;
+use super::wire::{Response, cmd};
 
 /// MIFARE key slot A (`0x14071C5C0[0..6] ^ 0x8C`).
 pub(crate) const KEY_A: [u8; 6] = [0x60, 0x90, 0xD0, 0x06, 0x32, 0xF5];
@@ -40,10 +40,10 @@ fn text(payload: &[u8]) -> String {
     String::from_utf8_lossy(&payload[..end]).into_owned()
 }
 
-/// The firmware version answer (`0x30`): one byte on 2nd/3rd generation readers, text otherwise.
+/// The firmware version answer (`0x30`): a raw byte rendered as lowercase hex, or first-generation text.
 pub(super) fn store_fw(info: &mut ReaderInfo, payload: &[u8]) {
     if let [version] = payload[..] {
-        info.fw_version = format!("{version:02X}");
+        info.fw_version = format!("{version:02x}");
         info.fw_kind = version;
     } else {
         info.fw_version = text(payload);
@@ -59,10 +59,10 @@ pub(super) fn store_fw(info: &mut ReaderInfo, payload: &[u8]) {
     }
 }
 
-/// The hardware version answer (`0x32`): the string and the generation it names (E.3.2).
+/// Classifies the full generation-1 hardware prefix before the ordered generation-2/3 substring fallbacks.
 pub(super) fn store_hw(info: &mut ReaderInfo, payload: &[u8]) {
     let hw = text(&payload[..payload.len().min(63)]);
-    info.generation = if hw.starts_with("TN32MSEC003S H/W") {
+    info.generation = if hw.starts_with("TN32MSEC003S H/W Ver3.0") {
         1
     } else if hw.contains("15286") {
         2
@@ -74,22 +74,42 @@ pub(super) fn store_hw(info: &mut ReaderInfo, payload: &[u8]) {
     info.hw_version = hw;
 }
 
-/// The LED board info answer (`0xF0`): the name up to `0xFF`, then the version byte.
-pub(super) fn store_board(info: &mut ReaderInfo, payload: &[u8]) {
-    let split = payload.iter().position(|&byte| byte == 0xFF).unwrap_or(payload.len());
-    info.led_board_name = String::from_utf8_lossy(&payload[..split]).into_owned();
-    info.led_fw_version = payload.get(split + 1).copied().unwrap_or(0);
-    info.led_present = true;
+/// The LED handler scans decoded bytes 0..62 for FF, including the checksum just after a short payload.
+/// Its next-byte read is not constrained by paylen; the rest of the original decoded buffer is zero-filled.
+/// Without a terminator, existing presence and firmware-version state are retained.
+pub(super) fn store_board(info: &mut ReaderInfo, response: &Response) {
+    let payload = &response.payload;
+    let mut decoded = [0u8; 64];
+    let count = payload.len().min(decoded.len());
+    decoded[..count].copy_from_slice(&payload[..count]);
+    if let Some(slot) = decoded.get_mut(payload.len()) {
+        let header = [
+            (payload.len() as u8).wrapping_add(6),
+            response.dst,
+            response.seq,
+            response.cmd,
+            response.status,
+            payload.len() as u8,
+        ];
+        *slot = payload.iter().chain(&header).fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+    }
+    if let Some(split) = decoded[..63].iter().position(|&byte| byte == 0xFF) {
+        info.led_board_name = text(&decoded[..split]);
+        info.led_fw_version = decoded[split + 1];
+        info.led_present = true;
+    }
 }
 
 impl Hub {
     /// One call of the init machine.
     pub(super) fn init_step(&mut self, u: usize, now: u64) -> InitStep {
+        if !self.units[u].unit_error {
+            self.touch_reader(u, now);
+        }
         self.pump(now);
         let timeout = self.units[u].config.command_timeout_ms;
         let board_timeout = self.units[u].config.board_timeout_ms;
         let unit = &mut self.units[u];
-        unit.rw = true;
         if unit.stop
             && matches!(
                 unit.init_state,
@@ -177,7 +197,7 @@ impl Hub {
             }
             state::WAIT_BOARD => {
                 if let Some(response) = self.take_response(u, cmd::LED_BOARD_INFO) {
-                    store_board(&mut self.units[u].info, &response.payload);
+                    store_board(&mut self.units[u].info, &response);
                     self.units[u].init_state = state::SEND_KEY_B;
                 } else if self.units[u].expired(now) {
                     return self.init_failed(u, cmd::LED_BOARD_INFO);

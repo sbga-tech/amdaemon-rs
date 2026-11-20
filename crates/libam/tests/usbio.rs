@@ -3,13 +3,14 @@
 use std::fs;
 
 use backend::hid::{REPORT_LEN, Report};
+use backend::mock::SimClock;
 use backend::mock::hid::product_string;
 use backend::mock::{SimFs, SimHid, SimRegistry, SimServices};
 use backend::{Fs, RegValue};
 use libam::Libam;
 use libam::config::{Pair, UsbIoFuncs, UsbIoNode, WideStr};
 use libam::interface::{AmInterface, CabinetAppConfig, LibamEvent, LibamwConfig};
-use libam::mock::{SIMULATED_RESOURCE_PATH, SimBackend, SimClock};
+use libam::mock::{SIMULATED_RESOURCE_PATH, SimBackend};
 use libam::nvram::{NvramContext, Record};
 use libam::result::AmError;
 use libam::usbio::{BoardIoPort, FirmwareEvent, FirmwareStatus, UsbDeviceEvent, UsbDevicePort, UsbIoPort};
@@ -118,7 +119,7 @@ impl Cabinet {
         sim_setup(&sim);
         let (usbio_sim, registry, clock, services) =
             (sim.hid.clone(), sim.registry.clone(), sim.clock.clone(), sim.services.clone());
-        let libam = Libam::new(backend, Box::new(sim.clock.clone()));
+        let libam = Libam::new(backend);
         let interface = libam.interface();
         let (usb_io, usb_device, board_io) = (libam.usb_io(), libam.usb_device(), libam.board_io());
         let mut cabinet = Self {
@@ -297,6 +298,31 @@ fn boards_of_another_maker_are_ignored() {
         sim.add_board("OTHER", &product_string("BD001", 1, 2, 0, "CHIP", 1, FUNCTIONS));
     });
     assert_eq!(fatal_errors(&events), [0x1901], "{events:?}");
+}
+
+#[test]
+fn discovery_uses_native_hex_and_rejects_malformed_checksum_or_padding() {
+    let (cabinet, events) = Cabinet::operating(|sim| {
+        sim.add_board("SEGA", "I/O CONTROL BD;BD001; +0x1;0X2; -FFFFFFFF;CHIP;0x1;SWIN=0x1,0xA_COININ=2_ADIN=2,A_ROTIN=2_GOUT=0x10_PWMOUT=3");
+    });
+    assert!(fatal_errors(&events).is_empty(), "{events:?}");
+    assert_eq!(cabinet.usb_io.node_info(0).expect("accepted descriptor").revision, 2);
+
+    let cases = [
+        format!("I/O CONTROL BD;BD001;1;2;;CHIP;1;{FUNCTIONS}"),
+        format!("I/O CONTROL BD;BD001;1;2;10000;CHIP;1;{FUNCTIONS}"),
+        format!("I/O CONTROL BD;BD001;1;2;FFFFx;CHIP;1;{FUNCTIONS}"),
+        format!("I/O CONTROL BD ;BD001;1;2;0;CHIP;1;{FUNCTIONS}"),
+        format!("I/O CONTROL BD;BD001    ;1;2;0;CHIP;1;{FUNCTIONS}"),
+        format!("I/O CONTROL BD;BD001;1;2;0;😀😀😀;1;{FUNCTIONS}"),
+        format!("I/O CONTROL BD;BD001;{}1;2;0;CHIP;1;{FUNCTIONS}", "0".repeat(110)),
+    ];
+    for product in cases {
+        let (_, events) = Cabinet::operating(|sim| {
+            sim.add_board("SEGA", &product);
+        });
+        assert_eq!(fatal_errors(&events), [0x1901], "{product:?}: {events:?}");
+    }
 }
 
 #[test]

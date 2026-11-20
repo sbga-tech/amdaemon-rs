@@ -4,11 +4,11 @@
 //! VFD. [`SerialPort`] is one open port. `open` returns at once; a write queues and [`SerialPort::drain`] waits
 //! until the port has accepted it. A read returns only bytes that have already arrived.
 //!
-//! [`SerialportPorts`] is the default implementation, the `serialport` crate. A write is handed to a thread that
-//! owns a duplicate of the port, so the caller returns while the operating system accepts the bytes. The thread's
-//! queue length is what [`SerialPort::bytes_to_write`] reports. The port's own write timeout is
-//! [`SerialSettings::write_timeout`]: zero is the crate's "no timeout", which on Windows is a `COMMTIMEOUTS` value
-//! of zero (a synchronous `WriteFile` that does not time out).
+//! [`SerialportPorts`] uses the maintained `serialport` crate. A worker owns a duplicate for synchronous writes;
+//! purge invalidates its application queue and cancels active I/O. Dropping a port stops and joins that worker
+//! so every handle is released before a new exclusive acquisition.
+//! The Aime manager waits for write completion without a separate drain timeout. On Windows, zero write timeout
+//! also selects all-zero native `COMMTIMEOUTS`, rather than the crate's special immediate-read timeout values.
 //!
 //! The device name of COM port `n` is backend configuration: [`SerialportPorts::new`] opens `\\.\COM<n>` (the
 //! `\\.\` prefix is what `CreateFile` requires for COM10 and above; the reader used to open that form and the
@@ -21,6 +21,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serialport::ClearBuffer;
+
+use crate::Unsupported;
 
 /// Bits in one character.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -60,13 +62,35 @@ pub enum FlowControl {
     /// No flow control.
     #[default]
     None,
-    /// CTS/RTS hardware flow control.
+    /// Gate outgoing bytes on CTS. RTS receive policy is selected independently by [`SerialSettings::rts`].
     Hardware,
+}
+
+/// Host receive-readiness policy, independent of CTS output gating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RtsControl {
+    /// Leave RTS deasserted.
+    #[default]
+    Disabled,
+    /// Keep RTS asserted.
+    Enabled,
+    /// Let the Windows driver assert RTS according to its receive-buffer capacity.
+    Handshake,
+}
+
+/// Device-specific native COM policies not exposed by `serialport`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SerialProfile {
+    /// Normal crate configuration; zero write timeout retains the Aime all-zero COMMTIMEOUTS policy.
+    #[default]
+    Standard,
+    /// AS-6DB: abort on line error, continue TX on XOFF, explicit limits/control characters and immediate reads.
+    As6db,
 }
 
 /// Line parameters applied when a port is opened.
 ///
-/// The default is 9600 baud, 8 data bits, no parity, one stop bit, no flow control, DTR left alone and no write
+/// The default is 9600 baud, 8 data bits, no parity, one stop bit, no flow control, DTR/RTS disabled and no write
 /// timeout. Each device replaces the fields it does not share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SerialSettings {
@@ -80,6 +104,10 @@ pub struct SerialSettings {
     pub stop_bits: StopBits,
     /// Output flow control.
     pub flow_control: FlowControl,
+    /// RTS receive-side line policy; independent from CTS output flow control.
+    pub rts: RtsControl,
+    /// Additional native DCB and timeout policy for this device.
+    pub profile: SerialProfile,
     /// Assert DTR while the port is open.
     pub dtr: bool,
     /// How long one queued write may take. [`Duration::ZERO`] does not time out.
@@ -94,6 +122,8 @@ impl Default for SerialSettings {
             parity: Parity::None,
             stop_bits: StopBits::One,
             flow_control: FlowControl::None,
+            rts: RtsControl::Disabled,
+            profile: SerialProfile::Standard,
             dtr: false,
             write_timeout: Duration::ZERO,
         }
@@ -105,6 +135,13 @@ impl Default for SerialSettings {
 pub trait SerialPorts: Debug {
     /// Opens `COM<com>` exclusively with `settings` and purges both queues.
     fn open(&self, com: u16, settings: &SerialSettings) -> io::Result<Box<dyn SerialPort>>;
+}
+
+/// A cabinet without COM ports: every port is missing.
+impl SerialPorts for Unsupported {
+    fn open(&self, _com: u16, _settings: &SerialSettings) -> io::Result<Box<dyn SerialPort>> {
+        Err(io::ErrorKind::NotFound.into())
+    }
 }
 
 /// One open COM port.
@@ -130,7 +167,7 @@ pub trait SerialPort: Debug {
     /// [`Duration::MAX`] waits without a limit. A write error is `Err`.
     fn drain(&mut self, timeout: Duration) -> io::Result<bool>;
 
-    /// Discards both queues.
+    /// Discards both queues, including application jobs, and cancels any active write before returning.
     fn purge(&mut self) -> io::Result<()>;
 }
 
@@ -174,29 +211,45 @@ impl SerialPorts for SerialportPorts {
         if settings.dtr {
             builder = builder.dtr_on_open(true);
         }
+        #[cfg(not(windows))]
         let port = builder.open().map_err(io::Error::from)?;
+        #[cfg(windows)]
+        let port: Box<dyn serialport::SerialPort> = {
+            let port = builder.open_native().map_err(io::Error::from)?;
+            crate::windows::serial::configure(&port, settings)?;
+            Box::new(port)
+        };
         port.clear(ClearBuffer::All).map_err(io::Error::from)?;
         let writer = port.try_clone().map_err(io::Error::from)?;
         let shared = Arc::new((Mutex::new(Shared::default()), Condvar::new()));
         let (sender, receiver) = std::sync::mpsc::channel();
         let queue = Arc::clone(&shared);
-        thread::spawn(move || writer_loop(writer, receiver, queue));
-        Ok(Box::new(Port { read: port, jobs: Some(sender), shared }))
+        let worker = thread::spawn(move || writer_loop(writer, receiver, queue));
+        Ok(Box::new(Port { read: port, jobs: Some(sender), shared, worker: Some(worker) }))
     }
 }
 
-/// Bytes the writer thread has not finished sending, and the first error it hit.
+/// Queue generation and completion state shared with the synchronous writer.
 #[derive(Debug, Default)]
 struct Shared {
     queued: usize,
     error: Option<io::Error>,
+    stopping: bool,
+    generation: u64,
+    active: bool,
 }
 
-/// One open port: reads use `read`, writes go through `jobs`.
+struct WriteJob {
+    generation: u64,
+    data: Vec<u8>,
+}
+
+/// One open port: the writer duplicate is joined on close so it cannot retain exclusive ownership.
 struct Port {
     read: Box<dyn serialport::SerialPort>,
-    jobs: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    jobs: Option<std::sync::mpsc::Sender<WriteJob>>,
     shared: Arc<(Mutex<Shared>, Condvar)>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for Port {
@@ -208,10 +261,17 @@ impl std::fmt::Debug for Port {
 
 impl Drop for Port {
     fn drop(&mut self) {
-        let _ = self.read.clear(ClearBuffer::Output);
-        // Closing the channel lets the writer finish its current write and exit. It is not joined: a stuck
-        // `WriteFile` must not hold the thread that dropped the port.
+        {
+            let mut guard = self.shared.0.lock().unwrap_or_else(|poison| poison.into_inner());
+            guard.stopping = true;
+        }
         self.jobs.take();
+        let _ = self.read.clear(ClearBuffer::Output);
+        if let Some(worker) = self.worker.take() {
+            #[cfg(windows)]
+            crate::windows::serial::cancel_writer(&worker);
+            let _ = worker.join();
+        }
     }
 }
 
@@ -241,16 +301,12 @@ impl SerialPort for Port {
         if data.is_empty() {
             return Ok(());
         }
-        {
-            let mut guard = self.shared.0.lock().unwrap_or_else(|poison| poison.into_inner());
-            guard.queued += data.len();
-        }
         let sender = self.jobs.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "writer stopped"))?;
-        sender.send(data.to_vec()).map_err(|_| {
-            let mut guard = self.shared.0.lock().unwrap_or_else(|poison| poison.into_inner());
-            guard.queued = guard.queued.saturating_sub(data.len());
-            io::Error::new(io::ErrorKind::BrokenPipe, "writer stopped")
-        })
+        let mut guard = self.shared.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        let job = WriteJob { generation: guard.generation, data: data.to_vec() };
+        sender.send(job).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "writer stopped"))?;
+        guard.queued += data.len();
+        Ok(())
     }
 
     fn drain(&mut self, timeout: Duration) -> io::Result<bool> {
@@ -284,24 +340,54 @@ impl SerialPort for Port {
     }
 
     fn purge(&mut self) -> io::Result<()> {
-        self.read.clear(ClearBuffer::All).map_err(io::Error::from)
+        let (lock, cv) = &*self.shared;
+        let mut guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.queued = 0;
+        guard.error = None;
+        let result = self.read.clear(ClearBuffer::All).map_err(io::Error::from);
+        while guard.active {
+            #[cfg(windows)]
+            if let Some(worker) = &self.worker {
+                crate::windows::serial::cancel_write(worker);
+            }
+            // A worker may have passed its generation check just before purge. Keep cancelling until it
+            // acknowledges completion, rather than letting that write start after the native purge.
+            guard = cv.wait_timeout(guard, Duration::from_millis(1)).unwrap_or_else(|poison| poison.into_inner()).0;
+        }
+        drop(guard);
+        let final_result = self.read.clear(ClearBuffer::All).map_err(io::Error::from);
+        result.and(final_result)
     }
 }
 
-/// Writes each queued buffer and then tells whoever is waiting in `drain`.
+/// Sends only current-generation jobs; a purge must observe active I/O complete before it returns.
 fn writer_loop(
     mut port: Box<dyn serialport::SerialPort>,
-    jobs: std::sync::mpsc::Receiver<Vec<u8>>,
+    jobs: std::sync::mpsc::Receiver<WriteJob>,
     shared: Arc<(Mutex<Shared>, Condvar)>,
 ) {
-    while let Ok(data) = jobs.recv() {
-        let result = port.write_all(&data).and_then(|()| port.flush());
-        let mut guard = shared.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        guard.queued = guard.queued.saturating_sub(data.len());
-        if let Err(error) = result
-            && guard.error.is_none()
+    while let Ok(job) = jobs.recv() {
         {
-            guard.error = Some(error);
+            let mut guard = shared.0.lock().unwrap_or_else(|poison| poison.into_inner());
+            if guard.stopping {
+                break;
+            }
+            if job.generation != guard.generation {
+                continue;
+            }
+            guard.active = true;
+        }
+        let result = port.write_all(&job.data).and_then(|()| port.flush());
+        let mut guard = shared.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        guard.active = false;
+        if job.generation == guard.generation {
+            guard.queued = guard.queued.saturating_sub(job.data.len());
+            if let Err(error) = result
+                && guard.error.is_none()
+            {
+                guard.error = Some(error);
+            }
         }
         shared.1.notify_all();
     }

@@ -2,8 +2,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::ipc::section::Section;
 use crate::mock::ipc::hub::locked;
-use crate::section::Section;
 
 #[derive(Debug)]
 pub(super) struct LoopbackSection {

@@ -150,12 +150,14 @@ impl Hub {
 
     /// One call of the scan machine.
     pub(super) fn poll_step(&mut self, u: usize, now: u64) -> PollStep {
+        if !self.units[u].unit_error {
+            self.touch_reader(u, now);
+        }
         self.pump(now);
         if self.units[u].unit_error {
             self.units[u].rw = false;
             return PollStep::UnitError;
         }
-        self.units[u].rw = true;
         if let Some(response) = self.units[u].response.take() {
             self.poll_response(u, &response, now);
         }
@@ -471,6 +473,12 @@ impl Hub {
             seq::WAIT_AIME_BLOCK2 => {
                 let mut code = [0u8; 10];
                 code.copy_from_slice(&block[6..]);
+                // The block-2 family replaces the initial key-B authentication classification before decoding.
+                unit.auth_kind = match code[0] >> 4 {
+                    0 => 1,
+                    3 => 2,
+                    _ => 0,
+                };
                 let accepted = if code[0] >> 4 == 3 {
                     // A Banapass in disguise: the code comes from block 1.
                     access_code_of_block(&unit.block1)

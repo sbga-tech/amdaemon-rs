@@ -8,7 +8,7 @@
 //!
 //! libam's backend handles are single-threaded (`Rc` handles), so the conversation is a step machine that
 //! [`Job::advance`] moves on from the frame pump instead of a thread: every `Sleep` is a wake-up time on the
-//! internal [`Clock`](crate::clock::Clock), so a test with the simulated clock reproduces it frame by frame.
+//! internal [`Clock`](backend::Clock), so a test with the simulated clock reproduces it frame by frame.
 //! The mutex-guarded registry access with its six attempts (7.2) belongs to the backend registry.
 
 use backend::{Backend, KeyMode, RegValue, Registry};
@@ -135,7 +135,7 @@ impl Job {
     }
 
     /// Runs every step whose wake-up time has come, until the job sleeps or ends.
-    pub fn advance(&mut self, backend: &mut Backend, clock: &dyn crate::clock::Clock) {
+    pub fn advance(&mut self, backend: &mut Backend, clock: &dyn backend::Clock) {
         while self.outcome.is_none() {
             let now = clock.tick_ms();
             if now < self.wake_ms {

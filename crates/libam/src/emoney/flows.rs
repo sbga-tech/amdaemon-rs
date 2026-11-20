@@ -9,7 +9,7 @@ use super::card::{self, CardPoll, CardRefusal};
 use super::deal_log::{self, DealRecord, FLAG_CASH};
 use super::sms;
 use super::thinca::ResultRecord;
-use super::{CoinGate, CreditLink, DisplayOp, EMoney, FLAG_AUTH, FLAG_USABLE, NoCredit};
+use super::{CoinGate, CreditLink, DisplayOp, EMoney, FLAG_AUTH, FLAG_USABLE};
 use crate::module::Cx;
 use crate::nvram::{NvramContext, Record};
 use backend::thinca::{CODE_BUSY, kind};
@@ -28,6 +28,17 @@ enum Run {
     Done,
 }
 
+/// The continuation selected from stored preliminary PaymentData, never a final callback payload.
+#[derive(Debug, Clone, Copy)]
+enum PayStep {
+    Payment,
+    NotifyCheck { since: u64 },
+    Checking,
+    NotifyUnconfirmed { since: u64 },
+    Verifying,
+    NotifyResult { since: u64 },
+}
+
 #[derive(Debug, Clone)]
 struct Pay {
     entry: usize,
@@ -41,7 +52,7 @@ struct Pay {
     record: ResultRecord,
     deal_notified: bool,
     error_latch: bool,
-    awaiting_complete: bool,
+    step: PayStep,
 }
 
 /// The sub-command of the DeactivationSequencer that is current (PayEmSvc 10).
@@ -64,9 +75,8 @@ enum Act {
     Wait { since: u64 },
     /// `S`: the store-card read; `message` is the time a 3 s refusal message was shown.
     Card { message: Option<u64> },
-    /// `I`: `initAuthTerm` runs; `applied` is the outcome of the preliminary-result handler, `had_mask` whether the
-    /// terminal was authenticated before.
-    Init { applied: Option<bool>, had_mask: bool },
+    /// `I`: every successful progress merges flags; save failures remain sticky until final completion.
+    Init { save_failed: bool, had_mask: bool },
     /// The alive run with the three reports after a successful `initAuthTerm`.
     Alive,
     /// The error wait: after 3 s `CompleteTask(1, status)`.
@@ -74,6 +84,10 @@ enum Act {
 }
 
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Payment owns the fixed-size SDK result record; boxing would add indirection on every frame"
+)]
 enum Kind {
     Balance {
         entry: usize,
@@ -86,10 +100,9 @@ enum Kind {
     Activation {
         act: Act,
     },
-    /// VerifyUnconfirmedDeal (recovery phases 3 and 4): the marker of the unfinished deal.
-    Verify {
+    /// Startup recovery checks the persisted deal ID without reading the card.
+    CheckDeal {
         deal_number: String,
-        block: [u8; 48],
     },
 }
 
@@ -103,11 +116,12 @@ pub(crate) struct Flow {
     /// Command `+0x24`: the SDK allows cancelling.
     cmd_cancellable: bool,
     cancel_retry: u32,
+    cancel_started: bool,
 }
 
 impl Flow {
     fn new(kind: Kind) -> Self {
-        Self { kind, run: Run::Started, cmd: false, cmd_cancellable: false, cancel_retry: 0 }
+        Self { kind, run: Run::Started, cmd: false, cmd_cancellable: false, cancel_retry: 0, cancel_started: false }
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -118,7 +132,7 @@ impl Flow {
         match &self.kind {
             Kind::Activation { .. } => 1,
             Kind::Deactivation { .. } => 2,
-            Kind::Balance { .. } | Kind::Verify { .. } => 3,
+            Kind::Balance { .. } | Kind::CheckDeal { .. } => 3,
             Kind::Payment(pay) => 4 + u32::from(pay.coin),
         }
     }
@@ -205,6 +219,7 @@ impl EMoney {
     /// The Manager poll `0x140231150`: eleven steps, one element per ring.
     pub(super) fn poll(&mut self, cx: &mut Cx<'_>, credit: &mut dyn CreditLink) {
         let callbacks = self.callbacks.clone();
+        let check_pending = self.alive_run.check_pending;
         let (activation, payment, cmd) = self
             .flow
             .as_ref()
@@ -258,17 +273,25 @@ impl EMoney {
         }
         let deal_id = callbacks.pop_deal_id();
         self.save_deal_info(cx, deal_id);
-        if let Some(result) = callbacks.pop_progress()
-            && cmd
-        {
-            let record = ResultRecord::build(&result, self.now);
-            self.command_record(cx, credit, record, false);
+        if let Some(result) = callbacks.pop_progress() {
+            if result.code == 205 || (result.code == 405 && result.brand == 2) {
+                self.reader_reset_pending = true;
+                self.inputs.reader_ready = false;
+            }
+            let record = ResultRecord::build(&result);
+            if check_pending {
+                self.service_record(cx, &record, false);
+            } else if cmd {
+                self.command_record(cx, credit, record, false);
+            }
         }
-        if let Some(result) = callbacks.pop_finished()
-            && cmd
-        {
-            let record = ResultRecord::build(&result, self.now);
-            self.command_record(cx, credit, record, true);
+        if let Some(result) = callbacks.pop_finished() {
+            let record = ResultRecord::build(&result);
+            if check_pending {
+                self.service_record(cx, &record, true);
+            } else if cmd {
+                self.command_record(cx, credit, record, true);
+            }
         }
     }
 
@@ -318,12 +341,17 @@ impl EMoney {
             Kind::Payment(_) => self.payment_record(cx, credit, &mut flow, record, last),
             Kind::Deactivation { .. } => self.remove_record(cx, &mut flow, &record, last),
             Kind::Activation { .. } => self.init_record(cx, &mut flow, &record, last),
-            Kind::Verify { deal_number, block } => {
+            Kind::CheckDeal { .. } => {
                 if last {
-                    let (deal_number, block) = (deal_number.clone(), *block);
                     flow.cmd = false;
                     flow.run = Run::Done;
-                    self.finish_verify(cx, credit, &deal_number, &block, Some(&record));
+                } else {
+                    self.store_deal(cx, &record, false, true);
+                    let pending = record.code != 310
+                        && (!matches!(record.code, 802 | 803) || matches!(record.sdk_brand, 1 | 2 | 5 | 6 | 9));
+                    if !self.hub.abort && pending {
+                        self.hub.blocked = true;
+                    }
                 }
             }
         }
@@ -367,8 +395,12 @@ impl EMoney {
     }
 
     /// DL.3 `0x14026F0D0`: the persisted record and the memory ring.
-    fn store_deal(&mut self, cx: &Cx<'_>, record: &ResultRecord, cash: bool, clear_marker: bool) {
-        let Some(info) = &mut self.info else { return };
+    fn store_deal(&mut self, cx: &Cx<'_>, record: &ResultRecord, cash: bool, clear_marker: bool) -> bool {
+        let Some(info) = &mut self.info else { return true };
+        if !record.has_deal {
+            let changed = clear_marker && info.clear_marker();
+            return !changed || self.save_info(cx);
+        }
         let mut persisted = DealRecord::from_deal(&record.deal, record.sdk_brand, if cash { FLAG_CASH } else { 0 });
         let same = info.newest_is(&persisted.deal_number);
         if same {
@@ -379,14 +411,17 @@ impl EMoney {
             }
             info.ring_update(0, 0, &persisted);
         } else {
+            let mut extra = [0; 36];
             if let Some(marker) = info.marker() {
+                extra.copy_from_slice(&marker.block[..36]);
                 persisted.price =
                     u32::from_le_bytes([marker.block[36], marker.block[37], marker.block[38], marker.block[39]]);
                 persisted.count =
                     u32::from_le_bytes([marker.block[40], marker.block[41], marker.block[42], marker.block[43]]);
                 persisted.flags |= marker.block[44];
             }
-            info.ring_append(0, &persisted);
+            extra[15..23].copy_from_slice(&record.idm);
+            info.ring_append(0, &persisted, &extra);
         }
         if clear_marker {
             info.clear_marker();
@@ -397,84 +432,113 @@ impl EMoney {
         } else {
             self.ring.append(deal);
         }
-        self.save_info(cx);
+        self.save_info(cx)
     }
 
+    /// Progress owns PaymentData and side effects; final only completes an already-notified deal.
     fn payment_record(
         &mut self,
         cx: &Cx<'_>,
         credit: &mut dyn CreditLink,
         flow: &mut Flow,
-        record: ResultRecord,
+        mut record: ResultRecord,
         last: bool,
     ) {
         let task = flow.task();
         let Kind::Payment(mut pay) = std::mem::replace(&mut flow.kind, Kind::Activation { act: Act::Alive }) else {
             return;
         };
-        let mut record = record;
-        if record.has_deal {
-            if pay.coin && record.deal.status == 4 {
-                // `0x14026D0E0`: the paid coins go into the credit (`credit.addCoin`, `0x14022BAC0`); a refusal
-                // latches the error (`PD+298`) and the deal fails.
-                if credit.add_coin(pay.player, pay.count) {
-                    record.deal.status = 0;
-                } else {
-                    pay.error_latch = true;
-                    record.deal.status = 1;
-                }
-            }
-            record.cash = pay.coin;
-            self.store_deal(cx, &record, pay.coin, pay.coin);
-        }
-        let code = record.code;
-        let status = record.deal.status;
-        let brand = record.sdk_brand;
-        pay.record = record;
-        let continues = code == 801 || (matches!(code, 802 | 803) && matches!(brand, 5..=7 | 9));
-        let pending_amount = status == 4 && !pay.coin;
-        let notify = self.hub.abort || !(continues || pending_amount);
-        if notify {
-            self.notify_deal(&mut pay, task);
-        }
         if last {
             flow.cmd = false;
-            self.hub.operation_allowed = false;
-            if pending_amount {
-                pay.awaiting_complete = true;
-            } else {
-                if !pay.deal_notified {
+            match pay.step {
+                PayStep::Payment if pay.deal_notified => {
+                    self.complete_payment(&pay, task);
+                    flow.run = Run::Done;
+                }
+                PayStep::Payment if pay.record.code == 801 => self.payment_wait(&mut pay, true),
+                PayStep::Payment if pay.record.deal.status == 3 => self.payment_wait(&mut pay, false),
+                PayStep::Payment => flow.run = Run::Done,
+                PayStep::Checking if !pay.deal_notified => self.payment_wait(&mut pay, false),
+                PayStep::Checking | PayStep::Verifying => self.payment_result_wait(&mut pay, task, &mut flow.run),
+                _ => {}
+            }
+            flow.kind = Kind::Payment(pay);
+            return;
+        }
+        match pay.step {
+            PayStep::Checking => self.check_payment_record(cx, credit, &mut pay, record, task),
+            PayStep::Verifying => self.verify_payment_record(cx, credit, &mut pay, &record, task),
+            PayStep::Payment => {
+                let mut clear_marker = pay.coin || record.deal.status != 4;
+                if pay.coin && record.deal.status == 4 {
+                    if credit.add_coin(pay.player, pay.count) {
+                        record.deal.status = 0;
+                    } else {
+                        pay.error_latch = true;
+                    }
+                }
+                let mut notify = true;
+                match record.code {
+                    101 if !self.hub.operation_allowed => record.deal.status = 1,
+                    801 => {
+                        notify = false;
+                        clear_marker = false;
+                    }
+                    802 | 803 => match record.sdk_brand {
+                        1 | 2 => self.hub.blocked = true,
+                        5..=7 | 9 => {
+                            notify = false;
+                            clear_marker = false;
+                        }
+                        _ => record.deal.status = 1,
+                    },
+                    _ => {}
+                }
+                record.cash = pay.coin;
+                if !self.store_deal(cx, &record, pay.coin, clear_marker) {
+                    pay.error_latch = true;
+                    if record.deal.status == 3 {
+                        self.hub.blocked = true;
+                    }
+                    notify = true;
+                }
+                pay.record = record;
+                if self.hub.abort || notify {
                     self.notify_deal(&mut pay, task);
                 }
-                self.complete_payment(&pay, task);
-                flow.run = Run::Done;
             }
+            _ => {}
         }
         flow.kind = Kind::Payment(pay);
     }
 
+    /// Cleanup is preliminary; final accepts the same SDK predicate and honors earlier save errors.
     fn remove_record(&mut self, cx: &Cx<'_>, flow: &mut Flow, record: &ResultRecord, last: bool) {
-        if !last {
-            return;
-        }
-        flow.cmd = false;
+        let success = matches!(record.code, 0 | 301 | 304) || (record.code == 900 && record.sdk_brand == 2);
         let Kind::Deactivation { removing, .. } = &mut flow.kind else { return };
-        let Some(brand) = removing.take() else { return };
-        // `0x14026BE80`: the codes 0, 301 and 304 remove the brand; any other result ends the command with status 5.
-        if !matches!(record.code, 0 | 301 | 304) {
-            self.raise_complete(2, 1);
-            flow.run = Run::Done;
+        let Some(brand) = *removing else { return };
+        if last {
+            flow.cmd = false;
+            *removing = None;
+            if !success || self.hub.first_error != 0 {
+                self.raise_complete(2, 1);
+                flow.run = Run::Done;
+            } else if self.hub.abort || !self.is_registered() {
+                self.finish_removal(flow);
+            }
             return;
         }
-        if let Some(info) = &mut self.info {
-            info.remove_brand(brand);
-        }
-        for entry in 0..9 {
-            if deal_log::sdk_brand_of_entry(entry) == Some(brand) {
-                self.brands.set_flag(entry, FLAG_AUTH, false);
+        if success {
+            if let Some(info) = &mut self.info {
+                info.remove_brand(brand);
             }
+            for entry in 0..9 {
+                if deal_log::sdk_brand_of_entry(entry) == Some(brand) {
+                    self.brands.set_flag(entry, FLAG_AUTH, false);
+                }
+            }
+            self.save_info(cx);
         }
-        self.save_info(cx);
     }
 
     /// The runner step (`0x140256500`): starts, advances and finishes the current flow.
@@ -486,12 +550,11 @@ impl EMoney {
             Run::Cancelling => self.tick_cancel(cx, &mut flow),
             Run::Done => {}
         }
-        let waiting = matches!(&flow.kind, Kind::Payment(pay) if pay.awaiting_complete);
-        if flow.run == Run::Done && !waiting {
+        if flow.run == Run::Done {
             self.card_reader.release();
             self.hub.abort = false;
             self.hub.cancellable = false;
-            if !matches!(flow.kind, Kind::Verify { .. }) {
+            if !matches!(flow.kind, Kind::CheckDeal { .. }) {
                 self.display_ops.push(DisplayOp::ClearLines);
                 self.display_ops.push(DisplayOp::LeaveModeA);
             }
@@ -589,25 +652,16 @@ impl EMoney {
                 *act = Act::Wait { since: self.tick_ms };
                 flow.run = Run::Running;
             }
-            Kind::Verify { deal_number, block } => {
-                let sdk_brand = u32::from_le_bytes([
-                    block[BRAND_AT],
-                    block[BRAND_AT + 1],
-                    block[BRAND_AT + 2],
-                    block[BRAND_AT + 3],
-                ]);
+            Kind::CheckDeal { deal_number } => {
+                if self.hub.abort {
+                    flow.run = Run::Done;
+                    return;
+                }
                 cx.backend.thinca.prelude();
-                let slip = self.next_slip(cx);
-                let code = match slip {
-                    Some(slip) if sdk_brand != 0 => cx.backend.thinca.balance_inquiry(slip, sdk_brand),
-                    _ => 1,
-                };
-                if code == 0 {
+                if cx.backend.thinca.check_deal(deal_number) == 0 {
                     flow.cmd = true;
                     flow.run = Run::Running;
                 } else {
-                    let (deal_number, block) = (deal_number.clone(), *block);
-                    self.finish_verify(cx, &mut NoCredit, &deal_number, &block, None);
                     flow.run = Run::Done;
                 }
             }
@@ -618,16 +672,17 @@ impl EMoney {
         match flow.kind {
             Kind::Activation { .. } => self.tick_activation(cx, flow),
             Kind::Deactivation { .. } => self.tick_deactivation(cx, flow),
-            Kind::Payment(_) | Kind::Balance { .. } => {
+            Kind::Payment(_) => self.tick_payment(cx, flow),
+            Kind::Balance { .. } => {
                 if self.hub.abort && flow.cmd {
                     flow.run = Run::Cancelling;
                 }
             }
-            Kind::Verify { .. } => {}
+            Kind::CheckDeal { .. } => {}
         }
     }
 
-    /// The cancelling state (`0x14026B580`): `cancelRequest` is retried while the SDK answers busy.
+    /// Cancellation starts once; subsequent frames retry only a counter left nonzero by the hook.
     fn tick_cancel(&mut self, cx: &mut Cx<'_>, flow: &mut Flow) {
         if !flow.cmd {
             if matches!(flow.kind, Kind::Activation { act: Act::Card { message: None } }) {
@@ -641,15 +696,15 @@ impl EMoney {
             flow.run = Run::Done;
             return;
         }
-        if flow.cmd_cancellable {
-            if flow.cancel_retry == 0 {
+        if !flow.cancel_started || flow.cancel_retry != 0 {
+            flow.cancel_started = true;
+            if !flow.cmd_cancellable {
                 flow.cancel_retry = 1;
-            }
-            if flow.cancel_retry > 0 {
+            } else {
                 match cx.backend.thinca.cancel_request() {
                     0 => flow.cancel_retry = 0,
                     CODE_BUSY if flow.cancel_retry <= 100 => flow.cancel_retry += 1,
-                    _ => flow.cancel_retry = 0,
+                    _ => {}
                 }
             }
         }
@@ -709,8 +764,12 @@ impl EMoney {
             }
             Act::Init { .. } => {}
             Act::Alive => {
-                let ok = self.start_alive(cx, true);
-                self.activation_alive_done(flow, ok);
+                if self.alive_run.check_done.is_none() && !self.alive_run.check_pending {
+                    self.start_alive(cx, true);
+                }
+                if let Some(ok) = self.alive_run.check_done.take() {
+                    self.activation_alive_done(flow, ok);
+                }
             }
             Act::Error { since, status } => {
                 if now.saturating_sub(since) > 3000 {
@@ -731,8 +790,11 @@ impl EMoney {
             self.line(0, "しばらくお待ちください", true);
             self.line(1, "", false);
             self.raise_cancel(false);
-            let ok = self.start_alive(cx, false);
-            self.activation_alive_done(flow, ok);
+            self.start_alive(cx, false);
+            Self::set_act(flow, Act::Alive);
+            if let Some(ok) = self.alive_run.check_done.take() {
+                self.activation_alive_done(flow, ok);
+            }
         } else {
             self.enter_card(flow);
         }
@@ -849,7 +911,7 @@ impl EMoney {
             return self.act_error(flow, "ただいまお取扱いできません", 1);
         }
         flow.cmd = true;
-        Self::set_act(flow, Act::Init { applied: None, had_mask });
+        Self::set_act(flow, Act::Init { save_failed: false, had_mask });
     }
 
     /// `setClientCertificate` (9.3): `false` when the SDK failed; busy (202) is retried by Manager state 4.
@@ -866,17 +928,17 @@ impl EMoney {
 
     /// The InitAuthTerm result handlers (`0x14026C3F0`, `0x14026C690`).
     fn init_record(&mut self, cx: &mut Cx<'_>, flow: &mut Flow, record: &ResultRecord, last: bool) {
-        let Kind::Activation { act: Act::Init { applied, had_mask } } = &flow.kind else { return };
-        let (mut applied, had_mask) = (*applied, *had_mask);
-        if record.code == 0 && applied.is_none() {
-            applied = Some(self.apply_activation(cx, record, had_mask));
-        }
+        let Kind::Activation { act: Act::Init { save_failed, had_mask } } = &flow.kind else { return };
+        let (mut save_failed, had_mask) = (*save_failed, *had_mask);
         if !last {
-            Self::set_act(flow, Act::Init { applied, had_mask });
+            if record.code == 0 {
+                save_failed |= !self.apply_activation(cx, record, had_mask);
+            }
+            Self::set_act(flow, Act::Init { save_failed, had_mask });
             return;
         }
         flow.cmd = false;
-        if record.code == 0 && applied == Some(true) {
+        if record.code == 0 && !save_failed {
             self.hub.first_error = 0;
             self.life.error.clear();
             Self::set_act(flow, Act::Alive);
@@ -902,12 +964,15 @@ impl EMoney {
             self.brands.set_flag(entry, FLAG_AUTH | FLAG_USABLE, present);
         }
         let counters = self.inputs.coin_counters;
-        let Some(info) = self.info.as_mut() else { return true };
-        let mut changed = info.save_activation_info(legacy, raw, &url, tasms);
+        let changed = self.info.as_mut().is_some_and(|info| info.save_activation_info(legacy, raw, &url, tasms));
+        let mut ok = !changed || self.save_info(cx);
         if !had_mask {
-            changed |= info.set_reported_counters(counters);
+            let changed = self.info.as_mut().is_some_and(|info| info.set_reported_counters(counters));
+            if changed {
+                ok &= self.save_info(cx);
+            }
         }
-        !changed || self.save_info(cx)
+        ok
     }
 
     fn set_wait(flow: &mut Flow, value: Wait) {
@@ -957,12 +1022,17 @@ impl EMoney {
                 }
             }
             Wait::Alive => {
-                if self.start_alive(cx, true) {
-                    self.display_ops.push(DisplayOp::ClearLines);
-                    self.raise_complete(2, 0);
-                    flow.run = Run::Done;
-                } else {
-                    self.deact_error(flow, "撤去通知に失敗しました");
+                if self.alive_run.check_done.is_none() && !self.alive_run.check_pending {
+                    self.start_alive(cx, true);
+                }
+                if let Some(ok) = self.alive_run.check_done.take() {
+                    if ok {
+                        self.display_ops.push(DisplayOp::ClearLines);
+                        self.raise_complete(2, 0);
+                        flow.run = Run::Done;
+                    } else {
+                        self.deact_error(flow, "撤去通知に失敗しました");
+                    }
                 }
             }
             Wait::Error { since, status } => {
@@ -1021,72 +1091,193 @@ impl EMoney {
         flow.run = Run::Done;
     }
 
-    /// The end of VerifyUnconfirmedDeal (`0x14026E1F0`): the balance inquiry of the deal's brand tells whether the
-    /// payment went through. The same card (last four characters) with the stored balance-after: the deal was not
-    /// performed (status 1); the balance lower by the amount: confirmed (a coin deal adds its coins); anything else,
-    /// and a request that failed: unknown (status 3, which blocks new deals). `0x14026CC30` announces the result.
-    fn finish_verify(
+    /// Both uncertainty notices wait strictly more than five seconds before issuing another SDK request.
+    fn payment_wait(&mut self, pay: &mut Pay, check: bool) {
+        pay.step = if check {
+            PayStep::NotifyCheck { since: self.tick_ms }
+        } else {
+            PayStep::NotifyUnconfirmed { since: self.tick_ms }
+        };
+        self.line(
+            0,
+            if check {
+                "支払が正常に完了しませんでした。センターに問合せを行います。"
+            } else {
+                "支払が正常に完了しませんでした。引き続き残高照会を行います。"
+            },
+            true,
+        );
+        self.line(1, "", false);
+        self.raise_cancel(false);
+    }
+
+    fn payment_result_wait(&mut self, pay: &mut Pay, task: u32, run: &mut Run) {
+        if self.hub.blocked {
+            self.complete_payment(pay, task);
+            *run = Run::Done;
+            return;
+        }
+        pay.step = PayStep::NotifyResult { since: self.tick_ms };
+        let message = match pay.record.deal.status {
+            0 | 4 => "支払が完了しました",
+            1 => "支払が失敗しました。操作をはじめからやり直してください",
+            _ => "",
+        };
+        self.line(0, message, true);
+        self.line(1, "", false);
+    }
+
+    fn tick_payment(&mut self, cx: &mut Cx<'_>, flow: &mut Flow) {
+        let task = flow.task();
+        let Kind::Payment(pay) = &mut flow.kind else { return };
+        let (since, check) = match pay.step {
+            PayStep::NotifyCheck { since } => (since, true),
+            PayStep::NotifyUnconfirmed { since } => (since, false),
+            PayStep::NotifyResult { since } => {
+                if self.hub.abort || self.tick_ms.saturating_sub(since) > 5000 {
+                    self.display_ops.push(DisplayOp::ClearLines);
+                    self.complete_payment(pay, task);
+                    flow.run = Run::Done;
+                }
+                return;
+            }
+            _ => {
+                if self.hub.abort && flow.cmd {
+                    flow.run = Run::Cancelling;
+                }
+                return;
+            }
+        };
+        if !self.hub.abort && self.tick_ms.saturating_sub(since) <= 5000 {
+            return;
+        }
+        self.display_ops.push(DisplayOp::ClearLines);
+        if self.hub.abort {
+            self.notify_deal(pay, task);
+            self.complete_payment(pay, task);
+            flow.run = Run::Done;
+            return;
+        }
+        cx.backend.thinca.prelude();
+        let code = if check {
+            pay.step = PayStep::Checking;
+            cx.backend.thinca.check_deal(&text_of(&pay.record.deal.deal_number))
+        } else {
+            pay.step = PayStep::Verifying;
+            flow.run = Run::Running;
+            self.next_slip(cx).map_or(1, |slip| cx.backend.thinca.balance_inquiry(slip, pay.record.sdk_brand))
+        };
+        flow.cmd_cancellable = false;
+        flow.cancel_started = false;
+        if code == 0 {
+            flow.cmd = true;
+        } else if check {
+            if pay.deal_notified {
+                self.payment_result_wait(pay, task, &mut flow.run);
+            } else {
+                self.payment_wait(pay, false);
+            }
+        } else {
+            self.hub.blocked = true;
+            self.notify_deal(pay, task);
+            self.payment_result_wait(pay, task, &mut flow.run);
+        }
+    }
+
+    /// CheckDeal merges detail when present; otherwise the original preliminary payment remains authoritative.
+    fn check_payment_record(
         &mut self,
         cx: &Cx<'_>,
         credit: &mut dyn CreditLink,
-        deal_number: &str,
-        block: &[u8; 48],
-        result: Option<&ResultRecord>,
+        pay: &mut Pay,
+        mut record: ResultRecord,
+        task: u32,
     ) {
-        let word = |at: usize| u32::from_le_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]]);
-        let sdk_brand = word(BRAND_AT);
-        let (price, count) = (word(36), word(40));
-        let coin = block[44] & FLAG_CASH != 0;
-        let amount = price.wrapping_mul(count).cast_signed();
-        let stored =
-            self.info.as_ref().and_then(|info| info.ring_get(0, 0)).filter(|record| record.deal_number == deal_number);
-        let mut deal = match &stored {
-            Some(stored) => stored.to_deal(),
-            None => {
-                let mut deal = deal_log::empty_deal();
-                deal.brand = deal_log::libam_brand_of_sdk(sdk_brand);
-                deal_log::set_deal_number(&mut deal, deal_number);
-                deal.time = self.now;
-                deal.amount = amount;
-                deal
+        let mut clear = pay.coin || record.deal.status != 4;
+        if record.has_deal {
+            if pay.coin && record.deal.status == 4 {
+                if credit.add_coin(pay.player, pay.count) {
+                    record.deal.status = 0;
+                } else {
+                    pay.error_latch = true;
+                }
             }
-        };
-        let mut status = 3;
-        let verified = result.filter(|result| result.code == 0);
-        if let (Some(result), Some(stored)) = (verified, &stored) {
-            let card = text_of(&result.deal.card_number);
-            let after = result.deal.balance_after;
-            if !card.is_empty() && card_suffix(&card) == card_suffix(&stored.card) {
-                if after == stored.balance_after {
-                    status = 1;
-                } else if after == stored.balance_before.wrapping_sub(amount) {
-                    // `0x14026D0E0`: the coin path hands the coins to the credit; a refusal fails the deal.
-                    status = if !coin {
-                        4
-                    } else if credit.add_coin(0, count) {
-                        0
+            pay.record = record.clone();
+        }
+        let mut notify = true;
+        match record.code {
+            0 => {}
+            310 => pay.record.deal.status = 1,
+            802 | 803 => match record.sdk_brand {
+                1 | 2 => self.hub.blocked = true,
+                5..=7 | 9 => {
+                    notify = false;
+                    clear = false;
+                }
+                _ => pay.record.deal.status = 1,
+            },
+            _ => {
+                self.hub.blocked = true;
+                record.has_deal = true;
+                record.deal.status = 3;
+                record.deal.brand = deal_log::libam_brand_of_entry(pay.entry);
+                record.deal.deal_number = pay.record.deal.deal_number;
+                record.deal.time = pay.record.deal.time;
+                record.deal.amount = pay.price.wrapping_mul(pay.count).cast_signed();
+                pay.record = record.clone();
+            }
+        }
+        pay.record.deal.balance_after = record.deal.balance_after;
+        if !self.store_deal(cx, &pay.record, pay.coin, clear) {
+            pay.error_latch = true;
+            notify = true;
+            if pay.record.deal.status == 3 {
+                self.hub.blocked = true;
+            }
+        }
+        if notify || self.hub.abort {
+            self.notify_deal(pay, task);
+        }
+    }
+
+    /// Verification compares the same card suffix and the pre-payment balance (DealInfo+124).
+    fn verify_payment_record(
+        &mut self,
+        cx: &Cx<'_>,
+        credit: &mut dyn CreditLink,
+        pay: &mut Pay,
+        record: &ResultRecord,
+        task: u32,
+    ) {
+        let same_card =
+            card_suffix(&text_of(&record.deal.card_number)) == card_suffix(&text_of(&pay.record.deal.card_number));
+        let mut unknown = record.code != 0 || !same_card;
+        if !unknown {
+            let balance = record.deal.balance_after;
+            if balance == pay.record.deal.balance_before {
+                pay.record.deal.status = 1;
+            } else if balance.wrapping_add(pay.record.deal.amount) == pay.record.deal.balance_before {
+                pay.record.deal.status = 4;
+                if pay.coin {
+                    if credit.add_coin(pay.player, pay.count) {
+                        pay.record.deal.status = 0;
                     } else {
-                        1
-                    };
+                        pay.error_latch = true;
+                    }
                 }
-                if status != 3 {
-                    deal.balance_after = after;
-                }
+            } else {
+                unknown = true;
             }
+            pay.record.deal.balance_after = balance;
+            pay.record.deal.card_number = record.deal.card_number;
         }
-        deal.status = status;
-        if result.is_some() {
-            let mut record = ResultRecord::empty();
-            record.sdk_brand = sdk_brand;
-            record.deal = deal.clone();
-            record.has_deal = true;
-            self.store_deal(cx, &record, coin, coin || status == 3);
-        }
-        if status == 3 {
+        if unknown {
             self.hub.blocked = true;
         }
-        self.raise_deal(4 + u32::from(coin), deal);
-        self.hub.sales_pending = true;
+        if !self.store_deal(cx, &pay.record, pay.coin, pay.coin || unknown) {
+            pay.error_latch = true;
+        }
+        self.notify_deal(pay, task);
     }
 
     fn start(&mut self, kind: Kind) {
@@ -1096,9 +1287,9 @@ impl EMoney {
         self.flow = Some(Flow::new(kind));
     }
 
-    /// Recovery phase 3 (`0x1402566E0`): the pending deal becomes a VerifyUnconfirmedDeal command.
-    pub(super) fn start_verify(&mut self, deal_number: String, block: [u8; 48]) {
-        self.start(Kind::Verify { deal_number, block });
+    /// Recovery phase 3 starts an ID-based CheckDeal, without consuming a slip or reader inquiry.
+    pub(super) fn start_check_deal(&mut self, deal_number: String) {
+        self.flow = Some(Flow::new(Kind::CheckDeal { deal_number }));
     }
 
     /// `0x14022FBD0`.
@@ -1201,7 +1392,7 @@ impl EMoney {
             record: ResultRecord::empty(),
             deal_notified: false,
             error_latch: false,
-            awaiting_complete: false,
+            step: PayStep::Payment,
         };
         let _ = pay.item_id;
         self.start(Kind::Payment(pay));
@@ -1222,11 +1413,10 @@ impl EMoney {
 
     /// `0x14022F800` (DL.5).
     pub(crate) fn complete_pay(&mut self, nvram: &NvramContext) -> AmResult<()> {
-        let paying = matches!(&self.flow, Some(Flow { kind: Kind::Payment(pay), .. }) if pay.awaiting_complete);
-        if !self.config.enable || (!matches!(self.mode, 3 | 4) && !paying) {
+        if !self.config.enable || !matches!(self.mode, 3 | 4) {
             return Err(AmError::code(AmError::FAILED));
         }
-        if self.flow.is_some() && !paying {
+        if self.flow.is_some() {
             return Err(AmError::code(AmError::BUSY));
         }
         let Some(info) = self.info.as_mut() else { return Err(AmError::code(AmError::FAILED)) };
@@ -1248,18 +1438,6 @@ impl EMoney {
         if let Some((code, _)) = NvramContext::status_error(status, self.develop) {
             self.set_error(code);
             return Err(AmError::code(AmError::FAILED));
-        }
-        if let Some(Flow { kind: Kind::Payment(pay), run, .. }) = &mut self.flow {
-            pay.record.deal = deal;
-            let mut pay = pay.clone();
-            *run = Run::Done;
-            self.flow = None;
-            let task = 4 + u32::from(pay.coin);
-            self.notify_deal(&mut pay, task);
-            self.complete_payment(&pay, task);
-            self.display_ops.push(DisplayOp::ClearLines);
-            self.display_ops.push(DisplayOp::LeaveModeA);
-            self.hub.operation_allowed = false;
         }
         Ok(())
     }

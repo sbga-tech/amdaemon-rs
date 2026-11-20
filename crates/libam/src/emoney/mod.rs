@@ -14,7 +14,7 @@
 mod aime_reader;
 pub(crate) mod card;
 pub mod deal_log;
-mod env;
+pub(crate) mod env;
 mod flows;
 mod link;
 mod port;
@@ -59,6 +59,8 @@ pub struct EMoneyInputs {
     pub online: bool,
     /// The Aime reader lease is available (the lease token byte `+16`).
     pub reader_available: bool,
+    /// Shared cached reader state is ready, independently from its owner lease.
+    pub reader_ready: bool,
     /// Coin counters per player (`credit+1520`).
     pub coin_counters: [u32; 8],
     /// Coin prices per player (`credit+1248`).
@@ -78,6 +80,7 @@ impl Default for EMoneyInputs {
             keychip: None,
             model: None,
             reader_available: true,
+            reader_ready: true,
             coin_counters: [0; 8],
             coin_prices: [0; 8],
             display_ready: true,
@@ -155,8 +158,13 @@ struct BrandList {
 }
 
 impl BrandList {
+    /// `0x140266380`: resets each entry (`0x140224030`) before any SDK refresh.
     fn reset(&mut self) {
-        *self = Self::default();
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            let id = deal_log::libam_brand_of_entry(index).0;
+            *entry = BrandEntry { id, balance: id != 3 && id != 0, ..BrandEntry::default() };
+        }
+        self.available.clear();
     }
 
     /// `0x1402664A0`: the two refresh passes.
@@ -339,6 +347,7 @@ pub struct EMoney {
     sms_enabled: bool,
     /// The store-card reader (PayEmSvc 6.4) over the Aime unit `emoney.aime_unit` names.
     card_reader: aime_reader::AimeStoreCardReader,
+    reader_reset_pending: bool,
 }
 
 impl Default for EMoney {
@@ -385,6 +394,7 @@ impl EMoney {
             resource_dir: String::new(),
             sms_enabled: false,
             card_reader: aime_reader::AimeStoreCardReader::new(),
+            reader_reset_pending: false,
         }
     }
 
@@ -440,6 +450,11 @@ impl EMoney {
         self.sms_enabled
     }
 
+    /// Consumes SDK progress invalidation so the shared Aime owner clears cached readiness and re-queries.
+    pub fn take_reader_reset(&mut self) -> bool {
+        std::mem::take(&mut self.reader_reset_pending)
+    }
+
     /// `0x14022EFE0`, once per Operating frame, with the default inputs and no credit module.
     pub fn update(&mut self, cx: &mut Cx<'_>) {
         self.update_with(cx, &EMoneyInputs::default(), &mut NoCredit);
@@ -455,7 +470,7 @@ impl EMoney {
         self.inputs = inputs.clone();
         self.tick_ms = cx.clock.tick_ms();
         self.card_reader.tick(self.tick_ms);
-        self.now = tm_from_date_time(cx.clock.local_now());
+        self.now = tm_from_date_time(crate::time::DateTime::from(cx.clock.local_now()));
         self.poll(cx, credit);
         self.service_tick(cx);
         self.sync_site();
@@ -517,9 +532,10 @@ impl EMoney {
         self.publish_lane();
     }
 
-    /// `0x140230120` (step 8): enabled, the mode is non-zero and the runner has finished its last operation.
-    pub fn apm_idle(&self) -> bool {
-        self.config.enable && self.mode != 0 && self.flow.is_none()
+    /// `0x140230120` (step 8): enabled, non-zero mode and saved deal information. Unrelated running
+    /// operations (for example balance inquiry) do not close this handover gate.
+    pub fn apm_deal_info_saved(&self) -> bool {
+        self.config.enable && self.mode != 0 && self.saved_deal_info
     }
 
     /// `0x14022F1E0` (step 14): the 4-letter game id for the deal-info identity (9.4). Effective only while enabled,
@@ -671,6 +687,8 @@ impl EMoney {
             && !self.hub.blocked
             && !self.backend_mismatch()
             && self.inputs.reader_available
+            && self.inputs.reader_ready
+            && !self.reader_reset_pending
             && self.inputs.display_ready
             && !self.sales_queue_blocked()
     }
@@ -715,7 +733,7 @@ impl EMoney {
     }
 
     fn flow_busy(&self) -> bool {
-        self.flow.is_some() || self.inputs.display_busy
+        self.flow.is_some() || self.inputs.display_busy || self.alive_run.check_pending
     }
 
     /// The first-error slot: first error wins (`0x140266E60`). The code also goes to the module's error cell,
@@ -753,7 +771,20 @@ impl EMoney {
                 let size = Record::EmoneyInfo.size();
                 match cx.nvram.load_record(Record::EmoneyInfo, || EmoneyInfo::blank_image(size)) {
                     Ok(image) => {
-                        let info = EmoneyInfo::from_image(image);
+                        let info = match EmoneyInfo::from_image(image) {
+                            Ok(info) => info,
+                            Err(status) => {
+                                let code = if status == 1 {
+                                    4105
+                                } else if self.develop {
+                                    87
+                                } else {
+                                    84
+                                };
+                                self.set_error(code);
+                                return;
+                            }
+                        };
                         let mask = info.auth_mask();
                         for entry in 0..9 {
                             if let Some(brand) = deal_log::sdk_brand_of_entry(entry) {
@@ -781,10 +812,13 @@ impl EMoney {
                     }
                 }
             }
-            // State 1 (`0x140231A40`) writes the HKLM values the SDK reads (the Aime reader adapter path, the CA
-            // file and the client time-outs 20000 / 5000 / 60000 ms). The spec does not decode the value names
-            // (PayEmMgr open item), so libam has nothing to write; the state only advances.
-            1 => self.state = 2,
+            1 => {
+                if self.configure_sdk_registry(cx.backend.registry.as_mut()).is_ok() {
+                    self.state = 2;
+                } else {
+                    self.set_error(4105);
+                }
+            }
             2 => self.load_environment(cx),
             3 => {
                 if self.inputs.modules_ready {
@@ -813,14 +847,40 @@ impl EMoney {
         }
     }
 
+    /// State 1 writes the volatile SDK settings in native order; the first registry failure stops startup.
+    fn configure_sdk_registry(&self, registry: &mut dyn backend::Registry) -> Result<(), backend::RegistryError> {
+        use backend::{KeyMode, RegValue};
+        let root = self.config.root_path.as_str();
+        let adapter = r"SOFTWARE\TFPaymentService\ThincaRwAdapter";
+        let client = r"SOFTWARE\TFPaymentService\ThincaTcapClient";
+        registry.write(
+            adapter,
+            KeyMode::CreateVolatile,
+            "TfpsAimeRwAdapter",
+            &RegValue::Text(format!("{root}aime_rw_adapterMD.dll")),
+        )?;
+        registry.write(client, KeyMode::CreateVolatile, "CaLocation", &RegValue::Text(format!("{root}ca.pem")))?;
+        registry.write(
+            client,
+            KeyMode::CreateVolatile,
+            "ThincaTcapClientPath",
+            &RegValue::Text(format!("{root}thincatcapclient.dll")),
+        )?;
+        registry.write(client, KeyMode::CreateVolatile, "ClientNetworkTimeout", &RegValue::Dword(20_000))?;
+        let url0 = r"SOFTWARE\TFPaymentService\ThincaTcapClient\URL0";
+        registry.write(url0, KeyMode::CreateVolatile, "Pattern", &RegValue::Text(r".*\.jsp".to_owned()))?;
+        registry.write(url0, KeyMode::CreateVolatile, "ClientNetworkTimeout", &RegValue::Dword(5_000))?;
+        let url1 = r"SOFTWARE\TFPaymentService\ThincaTcapClient\URL1";
+        registry.write(url1, KeyMode::CreateVolatile, "Pattern", &RegValue::Text(".*(closing|remove).*".to_owned()))?;
+        registry.write(url1, KeyMode::CreateVolatile, "ClientNetworkTimeout", &RegValue::Dword(60_000))
+    }
+
     /// State 2 (`0x140231DE0`, PayEmSvc 4.1 / 4.2): the resource directory and `env.json`; a failure raises 4104.
     fn load_environment(&mut self, cx: &mut Cx<'_>) {
-        let sega_am_log = cx.backend.system.env_var("SEGA_AM_LOG");
         let fs = &*cx.backend.fs;
-        let read = |path: &str| std::fs::read(fs.map(path)).ok();
-        let dir = env::resource_directory(sega_am_log.as_deref(), self.config.resource_path.as_str(), read);
-        let parsed = read(&format!("{dir}env.json"))
-            .ok_or("env.json cannot be read")
+        let dir = env::resource_directory(fs, self.config.resource_path.as_str());
+        let parsed = env::read_environment(fs, &format!("{dir}env.json"))
+            .map_err(|_| "env.json cannot be read")
             .and_then(|bytes| env::parse_env(&bytes).map_err(|_| "env.json is not valid"));
         match parsed {
             Ok(env) => {
@@ -835,7 +895,7 @@ impl EMoney {
         }
     }
 
-    /// State 5 (7.7): context init, brand refresh.
+    /// State 5 (7.7): context init using the selected Aime port, baud and zero-based wire unit.
     fn open_sdk(&mut self, cx: &mut Cx<'_>) {
         let config = &self.config;
         let log_level = match config.log_level {
@@ -846,11 +906,21 @@ impl EMoney {
             _ => 0,
         };
         let log_base = String::new();
+        let Some(unit) = cx.config.aime.units.as_slice().get(self.aime_unit()) else {
+            self.set_error(4105);
+            return;
+        };
+        let baud = if cx.config.aime.high_baudrate { 115_200 } else { 38_400 };
         let init = ThincaInit {
             resource_dir: self.resource_dir.clone(),
             icas_log: Some((log_level, format!("{log_base}icasclient.log"))),
             thinca_log: Some((log_level, format!("{log_base}thincapayment.log"))),
-            adapter: format!("TfpsAimeRwAdapter,\\\\.\\COM{}:{}:{:02}", 0, 38400, 0),
+            adapter: format!(
+                "TfpsAimeRwAdapter,\\\\.\\COM{}:{}:{:02}",
+                unit.com_port as u32,
+                baud,
+                (unit.unit_index as u32).wrapping_sub(1)
+            ),
         };
         match cx.backend.thinca.open(&init, &self.callbacks) {
             Ok(version) => {
@@ -877,8 +947,18 @@ impl EMoney {
         }
     }
 
-    /// State 4: terminal info to the SDK, then alive or blank.
+    /// State 4 sends an unaccepted persisted certificate before serial handling; busy leaves each acceptance independent.
     fn state_four(&mut self, cx: &mut Cx<'_>) {
+        if !self.terminal.certificate_accepted && !self.terminal.certificate.is_empty() {
+            match cx.backend.thinca.set_client_certificate(&self.terminal.certificate, &self.terminal.password) {
+                0 => self.terminal.certificate_accepted = true,
+                CODE_BUSY => {}
+                _ => {
+                    self.set_error(4105);
+                    return;
+                }
+            }
+        }
         if !self.serial_sent {
             if let Some(serial) = self.inputs.serial.clone() {
                 match cx.backend.thinca.set_terminal_serial(&serial) {
@@ -932,7 +1012,7 @@ impl EMoney {
                 self.recovery = 5;
             }
             2 => {
-                // `0x14026BA30`: the pending record becomes the VerifyUnconfirmedDeal command.
+                // `0x14026BA30`: the persisted pending ID becomes the CheckDeal command.
                 self.recovery = 3;
             }
             3 => {
@@ -940,7 +1020,7 @@ impl EMoney {
                 if self.flow.is_none() {
                     let marker = self.info.as_ref().and_then(|info| info.marker());
                     if let Some(marker) = marker {
-                        self.start_verify(marker.deal_number, marker.block);
+                        self.start_check_deal(marker.deal_number);
                         self.recovery = 4;
                     } else {
                         self.recovery = 5;
@@ -1054,7 +1134,7 @@ impl EMoney {
                         amount: (delta * price) as i32,
                         ..DealRecord::default()
                     };
-                    info.ring_append(1, &record);
+                    info.ring_append(1, &record, &[0; 36]);
                     true
                 }
             };

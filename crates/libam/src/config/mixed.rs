@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use super::Config;
 use super::allnet::AuthType;
 use super::network::LocationRouterDirectly;
+use super::reader::c_text;
 
 /// The message of a failed cross-section rule.
 pub(super) type MixedResult = Result<(), String>;
@@ -19,12 +20,12 @@ fn inconsistent(a: &str, b: &str) -> String {
 }
 
 /// Runs the six validators in order, then the epilogue.
-pub(super) fn validate(cfg: &mut Config) -> MixedResult {
+pub(super) fn validate(cfg: &mut Config, files: &dyn backend::Fs) -> MixedResult {
     io(cfg)?;
     network(cfg)?;
     install(cfg)?;
     allnet(cfg)?;
-    emoney_aimepay(cfg)?;
+    emoney_aimepay(cfg, files)?;
     com_port(cfg)?;
     epilogue(cfg);
     Ok(())
@@ -258,28 +259,7 @@ fn allnet(cfg: &Config) -> MixedResult {
 // ---------------------------------------------------------------------------------------------------------------
 // EMoney and AimePay.
 
-/// `GetFullPathNameW` on a path that is already prefixed with the executable directory: separators unified,
-/// repeated separators and `.` dropped, `..` resolved lexically. Case is kept (the comparison is exact).
-fn normalize_path(path: &str) -> String {
-    let rooted = path.starts_with(['\\', '/']);
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split(['\\', '/']) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                // A drive prefix (`C:`) is never popped.
-                if parts.last().is_some_and(|last| *last != ".." && !last.ends_with(':')) {
-                    parts.pop();
-                }
-            }
-            other => parts.push(other),
-        }
-    }
-    let joined = parts.join("\\");
-    if rooted { format!("\\{joined}") } else { joined }
-}
-
-fn emoney_aimepay(cfg: &Config) -> MixedResult {
+fn emoney_aimepay(cfg: &Config, files: &dyn backend::Fs) -> MixedResult {
     let aime = &cfg.aime;
     let e = &cfg.emoney;
     let p = &cfg.aimepay;
@@ -306,7 +286,8 @@ fn emoney_aimepay(cfg: &Config) -> MixedResult {
             (true, true) => Err("Both \"emoney.resource_path\" and \"aimepay.resource_path\" are empty.".to_owned()),
             (true, false) | (false, true) => Ok(()),
             (false, false) => {
-                if normalize_path(&e.resource_path) == normalize_path(&p.resource_path) {
+                // `GetFullPathNameW` of each C string (`0x14005BC30`), compared exactly.
+                if files.full_path(c_text(&e.resource_path)) == files.full_path(c_text(&p.resource_path)) {
                     Ok(())
                 } else {
                     Err("\"emoney.resource_path\" and \"aimepay.resource_path\" are different.".to_owned())

@@ -15,8 +15,8 @@ struct Cabinet {
 
 fn cabinet() -> Cabinet {
     let root = tempfile::tempdir().expect("temporary directory");
-    let (backend, sim) = SimBackend::new(root.path());
-    let libam = Libam::new(backend, Box::new(sim.clock.clone()));
+    let (backend, _) = SimBackend::new(root.path());
+    let libam = Libam::new(backend);
     let mut interface = libam.interface();
     interface.initialize(&LibamwConfig::default()).expect("initialize");
     for _ in 0..20 {
@@ -105,4 +105,63 @@ fn power_on_then_operator_test_run_every_item_in_order() {
     let rest = cabinet.run(60);
     let last = rest.last().expect("final event");
     assert_eq!((last.item, last.status.state, last.status.result), (TestItem::AllFinished, 2, 2));
+}
+
+#[test]
+fn traceroute_requires_execute_calls_to_start_each_probe() {
+    use libam::network::{AmNetwork, TraceState};
+    use std::time::{Duration, Instant};
+
+    let root = tempfile::tempdir().unwrap();
+    let (mut backend, _) = SimBackend::new(root.path());
+    let mut engine = AmNetwork::default();
+    engine.init(&mut backend, true).unwrap();
+    assert_eq!(engine.trace_start(&backend.icmp, u32::from_le_bytes([192, 168, 0, 1])), 0);
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(engine.trace_poll(), TraceState::Running, "no probes start before execute");
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(engine.trace_poll(), TraceState::Running, "second execute starts only the second probe");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while engine.trace_poll() == TraceState::Running {
+        assert!(Instant::now() < deadline, "three immediate replies must complete the row");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(engine.trace_hops(), 1);
+}
+
+#[test]
+fn denied_link_down_dhcp_write_publishes_failure_without_settling() {
+    use backend::{InterfaceKind, Nic, RegValue};
+    use libam::network::{AmNetwork, PropertyBuffer};
+    use std::net::Ipv4Addr;
+
+    let root = tempfile::tempdir().unwrap();
+    let (mut backend, sim) = SimBackend::new(root.path());
+    sim.adapters.set_adapters(vec![Nic {
+        index: 1,
+        name: "eth0".into(),
+        mac: Some([0, 0xD0, 0xF1, 0, 0, 1]),
+        kind: InterfaceKind::Other,
+        ip: Ipv4Addr::UNSPECIFIED,
+        mask: Ipv4Addr::UNSPECIFIED,
+        up: false,
+    }]);
+    sim.registry.set(
+        r"SYSTEM\CurrentControlSet\services\Tcpip\Parameters\Interfaces\eth0",
+        "EnableDHCP",
+        RegValue::Dword(0),
+    );
+    sim.registry.fail_writes(true);
+    let mut engine = AmNetwork::default();
+    engine.init(&mut backend, false).unwrap();
+    assert_eq!(
+        engine.start_modify_property(
+            &mut backend,
+            &PropertyBuffer { flags: PropertyBuffer::DHCP, ..PropertyBuffer::default() }
+        ),
+        0
+    );
+    assert_eq!(engine.result(), 1);
+    engine.poll(&mut backend, &sim.clock);
+    assert_eq!(engine.result(), -1, "denied registry write fails before netsh and the ten-second settle");
 }

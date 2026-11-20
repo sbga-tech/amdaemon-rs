@@ -57,8 +57,8 @@ fn load_with(
         exe_dir: &exe_dir,
         merged_dump_path: dump,
     };
-    let mut loader = FileConfigLoader::new();
-    let loaded = loader.load(&request);
+    let mut loader = FileConfigLoader::new(Box::new(backend::fs::NativeFs));
+    let loaded = loader.load(&request).ok();
     (loader, loaded)
 }
 
@@ -265,7 +265,8 @@ fn unreadable_and_malformed_files_stop_the_load() {
 #[test]
 fn every_file_is_parsed_even_when_it_does_not_match() {
     let fixture = Fixture::new();
-    let skipped = fixture.write("skipped.json", r#"{"condition":{"model_type":9}} trailing"#);
+    // Malformed inside the first value: trailing text after a valid value is accepted by picojson.
+    let skipped = fixture.write("skipped.json", r#"{"condition":{"model_type":9},"common":}"#);
     let good = fixture.write("good.json", "{}");
     let (loader, loaded) = load(&fixture, &[skipped, good]);
     assert!(loaded.is_none());
@@ -606,4 +607,57 @@ fn jvs_node_tag_key_reaches_the_dump_but_not_the_condition() {
     let text = fs::read_to_string(dump).expect("dump");
     assert!(text.contains("__jvs_node_count."), "{text}");
     assert!(!text.contains("condition"), "{text}");
+}
+
+#[test]
+fn fixed_text_checks_full_length_but_dump_preserves_embedded_nul() {
+    let fixture = Fixture::new();
+    let file = fixture.write("nul.json", r#"{"common":{"language":"en\u0000suffix"}}"#);
+    let dump = fixture.path("merged.json");
+    let (loader, loaded) = load_with(&fixture, &[file], BOARD, &dump);
+    assert!(loaded.is_some());
+    assert_eq!(loader.document().expect("document").common.language, "en");
+    assert!(fs::read_to_string(&dump).expect("dump").contains(r#"en\u0000suffix"#));
+
+    let text = format!(r#"{{"common":{{"language":"en\u0000{}"}}}}"#, "s".repeat(12));
+    assert!(error_of(&text).contains("too large length"), "full UTF-16 length is checked before copying");
+}
+
+#[test]
+fn payment_paths_use_windows_drive_directories_and_unc_roots() {
+    let cases = [
+        (r"C:res", r"C:\game\res", true),
+        (r"D:res", r"D:\other\res", true),
+        (r"E:res", r"E:\res", true),
+        (r"\res", r"C:\res", true),
+        (r"\\server\share\folder\..\res", r"\\server\share\res", true),
+        (r"\server\share\res", r"\\server\share\res", false),
+        (r"C:\game\Res", r"C:\game\res", false),
+    ];
+    for (emoney, aimepay, accepted) in cases {
+        let fixture = Fixture::new();
+        let text = serde_json::json!({
+            "network":{}, "allnet_auth":{"support_line":{"broadband":true}},
+            "aime":{"unit":[{"port":1,"id":1}],"high_baudrate":true},
+            "emoney":{"resource_path":emoney,"display_port":2},
+            "aimepay":{"resource_path":aimepay,"display_port":2}
+        })
+        .to_string();
+        // The config file lives on the simulated cabinet's drive C: (`<root>/c`).
+        fs::create_dir(fixture.dir.path().join("c")).expect("drive directory");
+        fs::write(fixture.dir.path().join("c").join("paths.json"), text).expect("write config file");
+        let mut files = backend::mock::SimFs::new(fixture.dir.path());
+        files.set_current_directory(r"C:\game");
+        assert!(files.set_drive_directory('D', r"D:\other"));
+        let mut loader = FileConfigLoader::new(Box::new(files));
+        let request = ConfigLoadRequest {
+            dip_switch: 0,
+            model: 2,
+            region: 1,
+            config_paths: &[r"C:\paths.json".to_owned()],
+            exe_dir: r"C:\exe\",
+            merged_dump_path: "",
+        };
+        assert_eq!(loader.load(&request).is_ok(), accepted, "{emoney} / {aimepay}: {:?}", loader.error());
+    }
 }

@@ -9,6 +9,9 @@ use crate::Unsupported;
 /// Length of every report.
 pub const REPORT_LEN: usize = 64;
 
+/// The report id of a control-pipe input report.
+pub(crate) const INPUT_REPORT_ID: u8 = 1;
+
 /// One HID report: byte 0 = report id, byte 1 = command / status, bytes 2..63 = data.
 pub type Report = [u8; REPORT_LEN];
 
@@ -33,7 +36,7 @@ pub trait HidDevice: std::fmt::Debug {
     /// Interrupt-OUT write of a 64-byte report (`WriteFile`).
     fn write_interrupt(&mut self, report: &Report) -> Result<(), HidError>;
 
-    /// Interrupt-IN read (`ReadFile`): `Ok(None)` when no report is pending (`ERROR_IO_INCOMPLETE`).
+    /// Interrupt-IN read (`ReadFile`): no pending report is `Ok(None)`; a positive short read is an error, never padded.
     fn read_interrupt(&mut self) -> Result<Option<Report>, HidError>;
 
     /// Control-pipe output report (`HidD_SetOutputReport`).

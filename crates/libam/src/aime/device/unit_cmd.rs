@@ -164,7 +164,7 @@ impl UnitCommands {
         hub.units.get(self.index).is_some_and(|unit| unit.id == self.id)
     }
 
-    /// The unit is still bound to an open port of the manager (the aime module did not restart or close).
+    /// The unit is still bound to a persistent port context (the aime module did not restart or close).
     pub fn bound(&self) -> bool {
         self.live(&self.hub.borrow())
     }

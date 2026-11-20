@@ -1,7 +1,8 @@
 //! Section `can` (`Config+0x4F69C`, `spec/libam/config.md` Part E §2).
+//! Product names validate full UTF-16 length, then store the native NUL-terminated copy.
 
 use super::json::{Json, Map};
-use super::reader::{Obj, Res, bad_described, utf16_len};
+use super::reader::{Obj, Res, bad_described, c_text, utf16_len};
 
 /// `can.port[].target[].type`, in the order of the original's name table (`motor` is 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,7 +122,7 @@ impl CanTarget {
             Some(s) if utf16_len(s) >= 9 => {
                 return Err(target.bad("product", "too long product name.", &Json::String(s.to_owned())));
             }
-            Some(s) => s.to_owned(),
+            Some(s) => c_text(s).to_owned(),
             None => String::new(),
         };
         let kind = target.require_string("type")?;

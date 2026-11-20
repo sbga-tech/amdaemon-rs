@@ -110,10 +110,12 @@ impl ImageType {
 /// The decrypted BootId block fields the engine reads (`D.10.3`); the other bytes are unknown (`D.O4`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootId {
-    /// `+13`: non-zero when `+16` holds the 4-character game id.
-    pub has_game_id: u8,
-    /// `+14`: image type byte.
+    /// `+0`: CRC of the complete decrypted block after the CRC word.
+    pub crc: u32,
+    /// `+13`: image kind (OS=0, application=1, option=2).
     pub image_type: u8,
+    /// `+14`: patch generation, independent of the image kind.
+    pub generation: u8,
     /// `+16`: game id.
     pub game_id: [u8; 4],
     /// `+20`: timestamp `{u16 year, month, day, hour, minute, second, pad}`.
@@ -126,9 +128,11 @@ pub struct BootId {
     pub segment_size: u64,
     /// `+64`: platform id.
     pub platform_id: [u8; 3],
-    /// `+76`: compared with the file-name information.
-    pub word76: u32,
-    /// `+80`: compared with the file-name information.
+    /// `+68`: base image timestamp of a patch.
+    pub base_timestamp: [u8; 8],
+    /// `+76`: base version / raw little-endian option identifier.
+    pub base_version: u32,
+    /// `+80`: additional image metadata retained for ICF construction.
     pub word80: u32,
 }
 
@@ -153,15 +157,17 @@ impl BootId {
             return Err(ImageError::Corrupt);
         }
         Ok(Self {
-            has_game_id: block[13],
-            image_type: block[14],
+            crc: le32(&block, 0),
+            image_type: block[13],
+            generation: block[14],
             game_id: block[16..20].try_into().expect("four bytes"),
             timestamp: block[20..28].try_into().expect("eight bytes"),
             version: le32(&block, 28),
             segment_count: le64(&block, 32),
             segment_size: le64(&block, 40),
             platform_id: block[64..67].try_into().expect("three bytes"),
-            word76: le32(&block, 76),
+            base_timestamp: block[68..76].try_into().expect("eight bytes"),
+            base_version: le32(&block, 76),
             word80: le32(&block, 80),
         })
     }
@@ -171,15 +177,16 @@ impl BootId {
     pub fn encode(&self) -> Vec<u8> {
         let mut block = vec![0u8; BOOTID_SIZE];
         block[8..12].copy_from_slice(b"BTID");
-        block[13] = self.has_game_id;
-        block[14] = self.image_type;
+        block[13] = self.image_type;
+        block[14] = self.generation;
         block[16..20].copy_from_slice(&self.game_id);
         block[20..28].copy_from_slice(&self.timestamp);
         block[28..32].copy_from_slice(&self.version.to_le_bytes());
         block[32..40].copy_from_slice(&self.segment_count.to_le_bytes());
         block[40..48].copy_from_slice(&self.segment_size.to_le_bytes());
         block[64..67].copy_from_slice(&self.platform_id);
-        block[76..80].copy_from_slice(&self.word76.to_le_bytes());
+        block[68..76].copy_from_slice(&self.base_timestamp);
+        block[76..80].copy_from_slice(&self.base_version.to_le_bytes());
         block[80..84].copy_from_slice(&self.word80.to_le_bytes());
         let crc = crc32(&block[4..]);
         block[0..4].copy_from_slice(&crc.to_le_bytes());
@@ -239,7 +246,7 @@ pub struct ImageName {
     pub kind: ImageType,
     /// Platform id (3 characters, `.pack`) or game id (4 characters).
     pub id: String,
-    /// `(major << 16) | (minor << 8) | patch`, or the four option-id bytes (big-endian packed) for options.
+    /// `(major << 16) | (minor << 8) | patch`, or the normalized option ASCII as a little-endian word.
     pub version: u32,
     /// `YYYYMMDDhhmmss` as `{u16 year, month, day, hour, minute, second, pad}`.
     pub timestamp: [u8; 8],
@@ -253,11 +260,30 @@ pub struct ImageName {
     pub segment_size: Option<u32>,
 }
 
-fn parse_version(token: &str, max_major: u32) -> Option<u32> {
+fn parse_version(token: &str, kind: ImageType) -> Option<u32> {
+    if kind == ImageType::Option {
+        let mut bytes: [u8; 4] = token.as_bytes().try_into().ok()?;
+        if !bytes.iter().all(u8::is_ascii_alphanumeric) {
+            return None;
+        }
+        bytes.make_ascii_uppercase();
+        return Some(u32::from_le_bytes(bytes));
+    }
+    let major_width = token.len().checked_sub(6)?;
+    if !(match kind {
+        ImageType::Os => major_width == 4,
+        ImageType::App => (1..=2).contains(&major_width),
+        ImageType::Option => false,
+    }) || token.as_bytes().get(major_width) != Some(&b'.')
+        || token.as_bytes().get(major_width + 3) != Some(&b'.')
+    {
+        return None;
+    }
     let mut parts = token.split('.');
     let major: u32 = parts.next()?.parse().ok()?;
     let minor: u32 = parts.next()?.parse().ok()?;
     let patch: u32 = parts.next()?.parse().ok()?;
+    let max_major = if kind == ImageType::Os { 9999 } else { 99 };
     if parts.next().is_some() || major > max_major || minor > 99 || patch > 99 {
         return None;
     }
@@ -273,7 +299,13 @@ pub fn parse_timestamp14(token: &str) -> Option<[u8; 8]> {
     let year = u16::try_from(field(0, 4)?).ok()?;
     let (month, day, hour, minute, second) =
         (field(4, 6)?, field(6, 8)?, field(8, 10)?, field(10, 12)?, field(12, 14)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + u32::from(year % 4 == 0),
+        _ => return None,
+    };
+    if !(2012..=2099).contains(&year) || !(1..=max_day).contains(&day) || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
     let year = year.to_le_bytes();
@@ -283,12 +315,12 @@ pub fn parse_timestamp14(token: &str) -> Option<[u8; 8]> {
 /// Parses the last path component of a URL or entry.
 pub fn parse_image_filename(path: &str) -> Option<ImageName> {
     let name = path.rsplit('/').next()?;
-    let (stem, kind, max_major) = if let Some(stem) = name.strip_suffix(".pack") {
-        (stem, ImageType::Os, 9999)
+    let (stem, kind) = if let Some(stem) = name.strip_suffix(".pack") {
+        (stem, ImageType::Os)
     } else if let Some(stem) = name.strip_suffix(".app") {
-        (stem, ImageType::App, 99)
+        (stem, ImageType::App)
     } else if let Some(stem) = name.strip_suffix(".opt") {
-        (stem, ImageType::Option, 99)
+        (stem, ImageType::Option)
     } else {
         return None;
     };
@@ -299,26 +331,18 @@ pub fn parse_image_filename(path: &str) -> Option<ImageName> {
     let id = tokens[0];
     let id_ok = match kind {
         ImageType::Os => id.len() == 3 && id.bytes().all(|b| b.is_ascii_alphanumeric()),
-        _ => id.len() == 4 && id.starts_with(['S', 's']) && id.bytes().all(|b| b.is_ascii_alphanumeric()),
+        _ => id.len() == 4 && id.starts_with(['S', 's']) && id.bytes().skip(1).all(|b| b.is_ascii_alphabetic()),
     };
     if !id_ok {
         return None;
     }
-    let version = if kind == ImageType::Option {
-        let option = tokens[1];
-        if option.len() != 4 || !option.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return None;
-        }
-        u32::from_be_bytes(option.to_ascii_uppercase().as_bytes().try_into().ok()?)
-    } else {
-        parse_version(tokens[1], max_major)?
-    };
+    let version = parse_version(tokens[1], kind)?;
     let timestamp = parse_timestamp14(tokens[2])?;
     let generation: u8 = tokens[3].parse().ok()?;
     let mut next = 4;
     let mut base_version = 0;
     if generation != 0 {
-        base_version = parse_version(tokens.get(next)?, max_major)?;
+        base_version = parse_version(tokens.get(next)?, kind)?;
         next += 1;
     }
     let (mut file_size, mut segment_size) = (None, None);
@@ -368,15 +392,17 @@ mod tests {
 
     fn sample() -> BootId {
         BootId {
-            has_game_id: 1,
+            crc: 0,
             image_type: 1,
+            generation: 0,
             game_id: *b"SDEZ",
             timestamp: [0xE8, 0x07, 3, 4, 5, 6, 7, 0],
             version: 0x0001_0203,
             segment_count: 12,
             segment_size: 65536,
             platform_id: *b"AAV",
-            word76: 0,
+            base_timestamp: [0; 8],
+            base_version: 0,
             word80: 0,
         }
     }
@@ -384,7 +410,10 @@ mod tests {
     #[test]
     fn bootid_roundtrips_and_detects_damage() {
         let stored = sample().encode();
-        assert_eq!(BootId::decode(&stored).unwrap(), sample());
+        let decoded = BootId::decode(&stored).unwrap();
+        let mut expected = sample();
+        expected.crc = decoded.crc;
+        assert_eq!(decoded, expected);
         let mut broken = stored;
         broken[100] ^= 1;
         assert_eq!(BootId::decode(&broken), Err(ImageError::Corrupt));
@@ -420,7 +449,13 @@ mod tests {
         let patch = parse_image_filename("SDEZ_1.02.04_20240102030405_1_1.02.03_1000_4096.app").unwrap();
         assert_eq!((patch.base_version, patch.file_size, patch.segment_size), (0x01_02_03, Some(1000), Some(4096)));
         let option = parse_image_filename("SDEZ_abcd_20240102030405_0.opt").unwrap();
-        assert_eq!(option.version, u32::from_be_bytes(*b"ABCD"));
+        assert_eq!(option.version, u32::from_le_bytes(*b"ABCD"));
+        let option_patch = parse_image_filename("SDEZ_ABCD_20240229030405_1_A001.opt").unwrap();
+        assert_eq!(option_patch.base_version.to_le_bytes(), *b"A001");
+        assert!(parse_image_filename("SDEZ_1.2.03_20240102030405_0.app").is_none());
+        assert!(parse_image_filename("SD3Z_1.02.03_20240102030405_0.app").is_none());
+        assert!(parse_image_filename("SDEZ_ABCD_20230229030405_0.opt").is_none());
+        assert!(parse_image_filename("SDEZ_ABCD_21000102030405_0.opt").is_none());
         assert!(parse_image_filename("XDEZ_1.02.03_20240102030405_0.app").is_none());
         assert!(parse_image_filename("SDEZ_100.02.03_20240102030405_0.app").is_none());
         assert!(parse_image_filename("AAV_0001.00.00_20240102030405_0.pack").is_some());

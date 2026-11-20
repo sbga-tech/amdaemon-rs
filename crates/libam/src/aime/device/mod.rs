@@ -1,12 +1,12 @@
 //! The Aime card reader device layer (`spec/libam/aime.md` parts D and E): the serial port, the reader driver
 //! (init, polling, firmware, LED) and the card semantics. The aimelib core (part C) drives it one tick per libam
-//! frame; nothing here blocks or reads a clock: every stepper takes `now_ms`, a monotonic millisecond count.
+//! frame. Steppers take `now_ms`; native send completion and the bounded acquisition retries may wait.
 //!
 //! # Model
 //!
-//! * [`ReaderPorts`] is the reader manager (`0x140344780`): it opens one port per distinct COM number on
-//!   [`backend::SerialPorts`], runs the per-port command queue (one outstanding command, 30 entries) and routes
-//!   responses to the units by `dst`.
+//! * [`ReaderPorts`] is the reader manager (`0x140344780`): it creates unopened contexts per COM number,
+//!   acquires exclusive ownership on send, runs the per-port command queue (one outstanding command, 30 entries)
+//!   and releases idle ownership after the reader/LED hold interval.
 //! * [`Reader`] is one unit (`cAiMeNFCRW`): reader id = `com + 1000 * unit`. Several units may share a COM port.
 //!   Steppers return the original's codes as enums: [`InitStep`] (`0x14034E310`), [`PollStep`] (`0x14034C440`),
 //!   [`FirmwareStep`] (`0x14034DAF0`), [`LedFirmwareStep`] (`0x14034EBC0`).
@@ -36,15 +36,6 @@ use backend::SerialPorts;
 
 pub use unit_cmd::{CommandError, CommandPoll, Holder, LedBlink, UnitCommand, UnitCommands, UnitSlot};
 pub use wire::{Request, RequestAssembler, Response};
-
-/// Outcome of [`ReaderPorts::open`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OpenReport {
-    /// COM numbers (deduplicated, `id % 1000`) that opened.
-    pub opened: Vec<u16>,
-    /// COM numbers that failed to open. They stay in the table; [`ReaderPorts::bind`] returns `None` for them.
-    pub failed: Vec<u16>,
-}
 
 /// Timing and retry configuration of a unit (object offsets 16..36 of `cAiMeNFCRW`, 3.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,10 +124,12 @@ pub enum LedFirmwareStep {
 pub struct FirmwareFiles {
     /// `TN32MSEC003S_V12.hex` (first generation, Intel-HEX text), if present.
     pub hex: Option<Vec<u8>>,
-    /// `update_15286_6691_94.bin` (second generation, exactly 12288 bytes), if present.
+    /// `update_15286_6691_94.bin` (second generation, at least 12288 bytes; suffix ignored), if present.
     pub bin_gen2: Option<Vec<u8>>,
-    /// `update_15396_6728_94.bin` (third generation, exactly 12288 bytes), if present.
+    /// `update_15396_6728_94.bin` (third generation, at least 12288 bytes; suffix ignored), if present.
     pub bin_gen3: Option<Vec<u8>>,
+    /// Original path names in HEX/gen-2/gen-3 order, kept for the native post-image transfer layout.
+    pub names: [String; 3],
 }
 
 /// Why [`Reader::load_firmware`] / [`Reader::load_led_firmware`] rejected the files.
@@ -146,7 +139,7 @@ pub enum FirmwareFileError {
     Missing,
     /// Hex record checksum, line format or size error.
     BadHex,
-    /// A `.bin` image is not 12288 bytes.
+    /// A `.bin` image contains fewer than 48 complete 256-byte blocks.
     BadImage,
 }
 
@@ -157,7 +150,7 @@ pub struct ScanResult {
     pub card_count: u32,
     /// The card records (`+41312`, two at most); entry 0 is the current card.
     pub cards: Vec<Card>,
-    /// Auth kind (`+41872`): 1 Aime-style (key slot B), 2 Banapass-style (key slot A / FeliCa Standard), else 0.
+    /// Auth kind (`+41872`): block-2 family 0 -> 1, 3 -> 2, other nonzero -> 0; key-A / FeliCa Standard -> 2.
     pub auth_kind: u8,
     /// FeliCa sub-kind (`+41960`) once a FeliCa card was classified.
     pub felica_kind: Option<FelicaKind>,
@@ -325,13 +318,13 @@ impl ReaderPorts {
         Self { hub: Rc::new(RefCell::new(Hub::new(serial, high_baud))) }
     }
 
-    /// Opens the distinct COM ports of the reader ids (`id % 1000`). Ports that fail stay in the table.
-    pub fn open(&self, ids: &[u32]) -> OpenReport {
-        let (opened, failed) = self.hub.borrow_mut().open(ids);
-        OpenReport { opened, failed }
+    /// Creates unopened contexts for distinct reader COM numbers (`id % 1000`), returning the numbers added.
+    /// Temporary contention cannot prevent binding; each send retries exclusive physical acquisition.
+    pub fn open(&self, ids: &[u32]) -> Vec<u16> {
+        self.hub.borrow_mut().open(ids)
     }
 
-    /// Binds a unit to its port (`0x140348D90` + `0x140344600`): `None` when the port did not open.
+    /// Binds a unit to its persistent context (`0x140348D90` + `0x140344600`); `None` if no context exists.
     pub fn bind(&self, id: u32, config: ReaderConfig) -> Option<Reader> {
         let index = self.hub.borrow_mut().bind(id, config)?;
         Some(Reader { hub: Rc::clone(&self.hub), index })

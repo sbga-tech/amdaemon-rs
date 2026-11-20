@@ -27,6 +27,7 @@ struct State {
     applied: Vec<Apply>,
     /// Address [`Adapters::local_address`] reports. `None` until [`SimAdapters::set_local`].
     local: Option<Ipv4Addr>,
+    route_ready: bool,
 }
 
 /// One `apply_*` call, successful or not.
@@ -106,6 +107,7 @@ impl SimAdapters {
                 apply_result: Ok(()),
                 applied: Vec::new(),
                 local: None,
+                route_ready: true,
             })),
         }
     }
@@ -168,6 +170,11 @@ impl SimAdapters {
     pub fn set_local(&self, address: Ipv4Addr) {
         lock(&self.state).local = Some(address);
     }
+
+    /// Controls the default-route wait independently of adapter/property readiness.
+    pub fn set_route_ready(&self, ready: bool) {
+        lock(&self.state).route_ready = ready;
+    }
 }
 
 impl Default for SimAdapters {
@@ -229,5 +236,9 @@ impl Adapters for SimAdapters {
 
     fn local_address(&self) -> Option<Ipv4Addr> {
         lock(&self.state).local
+    }
+
+    fn route_ready(&self, _source: Ipv4Addr) -> bool {
+        lock(&self.state).route_ready
     }
 }

@@ -119,7 +119,7 @@ pub(super) fn merge_file(tree: &mut Map, root: &Json, jvs_node: u32, tag_key: &s
     };
     let tagging = Tagging { jvs_node, key: tag_key };
     for (name, kind) in SECTIONS {
-        with_key(src, tree, name, |s, d| {
+        with_key(src, tree, name.as_bytes(), |s, d| {
             same_type(s, d)?;
             section(kind, s, d, &tagging)
         })?;
@@ -129,10 +129,10 @@ pub(super) fn merge_file(tree: &mut Map, root: &Json, jvs_node: u32, tag_key: &s
 
 /// The per-key wrapper: absent source key -> nothing; absent target key -> a default of the source type; errors
 /// get `key` prepended to their path.
-fn with_key(src: &Map, dst: &mut Map, key: &str, f: impl FnOnce(&Json, &mut Json) -> MergeResult) -> MergeResult {
+fn with_key(src: &Map, dst: &mut Map, key: &[u8], f: impl FnOnce(&Json, &mut Json) -> MergeResult) -> MergeResult {
     let Some(s) = src.get(key) else { return Ok(()) };
     let d = dst.entry(key.to_owned()).or_insert_with(|| s.empty_like());
-    f(s, d).map_err(|e| e.at(key))
+    f(s, d).map_err(|e| e.at(&String::from_utf8_lossy(key)))
 }
 
 fn same_type(s: &Json, d: &Json) -> MergeResult {
@@ -180,7 +180,7 @@ fn section(kind: Kind, s: &Json, d: &mut Json, tagging: &Tagging<'_>) -> MergeRe
                 return Ok(());
             }
             for key in sm.keys() {
-                if key == "node" {
+                if key == b"node" {
                     with_key(sm, dm, key, |s, d| {
                         same_type(s, d)?;
                         jvs_nodes(s, d, tagging.jvs_node)
@@ -193,13 +193,13 @@ fn section(kind: Kind, s: &Json, d: &mut Json, tagging: &Tagging<'_>) -> MergeRe
         }
         Kind::InOut => {
             for key in sm.keys() {
-                match key.as_str() {
-                    "system" => with_key(sm, dm, key, |s, d| {
+                match key.as_slice() {
+                    b"system" => with_key(sm, dm, key, |s, d| {
                         same_type(s, d)?;
                         let (sa, da) = arrays(s, d)?;
                         append_tagged(sa, da, tagging)
                     })?,
-                    "players" => with_key(sm, dm, key, |s, d| {
+                    b"players" => with_key(sm, dm, key, |s, d| {
                         same_type(s, d)?;
                         players(s, d, tagging)
                     })?,
@@ -213,7 +213,7 @@ fn section(kind: Kind, s: &Json, d: &mut Json, tagging: &Tagging<'_>) -> MergeRe
                 return Ok(());
             }
             for key in sm.keys() {
-                if key == "coin_selector_AS6DB" {
+                if key == b"coin_selector_AS6DB" {
                     with_key(sm, dm, key, |s, d| {
                         same_type(s, d)?;
                         let (sm, dm) = objects(s, d)?;
@@ -232,7 +232,7 @@ fn section(kind: Kind, s: &Json, d: &mut Json, tagging: &Tagging<'_>) -> MergeRe
 }
 
 /// The generic child merge: object -> recursive, array -> append or replace, anything else -> assign.
-fn child(src: &Map, dst: &mut Map, key: &str, arrays: Arrays) -> MergeResult {
+fn child(src: &Map, dst: &mut Map, key: &[u8], arrays: Arrays) -> MergeResult {
     with_key(src, dst, key, |s, d| {
         same_type(s, d)?;
         match (s, d) {
@@ -262,18 +262,18 @@ fn children(src: &Map, dst: &mut Map, arrays: Arrays) -> MergeResult {
 
 /// The `enable` rule: returns whether the rest of the source section is merged.
 fn enable_rule(src: &Map, dst: &mut Map) -> MergeResult<bool> {
-    let Some(source_enable) = src.get("enable") else {
-        match dst.get("enable") {
+    let Some(source_enable) = src.get(b"enable".as_slice()) else {
+        match dst.get(b"enable".as_slice()) {
             Some(Json::Bool(_)) | None => {}
             Some(_) => return Err(MergeError::new("target type is not boolean.").at("enable")),
         }
-        dst.insert("enable".to_owned(), Json::Bool(true));
+        dst.insert(b"enable".to_vec(), Json::Bool(true));
         return Ok(true);
     };
     let Json::Bool(value) = source_enable else {
         return Err(MergeError::new("source type is not boolean.").at("enable"));
     };
-    with_key(src, dst, "enable", |s, d| {
+    with_key(src, dst, b"enable", |s, d| {
         same_type(s, d)?;
         d.clone_from(s);
         Ok(())
@@ -343,7 +343,7 @@ fn append_tagged(source: &[Json], target: &mut Vec<Json>, tagging: &Tagging<'_>)
         let Json::Object(object) = element else {
             return Err(MergeError::new("source type is not object.").at(&i.to_string()));
         };
-        object.insert(tagging.key.to_owned(), Json::Number(f64::from(tagging.jvs_node)));
+        object.insert(tagging.key.as_bytes().to_vec(), Json::Number(f64::from(tagging.jvs_node)));
     }
     Ok(())
 }

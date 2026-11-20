@@ -1,9 +1,12 @@
 //! The vendor video DLL `amVideo` (`spec/libam/platform.md` C 2.7), bound with `libloading` by ordinal.
+//! Initialization is separate from Command so CurrentSetting is committed before Exit/unload. A successful
+//! Init with missing Command intentionally retains the loaded module, matching the original exceptional path.
 
 use std::ffi::c_void;
 
-use libloading::os::windows::{Library, Symbol};
+use libloading::os::windows::Library;
 
+use crate::video::VideoSession;
 use crate::{DisplayRequest, VideoDriver, VideoError};
 
 type VideoInit = unsafe extern "system" fn(*mut c_void) -> i32;
@@ -36,47 +39,55 @@ fn is_file_not_found(error: &libloading::Error) -> bool {
 }
 
 impl VideoDriver for WindowsVideoDriver {
-    fn apply(&mut self, library: &str, request: &DisplayRequest) -> Result<u32, VideoError> {
-        // SAFETY: loading runs the DLL's initialisation routines, as the original's `LoadLibraryW` does.
+    fn begin(&mut self, library: &str) -> Result<Box<dyn VideoSession>, VideoError> {
+        // SAFETY: loading runs the DLL's initialization routines, as LoadLibraryW does in the original.
         let library = unsafe { Library::new(library) }
             .map_err(|error| if is_file_not_found(&error) { VideoError::NotFound } else { VideoError::Failed })?;
-        // SAFETY: ordinals 1 to 3 are looked up in the module loaded above; they have the signatures of the vendor
-        // interface (`Init(ctx)`, `Exit(ctx)`, `Command(ctx, request)`).
+        // SAFETY: these vendor ordinals have the documented Init/Exit/Command signatures; copy their pointers
+        // while retaining the loaded library for all subsequent calls.
         let (init, exit, command) = unsafe {
-            (
-                library.get_ordinal::<VideoInit>(1),
-                library.get_ordinal::<VideoInit>(2),
-                library.get_ordinal::<VideoCommand>(3),
-            )
+            let init = *library.get_ordinal::<VideoInit>(1).map_err(|_| VideoError::Failed)?;
+            let exit = *library.get_ordinal::<VideoInit>(2).map_err(|_| VideoError::Failed)?;
+            let command = library.get_ordinal::<VideoCommand>(3).ok().map(|symbol| *symbol);
+            (init, exit, command)
         };
-        match (init, exit, command) {
-            (Ok(init), Ok(exit), Ok(command)) => run_command(&init, &exit, &command, request),
-            (Ok(_), Ok(_), Err(_)) => Err(VideoError::NotFound),
-            _ => Err(VideoError::Failed),
+        // Allocate before Init so a vendor can retain the context pointer through Command and Exit.
+        let mut session = Box::new(WindowsVideoSession { library, context: [0; 256], exit, command });
+        session.context[0] = 1;
+        // SAFETY: the boxed context is a writable 1 KiB image whose first dword is 1; the DLL is loaded.
+        if unsafe { init(session.context.as_mut_ptr().cast()) } != 0 {
+            return Err(VideoError::Failed);
         }
+        if session.command.is_none() {
+            // The original returns immediately without Close on this path. Only the module stays loaded;
+            // its stack context does not survive the call, so the boxed context need not be leaked.
+            let WindowsVideoSession { library, .. } = *session;
+            std::mem::forget(library);
+            return Err(VideoError::NotFound);
+        }
+        Ok(session)
     }
 }
 
-/// `Init`, `Command`, `Exit` on the context of the vendor interface: the zeroed 1 KiB buffer with its first dword
-/// set to 1. `Exit` runs only after a successful `Init`.
-fn run_command(
-    init: &Symbol<VideoInit>,
-    exit: &Symbol<VideoInit>,
-    command: &Symbol<VideoCommand>,
-    request: &DisplayRequest,
-) -> Result<u32, VideoError> {
-    let mut context = [0u32; 256];
-    context[0] = 1;
-    let context = context.as_mut_ptr().cast::<c_void>();
-    let bytes = video_request(request);
-    // SAFETY: the symbols come from a library that is still loaded; the context outlives the three calls and the
-    // request is the 28 bytes command 2 reads.
-    unsafe {
-        if init(context) != 0 {
-            return Err(VideoError::Failed);
-        }
-        let code = command(context, bytes.as_ptr().cast::<c_void>());
-        exit(context);
-        Ok(code as u32)
+struct WindowsVideoSession {
+    library: Library,
+    context: [u32; 256],
+    exit: VideoInit,
+    command: Option<VideoCommand>,
+}
+
+impl VideoSession for WindowsVideoSession {
+    fn command(&mut self, request: &DisplayRequest) -> Result<u32, VideoError> {
+        let command = self.command.ok_or(VideoError::NotFound)?;
+        let bytes = video_request(request);
+        // SAFETY: the initialized context and 28-byte command-2 request are live; library retains the symbol.
+        let code = unsafe { command(self.context.as_mut_ptr().cast(), bytes.as_ptr().cast()) };
+        Ok(code.cast_unsigned())
+    }
+
+    fn close(mut self: Box<Self>) {
+        // SAFETY: successful Init established this context; library is still loaded until after Exit returns.
+        unsafe { (self.exit)(self.context.as_mut_ptr().cast()) };
+        drop(self);
     }
 }

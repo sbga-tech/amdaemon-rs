@@ -36,9 +36,10 @@ struct Announcement {
 }
 
 impl Announcement {
-    /// Parses one datagram (section 1.3); `None` drops it.
+    /// Parses the bounded C-string prefix of one datagram; padding after its first NUL is not JSON.
     fn parse(datagram: &[u8], now_ms: u64) -> Option<Self> {
-        let Value::Object(object) = serde_json::from_slice::<Value>(datagram).ok()? else {
+        let end = datagram.iter().position(|&byte| byte == 0).unwrap_or(datagram.len());
+        let Value::Object(object) = serde_json::from_slice::<Value>(&datagram[..end]).ok()? else {
             return None;
         };
         let text = |key: &str, exact: Option<usize>, max: usize| -> Option<Vec<u8>> {
@@ -108,19 +109,24 @@ impl Wifi {
         self.socket_open = false;
     }
 
+    /// Enables the listener during context setup. Socket failure is alw option error 18, not a retryable poll.
+    pub fn open(&mut self, cx: &mut Cx<'_>) -> Result<(), u32> {
+        if self.config.enable && !self.socket_open {
+            self.socket_open = cx.backend.wlan.open();
+            if !self.socket_open {
+                return Err(18);
+            }
+        }
+        Ok(())
+    }
+
     /// Once per Operating frame, from [`super::Allnet::update`]: expires units, consumes up to three datagrams and
     /// refreshes the published list (`0x1403D1A60`, `0x14023BE30`).
     pub fn update(&mut self, cx: &mut Cx<'_>) {
-        if !self.config.enable {
+        if !self.config.enable || !self.socket_open {
             return;
         }
         let wlan = &mut cx.backend.wlan;
-        if !self.socket_open {
-            self.socket_open = wlan.open();
-            if !self.socket_open {
-                return;
-            }
-        }
         let now = cx.clock.tick_ms();
         // Expiry: an entry that slid into a removed slot is examined only on the next poll.
         let mut index = 0;

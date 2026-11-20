@@ -1,5 +1,5 @@
-//! The simulated Thinca payment SDK: a scriptable `ThincaPayment.dll` that logs the calls it receives and fires
-//! the scripted callbacks.
+//! The simulated Thinca payment SDK: scripted vendor replies and callback receipt-time snapshots.
+//! NULL-list fallback timestamps are copied while delivering callbacks, never while the Manager polls.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -75,6 +75,7 @@ struct SimState {
     open_error: Option<ThincaError>,
     version: u32,
     brands: Vec<(u32, String, String)>,
+    callback_time: [i32; 9],
 }
 
 /// The methods whose return code can be scripted.
@@ -142,11 +143,19 @@ impl SimThinca {
         self.state.borrow_mut().bursts.push_back(callbacks);
     }
 
+    /// Sets the local C `tm` snapshot for subsequent callback receipts (defaults to all zeros).
+    pub fn set_callback_time(&self, time: [i32; 9]) {
+        self.state.borrow_mut().callback_time = time;
+    }
+
     /// Fires callbacks as if the SDK thread did, outside any request.
     pub fn fire(&self, callbacks: &[Callback]) {
-        let target = self.state.borrow().callbacks.clone();
+        let (target, time) = {
+            let state = self.state.borrow();
+            (state.callbacks.clone(), state.callback_time)
+        };
         if let Some(target) = target {
-            Self::deliver(&target, callbacks);
+            Self::deliver(&target, callbacks, time);
         }
     }
 
@@ -155,7 +164,7 @@ impl SimThinca {
         self.state.borrow().calls.clone()
     }
 
-    fn deliver(target: &Callbacks, callbacks: &[Callback]) {
+    fn deliver(target: &Callbacks, callbacks: &[Callback], time: [i32; 9]) {
         for callback in callbacks {
             match callback {
                 Callback::PaymentLine0(text) => target.payment_line0(text.as_deref()),
@@ -168,8 +177,20 @@ impl SimThinca {
                 Callback::DealId(id) => {
                     target.deal_id(Some(id));
                 }
-                Callback::Progress(result) => target.progress(result),
-                Callback::Finished(result) => target.finished(result),
+                Callback::Progress(result) | Callback::Finished(result) => {
+                    let mut result = result.clone();
+                    if result.details.is_none()
+                        && matches!(result.kind, crate::thinca::kind::PAYMENT | crate::thinca::kind::BALANCE)
+                        && result.fallback_time.is_none()
+                    {
+                        result.fallback_time = Some(time);
+                    }
+                    if matches!(callback, Callback::Progress(_)) {
+                        target.progress(result);
+                    } else {
+                        target.finished(result);
+                    }
+                }
             }
         }
     }
@@ -189,12 +210,12 @@ impl SimThinca {
         self.state.borrow_mut().calls.push(call);
         let code = self.code(method);
         if code == 0 {
-            let (burst, target) = {
+            let (burst, target, time) = {
                 let mut state = self.state.borrow_mut();
-                (state.bursts.pop_front(), state.callbacks.clone())
+                (state.bursts.pop_front(), state.callbacks.clone(), state.callback_time)
             };
             if let (Some(burst), Some(target)) = (burst, target) {
-                Self::deliver(&target, &burst);
+                Self::deliver(&target, &burst, time);
             }
         }
         code

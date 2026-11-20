@@ -3,7 +3,9 @@
 
 use std::fs;
 
+use backend::Clock;
 use backend::keychip::Property;
+use backend::mock::SimClock;
 use libam::Libam;
 use libam::config::WideStr;
 use libam::error::{ErrorPort, FatalError, HistoryRing};
@@ -25,6 +27,9 @@ struct Cabinet {
     interface: Box<dyn AmInterface>,
     error: Box<dyn ErrorPort>,
     sequence: Box<dyn SequencePort>,
+    clock: SimClock,
+    /// Events up to the advertise state.
+    startup: Vec<LibamEvent>,
     _root: TempDir,
 }
 
@@ -37,18 +42,26 @@ impl Cabinet {
         fs::write(resources.join("error.en.json"), ERROR_JSON).expect("error resource");
         fs::create_dir_all(root.path().join("c").join("appdata").join("SBZZ")).expect("APPDATA directory");
         sim.keychip.set_property("gameId", Property::Binary(b"SBZZ".to_vec()));
-        let libam = Libam::new(backend, Box::new(sim.clock.clone()));
+        let libam = Libam::new(backend);
         let mut interface = libam.interface();
         interface.initialize(&LibamwConfig::default()).expect("initialize");
-        let mut cabinet = Self { error: libam.error(), sequence: libam.sequence(), interface, _root: root };
-        cabinet.run_until(|event| matches!(event, LibamEvent::LoadCabinetType(_)));
+        let mut cabinet = Self {
+            error: libam.error(),
+            sequence: libam.sequence(),
+            interface,
+            clock: sim.clock.clone(),
+            startup: Vec::new(),
+            _root: root,
+        };
+        let mut startup = cabinet.run_until(|event| matches!(event, LibamEvent::LoadCabinetType(_)));
         let mut config = CabinetAppConfig::default();
         config.am.common.resource.resource_path = WideStr::new(r"R:\res").expect("resource path");
         config.am.common.resource.language = WideStr::new("en").expect("language");
         config.am.common.max_player = 2;
         cabinet.interface.load_cabinet_type_result(true, config);
-        let events = cabinet.run_until(|event| matches!(event, LibamEvent::ChangeState(ProcessState(3))));
-        assert!(fatal_numbers(&events).iter().all(|&number| number == 0), "{events:?}");
+        startup.extend(cabinet.run_until(|event| matches!(event, LibamEvent::ChangeState(ProcessState(3)))));
+        assert!(fatal_numbers(&startup).iter().all(|&number| number == 0), "{startup:?}");
+        cabinet.startup = startup;
         cabinet
     }
 
@@ -133,6 +146,17 @@ fn reset_clears_only_operation_and_any_errors_and_announces_the_empty_item() {
 }
 
 #[test]
+fn the_first_announced_empty_item_carries_the_error_manager_start_time() {
+    let cabinet = Cabinet::operating();
+    let items = fatal_items(&cabinet.startup);
+    let first = items.first().expect("the end of initialisation announces the current item");
+    assert_eq!(first.number, 0);
+    let stamped = first.time.to_date_time().expect("a valid local time, which the daemon publishes");
+    let now = libam::time::DateTime::from(cabinet.clock.local_now());
+    assert!(stamped <= now && now.0 - stamped.0 < 60_000_000, "stamped {stamped:?}, now {now:?}");
+}
+
+#[test]
 fn a_second_error_is_dropped_while_one_is_current() {
     let mut cabinet = Cabinet::operating();
     cabinet.error.set(101, 0);
@@ -207,6 +231,21 @@ fn plays_move_between_advertise_and_play() {
     assert_eq!(states(&cabinet.run(1)), [3]);
     assert_eq!(cabinet.sequence.end_play(0).expect_err("not playing").code, 6);
     assert_eq!(cabinet.sequence.begin_play(2).expect_err("slot beyond the player count").code, 6);
+}
+
+#[test]
+fn bookkeeping_total_time_advances_in_ten_second_steps_after_start() {
+    let mut cabinet = Cabinet::operating();
+    assert_eq!(cabinet.sequence.bookkeeping_totals().total_time, 0);
+
+    for expected in [10, 20] {
+        cabinet.clock.advance_ms(9_999);
+        cabinet.run(1);
+        assert_eq!(cabinet.sequence.bookkeeping_totals().total_time, expected - 10);
+        cabinet.clock.advance_ms(1);
+        cabinet.run(1);
+        assert_eq!(cabinet.sequence.bookkeeping_totals().total_time, expected);
+    }
 }
 
 #[test]

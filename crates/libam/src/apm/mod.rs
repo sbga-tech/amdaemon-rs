@@ -17,7 +17,7 @@
 //! | Module | Methods |
 //! |---|---|
 //! | Aime | `enabled`, `apm_prepare`, `apm_begin_change`, `apm_stopped`, `apm_finish_change`, `set_permit` |
-//! | E-money | `is_enabled`, `cancel`, `apm_idle`, `apm_change` |
+//! | E-money | `is_enabled`, `cancel`, `apm_deal_info_saved`, `apm_change` |
 //! | AimePay | `is_enabled`, `cancel`, `apm_change` |
 //! | ALL.Net | `auth_enabled`, `apm_change_ready`, `cancel_credit`, `apm_change` |
 //! | Storage | `set_apm_game_id` |

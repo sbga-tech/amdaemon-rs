@@ -1,0 +1,50 @@
+[package]
+name = "amdaemon-proto"
+description = "The amdaemon 2024 protocol shared by the daemon and the game-side library: schemas, framing, session crypto and publication streams"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The OS objects the protocol runs on: named pipes, sections, mutexes and memory protection (`backend::ipc`).
+backend = { workspace = true, features = ["ipc"] }
+# Zero-copy views and derives for protocol byte layouts.
+zerocopy = { version = "0.8", features = ["derive", "alloc"] }
+# Checked fixed-layout schemas for the shared-memory blocks. Not on crates.io yet; Cargo.lock pins the commit.
+zero-schema = { git = "https://github.com/oshinop/zero-schema", features = ["alloc"] }
+# Fixed UTF-16 protocol strings.
+widestring = { version = "1.2", default-features = false, features = ["alloc"] }
+# Bounded protocol buffers without heap allocation.
+arrayvec = { version = "0.7", default-features = false }
+# Checked conversions of protocol discriminants.
+num_enum = { version = "0.7", default-features = false }
+# Typed protocol errors.
+thiserror = "2"
+# Checksums of published protocol blocks.
+crc32fast = "1"
+# Messenger session key agreement.
+p256 = { version = "0.13", default-features = false, features = ["ecdh"] }
+# Session key derivation.
+sha2 = "0.10"
+# Authenticated Messenger encryption.
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
+# The OS random source of ephemeral Messenger session keys (absent on wasm32, which has no peer process).
+rand_core = "0.6"
+# Structured diagnostics; the process that links the crate installs the subscriber.
+tracing.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rand_core = { version = "0.6", features = ["getrandom"] }
+
+[dev-dependencies]
+# The in-process IPC hub both ends of a connection meet in.
+backend = { workspace = true, features = ["mock"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -78,8 +78,8 @@ pub struct SdkDetail {
     /// Device time: the nine `int`s of the SDK's C `struct tm` in member order, `tm_sec` first (`None` when the
     /// record carries none).
     pub time: Option<[i32; 9]>,
-    /// Card text.
-    pub card: String,
+    /// Card getter presence: NULL retains the previous card, while present-empty replaces it.
+    pub card: Option<String>,
     /// Amount.
     pub amount: i32,
     /// Balance before (kind 1 type 1: `T+0x60`; type 3: `T+0x68`).
@@ -95,6 +95,8 @@ pub struct SdkDeal {
     pub card: String,
     /// The value stored at DealInfo `+0x80`.
     pub balance_after: i32,
+    /// Type-4 `D+0x78` text, retained for the persistent per-ring IDM metadata.
+    pub idm_text: Option<String>,
 }
 
 /// Result object `O` of the result callbacks (3.1).
@@ -110,10 +112,12 @@ pub struct SdkResult {
     pub brands: Vec<u32>,
     /// Deal sub-object.
     pub deal: Option<SdkDeal>,
-    /// Detail records.
-    pub details: Vec<SdkDetail>,
+    /// `None` only for a NULL SDK getter; a present empty or all-NULL list is `Some(Vec::new())`.
+    pub details: Option<Vec<SdkDetail>>,
     /// Kind id of the originating command.
     pub kind: u32,
+    /// Local C `tm` captured in the callback for NULL-list PAYMENT/BALANCE fallback, never at manager poll.
+    pub fallback_time: Option<[i32; 9]>,
 }
 
 #[derive(Debug, Default)]
@@ -198,8 +202,11 @@ impl Callbacks {
         push(&mut self.rings().hold, value);
     }
 
-    /// `+0x68`: play a sound file.
+    /// `+0x68`: the 256-unit secure-copy ring clears paths needing 256..258 UTF-16 units, rather than truncating.
     pub fn play_sound(&self, path: Option<&str>) {
+        let path = path
+            .map(|path| path.split('\0').next().unwrap_or_default())
+            .filter(|path| !path.is_empty() && path.encode_utf16().count() < 256);
         push(&mut self.rings().sound, path.map(str::to_owned));
     }
 
@@ -210,14 +217,14 @@ impl Callbacks {
         true
     }
 
-    /// `+0x80`: progress result.
-    pub fn progress(&self, result: &SdkResult) {
-        push(&mut self.rings().progress, result.clone());
+    /// `+0x80`: queues an owned receipt-time-stamped progress result without rebuilding it at poll.
+    pub fn progress(&self, result: SdkResult) {
+        push(&mut self.rings().progress, result);
     }
 
-    /// `+0x88`: final result.
-    pub fn finished(&self, result: &SdkResult) {
-        push(&mut self.rings().finish, result.clone());
+    /// `+0x88`: queues an owned receipt-time-stamped final result.
+    pub fn finished(&self, result: SdkResult) {
+        push(&mut self.rings().finish, result);
     }
 
     /// The oldest queued activation line 0, `None` when nothing is queued.

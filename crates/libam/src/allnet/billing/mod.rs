@@ -16,9 +16,13 @@
 //! * [`Billing::error_cell`]: fatal codes of the billing layer (800, 801, 804, 8113 and the alpb display numbers).
 //! * [`Billing::cancel_play`]: `alwCancelPlay`, what `Allnet::cancel_credit` calls.
 //! * [`Billing::set_app_status`]: `alwSetAppStatus`, what `Allnet::refresh_idle` calls.
+//!
+//! Accounting resolves `ib.naominet.jp` through the shared DNS worker, then publishes server and
+//! venue hosts once. Recovery uses that publication procedure rather than auth's address guesses.
 
 pub(crate) mod driver;
 mod link;
+mod network;
 mod playbook;
 mod port;
 mod properties;
@@ -30,6 +34,7 @@ mod schedule;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
 use std::net::Ipv4Addr;
 
 use crate::config::AllnetAccountingConfig;
@@ -39,13 +44,14 @@ use crate::module::{Cx, ErrorCell};
 
 pub use driver::Counters;
 pub use link::{Exchange, LinkError, ReportLink};
+pub use network::DnsProc;
 pub use port::{AccountingHandle, AccountingInfo, AccountingPort, PlayCountInfo, PlayCountItem};
 pub use records::Identity;
-pub use report::{ReportJob, ReportOutcome, Role};
+pub use report::{ReportClock, ReportJob, ReportOutcome, Role};
 
 use driver::DriverDongle;
 use playbook::{Env, PlayBook, pack_code, status as st};
-use reporter::Reporter;
+use reporter::{Coordination, Reporter};
 
 /// `ALWE_BILLING_PHASE_*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -98,23 +104,33 @@ pub struct AuthLink {
     pub tenpo: Option<Ipv4Addr>,
     /// Keychip, board and game identity.
     pub identity: Identity,
-    /// The server clock is synchronised (`amRtcGetServerTime` second out-parameter).
-    pub date_synced: bool,
-    /// Time-zone bias in minutes, Windows sign (JST is -540; `amRtcGetTimeZone` dword 5).
-    pub bias_minutes: i32,
+    /// Live RTC UTC time, synchronization validity and server bias; absent when reading/conversion fails.
+    pub accounting_clock: Option<ReportClock>,
+    /// Native trace clock error (-9 read, -801 conversion), 0 when available.
+    pub accounting_clock_error: i32,
+    /// Live RTC validity, independent of whether calendar-to-trace conversion succeeds.
+    pub rtc_synced: bool,
     /// Operating mode, 1 or 2.
     pub operating_mode: u32,
+    /// Auth router mode (1 ordinary LAN discovery, 2 title activation), not billing type.
+    pub router_mode: u8,
+    /// RTC continuous seconds for the nonblocking accounting server wait; unavailable RTC reads are -1.
+    pub continuous_seconds: Option<i64>,
 }
 
 /// What the auth module must apply after a billing frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BillingToAuth {
-    /// `auth+426312`: the allnet type, 2 when the alpb flag is set, else 1 (set in phase 4).
+    /// Router mode from the independently cached keychip systemFlag bit 0x10 (phase 4 wakeup).
     pub allnet_type: Option<u8>,
     /// `auth+426272`: billing went offline (1) or back online (0).
     pub offline: Option<bool>,
     /// The offline cause (`alpbExGetOfflineCauseErrorNo`) to forward to the auth error info.
     pub offline_cause: Option<u32>,
+    /// Real accounting host-publication recovery gate; true when billing is disabled.
+    pub recovery_eligible: Option<bool>,
+    /// Terminal billing error to latch in the shared alw root.
+    pub fatal: Option<u32>,
 }
 
 /// Request ids of the queue (`+20`).
@@ -172,6 +188,13 @@ pub struct Billing {
     error: ErrorCell,
     fatal: u32,
     link: AuthLink,
+    hosts: network::Hosts,
+    /// Optional native test-file accounting overrides, consumed only after a report finishes.
+    test_error: u32,
+    test_offline: bool,
+    /// Native FIFO of protocol messages; a built head is retained across asynchronous append polls.
+    auth_messages: VecDeque<String>,
+    auth_record: Option<records::Record>,
     /// `BO[24]` and `BO[28]`.
     t_init: u32,
     t_delay: u32,
@@ -189,12 +212,16 @@ pub struct Billing {
     slots: Vec<Option<(u32, u64)>>,
     playbook: PlayBook,
     reporter: Reporter,
-    /// The reporter's keychip handle, attached once to `backend.keychip` and kept across a restart.
+    background_reporter: Reporter,
+    report_coordination: Coordination,
+    /// Accounting phases and caches sharing the platform's live keychip request slot.
     dongle: DriverDongle,
     /// What the auth module must apply after this frame.
     to_auth: BillingToAuth,
     /// The clock tick of the last frame (`alwTime`), the seed of new credit handles.
     now: u32,
+    /// Fifteen raw rule bytes supplied by the credit-setting source, captured before accounting init.
+    credit_configuration: Option<[u8; 15]>,
 }
 
 impl Billing {
@@ -203,7 +230,14 @@ impl Billing {
         self.config = cx.config.allnet_accounting;
         self.max_players = 8;
         self.restart();
+        self.hosts = network::Hosts::default();
         self.app_status = 3;
+    }
+
+    /// Supplies the daemon's credit summary (`cct,cst,cop,cr0,cr1,cba,ccr,cc0..cc7`) for type-2 traces.
+    /// These are library rule bytes, not the runtime enum/dword representation or an all-zero placeholder.
+    pub fn set_credit_configuration(&mut self, config: [u8; 15]) {
+        self.credit_configuration = Some(config);
     }
 
     /// The accounting library starts over with a fresh context (`0x1403CD010` for a network-mode `alwRestart`:
@@ -222,9 +256,15 @@ impl Billing {
         self.cancel_pending = false;
         self.playbook = PlayBook::default();
         self.reporter = Reporter::default();
+        self.background_reporter = Reporter::default();
+        self.report_coordination = Coordination::default();
+        self.dongle.reset_counters();
         self.ar_requested = false;
         self.ar_permitted = false;
         self.offline_flag = false;
+        self.hosts.restart();
+        self.auth_messages.clear();
+        self.auth_record = None;
     }
 
     /// The 128-slot facade table emptied (`0x14023D860`).
@@ -233,20 +273,49 @@ impl Billing {
         self.slots.resize(128, None);
     }
 
+    /// Whether any facade handle is occupied (`0x14023CD00`); independent of the lower-level request queue.
+    pub(crate) fn has_credit_slots(&self) -> bool {
+        self.slots.iter().flatten().any(|&(_, handle)| handle != 0)
+    }
+
     /// Once per Operating frame, from [`super::Allnet::update`] (`alwExecute`, the billing dispatcher
     /// `0x1403CC030`).
-    pub fn update(&mut self, cx: &mut Cx<'_>, link: &AuthLink) -> BillingToAuth {
+    pub fn update(
+        &mut self,
+        cx: &mut Cx<'_>,
+        link: &AuthLink,
+        keychip: &mut crate::platform::keychip::Link,
+        dns: Option<&mut backend::dns::DnsTickets>,
+    ) -> BillingToAuth {
         self.to_auth = BillingToAuth::default();
+        self.to_auth.recovery_eligible = Some(self.recovery_eligible());
         if self.config.mode == 0 {
             return self.to_auth;
         }
         self.link = link.clone();
+        self.dongle.update(keychip, &mut *cx.backend.keychip);
         if self.fatal != 0 {
+            self.to_auth.fatal = Some(self.fatal);
             return self.to_auth;
         }
-        self.dongle.attach(&*cx.backend.keychip);
         let now = tick(cx);
         self.now = now;
+        if matches!(
+            self.phase,
+            Phase::GetTenpoIp
+                | Phase::StartupWait
+                | Phase::StartupDelayWait
+                | Phase::FirstArBusy
+                | Phase::ArWait
+                | Phase::ArBusy
+                | Phase::Idle
+                | Phase::Offline
+        ) {
+            self.hosts.advance(dns, link, cx.clock.tick_ms());
+        }
+        // alpb receives published hosts, never the unrelated power-on authentication-server address.
+        self.link.server = self.hosts.server;
+        self.link.tenpo = self.hosts.tenpo;
         self.apply_operation(cx);
         match self.phase {
             Phase::Initialize => self.phase_initialize(cx, now),
@@ -256,6 +325,7 @@ impl Billing {
             }
         }
         self.ready = self.phase == Phase::Idle;
+        self.to_auth.recovery_eligible = Some(self.recovery_eligible());
         self.to_auth
     }
 
@@ -264,11 +334,65 @@ impl Billing {
         let _ = cx;
         self.playbook = PlayBook::default();
         self.reporter = Reporter::default();
+        self.background_reporter = Reporter::default();
+        self.report_coordination = Coordination::default();
         self.queue.clear();
         self.credits.clear();
         self.initialized = false;
         self.ready = false;
         self.phase = Phase::Initialize;
+    }
+
+    /// Native `0x1403C6EA0`: absent accounting permits recovery; otherwise host publication decides.
+    pub fn recovery_eligible(&self) -> bool {
+        self.config.mode == 0 || self.hosts.recovery_eligible()
+    }
+
+    /// Accounting DNS progress exposed independently of the report phase.
+    pub fn dns_proc(&self) -> DnsProc {
+        self.hosts.procedure
+    }
+
+    /// Test-file accounting overrides; valid forced-error ranges are checked at report completion.
+    pub fn set_test_overrides(&mut self, error: u32, offline: bool) {
+        self.test_error = error;
+        self.test_offline = offline;
+    }
+
+    /// Queues receive-response records only after alpb initialization, as its public producer does.
+    pub(crate) fn queue_auth_messages(&mut self, messages: impl Iterator<Item = String>) {
+        if self.initialized {
+            self.auth_messages.extend(messages);
+        }
+    }
+
+    /// The trace writer retains one exact record until completion; terminal errors clear the native
+    /// message queue, while a busy device never drops or rebuilds the current head.
+    fn pump_auth_messages(&mut self) {
+        if self.auth_record.is_none() {
+            let Some(message) = self.auth_messages.front() else { return };
+            let Some(clock) = self.link.accounting_clock else {
+                self.auth_messages.clear();
+                return;
+            };
+            self.auth_record = Some(records::message_record(&self.link.identity, clock.stamp, clock.synced, message));
+        }
+        let Some(record) = self.auth_record else { return };
+        match self.dongle.put_auth_trace(
+            record,
+            self.reporter.status() == reporter::ar_status::BUSY
+                || self.background_reporter.status() == reporter::ar_status::BUSY,
+        ) {
+            Ok(()) => {
+                self.auth_messages.pop_front();
+                self.auth_record = None;
+            }
+            Err(crate::platform::keychip::KeychipError::Busy) => {}
+            Err(_) => {
+                self.auth_messages.clear();
+                self.auth_record = None;
+            }
+        }
     }
 
     /// The billing layer's error cell.
@@ -539,8 +663,12 @@ impl Billing {
         if !self.initialized {
             return Err(12);
         }
-        self.reporter.near_full_enabled = enable;
-        let _ = cx;
+        let counters = self.dongle.counters().ok_or(6u32)?;
+        if counters.billing_type == 0 && self.link.operating_mode != 2 {
+            return Err(1);
+        }
+        self.reporter.set_near_full(cx.backend.fs.as_ref(), enable).map_err(|_| 1u32)?;
+        self.background_reporter.copy_settings(&self.reporter);
         Ok(())
     }
 
@@ -551,6 +679,7 @@ impl Billing {
         self.phase = Phase::Fatal;
         self.sub_phase = 0;
         self.error.set(u16::try_from(code).unwrap_or(800), 0);
+        self.to_auth.fatal = Some(code);
     }
 
     fn phase_initialize(&mut self, cx: &mut Cx<'_>, now: u32) {
@@ -559,20 +688,18 @@ impl Billing {
             // The identity is not known yet: the init block cannot be built. Retry next frame.
             return;
         }
-        // The keychip setup is one poll per access; a missing answer is "not ready yet", not a failure.
-        if self.dongle.counters().is_none() {
-            if self.dongle.failed() {
-                self.set_fatal(949);
-            }
+        let Some(config) = self.credit_configuration else {
             return;
-        }
-        match self.reporter.initialize(cx, &self.link, &mut self.dongle) {
-            Ok(()) => {
+        };
+        match self.reporter.initialize(cx, &self.link, &mut self.dongle, &config, &mut self.report_coordination) {
+            Ok(true) => {
+                self.background_reporter.initialize_background(&self.reporter);
                 self.playbook.initialize(self.link.test_mode);
                 self.initialized = true;
                 self.ar_requested = false;
                 self.phase = Phase::GetBillingMode;
             }
+            Ok(false) => {}
             Err(code) => self.set_fatal(code),
         }
     }
@@ -580,9 +707,31 @@ impl Billing {
     /// `alpbExExecute`: one step of the alpb state machine.
     fn execute(&mut self, cx: &mut Cx<'_>, now: u32) {
         let link = self.link.clone();
-        self.reporter.execute(cx, &link, &mut self.dongle);
-        self.playbook.set_tenpo_invalid(link.tenpo.is_none());
+        self.reporter.execute(
+            cx,
+            &link,
+            &mut self.dongle,
+            &mut self.report_coordination,
+            self.background_reporter.status() == reporter::ar_status::BUSY,
+        );
+        self.background_reporter.reset_background(&mut self.report_coordination);
+        self.background_reporter.execute(
+            cx,
+            &link,
+            &mut self.dongle,
+            &mut self.report_coordination,
+            self.reporter.status() == reporter::ar_status::BUSY,
+        );
+        self.background_reporter.reset_background(&mut self.report_coordination);
+        self.playbook.set_tenpo_invalid(self.hosts.tenpo_invalid);
         self.with_env(cx, |book, env| book.tick(env));
+        let background_status = self.background_reporter.status();
+        let enabled = self.app_status != 4;
+        let start_background = self.with_env(cx, |book, env| book.tick_background(env, background_status, enabled));
+        if start_background {
+            self.background_reporter.start_request();
+        }
+        self.pump_auth_messages();
         let _ = now;
     }
 
@@ -608,7 +757,7 @@ impl Billing {
             }
             Phase::TestMode => {}
             Phase::GetTenpoIp => {
-                if self.link.tenpo.is_some() {
+                if self.hosts.tenpo.is_some_and(|address| address != Ipv4Addr::BROADCAST) {
                     self.phase = Phase::StartupWait;
                 }
             }
@@ -633,7 +782,7 @@ impl Billing {
                     _ => {}
                 }
             }
-            Phase::Offline => match exec {
+            Phase::Offline => match if self.test_error == 0 && self.test_offline { 10 } else { exec } {
                 1 => {
                     self.phase = Phase::Idle;
                     self.offline_flag = false;
@@ -649,7 +798,8 @@ impl Billing {
     fn phase_get_billing_mode(&mut self) {
         let Some(counters) = self.dongle.counters() else { return };
         let billing_type = counters.billing_type;
-        self.to_auth.allnet_type = Some(if counters.billing_type != 0 { 2 } else { 1 });
+        let Some(flag) = self.dongle.system_flag() else { return };
+        self.to_auth.allnet_type = Some(1 + u8::from(flag & 0x10 != 0));
         let mode_byte = if self.config.mode == 1 { 1 } else { 2 };
         let test = self.link.test_mode;
         if billing_type != 0 && mode_byte & 1 == 0 {
@@ -679,7 +829,7 @@ impl Billing {
             self.ar_setting(cx, now);
             return;
         }
-        let day = cx.clock.local_now().civil().day;
+        let day = crate::time::DateTime::from(cx.clock.local_now()).civil().day;
         self.first_ar_delay_ms = schedule::first_ar_delay_ms(&self.link.identity.board, day);
         self.t_delay = now;
         self.phase = Phase::StartupDelayWait;
@@ -709,6 +859,11 @@ impl Billing {
             1 => {
                 self.to_auth.offline = Some(false);
                 self.phase = Phase::Idle;
+                if (1..=999).contains(&self.test_error) || (8101..=8199).contains(&self.test_error) {
+                    self.set_fatal(self.test_error);
+                } else if self.test_error == 0 && self.test_offline {
+                    self.go_offline();
+                }
             }
             2 => {
                 if self.first_ar_delay_ms == 0 || now.wrapping_sub(self.t_delay) > self.first_ar_delay_ms {
@@ -725,7 +880,7 @@ impl Billing {
         self.offline_flag = true;
         self.phase = Phase::Offline;
         self.to_auth.offline = Some(true);
-        self.to_auth.offline_cause = Some(self.playbook.offline_cause(self.reporter.term_date_error()));
+        self.to_auth.offline_cause = Some(self.playbook.offline_cause(self.report_coordination.term_date_error));
     }
 
     /// The operation switch (`op.*`): accounting on in app status 3, off in 4 (table `{1,1,1,1,0}`).
@@ -733,6 +888,7 @@ impl Billing {
         let _ = cx;
         let enable = !matches!(self.app_status, 4);
         self.reporter.set_enabled(enable);
+        self.background_reporter.set_enabled(enable);
     }
 
     /// The request server (`0x1403CBAD0`): serves the oldest request.
@@ -755,7 +911,7 @@ impl Billing {
             self.fix_entries();
             return;
         }
-        let first_done = self.reporter.first_done();
+        let first_done = self.report_coordination.first_done;
         let result: Result<(), i32> = match head.id {
             RequestId::StartCredit => {
                 if exec != st::AR_WAIT && exec != st::PLAYING {
@@ -805,20 +961,27 @@ impl Billing {
     }
 
     /// Runs `f` on the state manager with everything it reads or writes outside itself.
-    fn with_env<R>(&mut self, cx: &mut Cx<'_>, f: impl FnOnce(&mut PlayBook, &mut Env<'_>) -> R) -> R {
-        let (_, _, stamp) = reporter::now_of(cx);
+    fn with_env<R>(&mut self, _cx: &mut Cx<'_>, f: impl FnOnce(&mut PlayBook, &mut Env<'_>) -> R) -> R {
+        let clock = self.link.accounting_clock;
+        let stamp = clock.map_or_else(records::Stamp::default, |clock| clock.stamp);
         let ar_status = self.reporter.status();
-        let first_auth_done = self.reporter.first_done();
+        let first_auth_done = self.report_coordination.first_done;
         let near_full_enabled = self.reporter.near_full_enabled;
-        let conn_failed = self.reporter.term_date_error();
+        let conn_failed = self.report_coordination.term_date_error;
         let link = &self.link;
         let mut env = Env {
             dongle: &mut self.dongle,
-            trace: &mut self.reporter.trace,
             identity: &link.identity,
             tenpo: link.tenpo,
             stamp,
-            synced: link.date_synced,
+            synced: link.rtc_synced,
+            clock_error: if clock.is_some() {
+                0
+            } else if self.link.accounting_clock_error == -801 {
+                801
+            } else {
+                84
+            },
             ar_status,
             first_auth_done,
             operating_mode: link.operating_mode,

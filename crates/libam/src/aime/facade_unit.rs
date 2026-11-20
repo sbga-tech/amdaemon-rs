@@ -618,6 +618,17 @@ impl Unit {
         }
     }
 
+    /// SDK progress can invalidate shared readiness without changing its lease or physical transport.
+    pub(super) fn invalidate_reader(&mut self) {
+        self.reader_ready = false;
+        self.reader = Self::blank_reader();
+    }
+
+    /// Cached shared-reader readiness, invalidated independently from physical initialization.
+    pub(super) fn reader_ready(&self) -> bool {
+        self.reader_ready
+    }
+
     /// Copies the aimelib result block `R` into the unit's result blocks (`+3436 .. +3616`).
     fn absorb(&mut self, r: &ResultBlock) {
         let felica = r.flags & flags::FELICA != 0;

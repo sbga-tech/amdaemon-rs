@@ -1,10 +1,9 @@
 //! The libabaas manager behind the log manager: configuration, the scheduler and the six sequencers
 //! (`spec/libam/storage.md` 6.7, 6.9).
 //!
-//! One [`Engine::update`] is one `Manager::update` (`0x140369C50`): the running sequencer advances by exactly one
-//! step (one directory entry of the file search, one file read, one encode, one HTTP transaction, one decode), then
-//! the scheduler decides what starts next. The HTTP transaction goes through the backend's `HttpClient`, so it
-//! is synchronous here.
+//! One [`Engine::update`] advances the running sequencer by one step, then schedules the next job.
+//! HTTP starts on the backend's curl-style worker and later updates only poll for completion; a slow response
+//! cannot hold the frame caller. Dropping a running sequencer cancels its transfer without waiting for IO.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -13,8 +12,8 @@ use std::time::Duration;
 use super::files::{self, FileEntry, Search, UploadFail, UploadFile};
 use super::json::{self, Segment};
 use super::wire::{self, WireError};
-use crate::clock::Clock;
-use backend::{Fs, HttpClient, HttpRequest, Method};
+use backend::Clock;
+use backend::{CurlHttpClient, CurlOptions, CurlRequest, Fs, HttpTransfer, LowSpeed, Method, ProxyPolicy};
 
 /// Prefix of every message libabaas queues about itself (`0x140725370`).
 const LIB_PREFIX: &str = "[LIB MESSAGE] ";
@@ -30,7 +29,7 @@ pub(super) const MAX_MESSAGE: usize = 0x400;
 /// The services the engine needs while it runs a step.
 pub(super) struct Env<'a> {
     pub clock: &'a dyn Clock,
-    pub http: &'a mut dyn HttpClient,
+    pub http: &'a mut dyn CurlHttpClient,
     pub paths: &'a dyn Fs,
 }
 
@@ -157,6 +156,7 @@ struct Run {
     segment: Option<Segment>,
     body: Vec<u8>,
     response: Vec<u8>,
+    transfer: Option<Box<dyn HttpTransfer>>,
     decoded: Vec<u8>,
     started: u64,
     wait: u64,
@@ -173,6 +173,7 @@ impl Run {
             segment: None,
             body: Vec::new(),
             response: Vec::new(),
+            transfer: None,
             decoded: Vec::new(),
             started: 0,
             wait: 0,
@@ -193,7 +194,7 @@ fn seconds_since(now: u64, then: u64) -> u64 {
 
 /// `YYYYMMDDhhmmss` of the local wall clock.
 pub(super) fn timestamp(clock: &dyn Clock) -> String {
-    let c = clock.local_now().civil();
+    let c = crate::time::DateTime::from(clock.local_now()).civil();
     format!("{:04}{:02}{:02}{:02}{:02}{:02}", c.year, c.month, c.day, c.hour, c.minute, c.second)
 }
 
@@ -426,7 +427,9 @@ impl Engine {
                 if let (Some(client), Some(front)) = (&self.client, self.deletes.first()) {
                     let cabinet = format!("{}{}", client.folder, front.path);
                     let host = env.paths.map(&cabinet);
-                    if let Some(message) = files::delete_if_unchanged(&host, &cabinet, &front.mtime) {
+                    if let Some(message) =
+                        files::delete_if_unchanged(env.paths, env.clock, &host, &cabinet, &front.mtime)
+                    {
                         self.queue_lib(env.clock, &message);
                     }
                 }
@@ -457,7 +460,7 @@ impl Engine {
             }
         };
         let mut messages = Vec::new();
-        let done = search.step(&mut messages);
+        let done = search.step(env.paths, env.clock, &mut messages);
         for message in messages {
             self.queue_lib(env.clock, &message);
         }
@@ -482,7 +485,7 @@ impl Engine {
         let reusable = self.open_upload.as_ref().is_some_and(|file| file.path == path && file.total_segments >= next);
         if !reusable {
             self.open_upload = None;
-            match UploadFile::open(&host, &cabinet, &path, max_bytes, next) {
+            match UploadFile::open(env.paths, env.clock, &host, &cabinet, &path, max_bytes, next) {
                 Ok(file) => self.open_upload = Some(file),
                 Err(UploadFail::Keep(message)) => {
                     self.queue_lib(env.clock, &message);
@@ -547,8 +550,20 @@ impl Engine {
         }
     }
 
-    /// `HttpSuite` (6.9.3): one POST; anything but status 200 fails the sequence.
+    /// `HttpSuite` (6.9.3): starts a POST, then polls on subsequent updates; only status 200 succeeds.
     fn send(&mut self, run: &mut Run, env: &mut Env<'_>) -> Progress {
+        if let Some(transfer) = &mut run.transfer {
+            return match transfer.poll() {
+                None => Progress::Continue,
+                Some(Ok(response)) if response.status == 200 => {
+                    run.response = response.body;
+                    run.transfer = None;
+                    run.stage = Stage::Decode;
+                    Progress::Continue
+                }
+                Some(Ok(_) | Err(_)) => Progress::Fail,
+            };
+        }
         let Some(client) = &self.client else { return Progress::Fail };
         let suffix = match run.job {
             Job::Polling => ".amlog.sys-all.net/api/polling",
@@ -556,26 +571,31 @@ impl Engine {
             Job::Upload => ".d-amlog.sys-all.net/up/logdata",
             Job::Delete | Job::Retry => return Progress::Fail,
         };
-        let body = std::mem::take(&mut run.body);
-        // `LOW_SPEED_LIMIT` 1024 B/s for 30 s plus the 30 s connect timeout bound the whole transfer.
-        let timeout = Duration::from_secs(30 + body.len() as u64 / 1024);
-        let request = HttpRequest {
+        // Setting is kbit/s; the curl client stores KiB/s after an integer division by eight.
+        let rate = u64::from(self.setting.max_bandwidth >> 3) << 10;
+        let request = CurlRequest {
             method: Method::Post,
             url: format!("http://{}{suffix}", client.game_id),
             headers: vec![
                 ("Content-Type".to_owned(), "application/octet-stream".to_owned()),
                 ("User-Agent".to_owned(), format!("ABS/{}/{}", client.game_id, client.serial)),
             ],
-            body,
-            timeout,
+            body: std::mem::take(&mut run.body),
+            options: CurlOptions {
+                connect_timeout: Duration::from_secs(30),
+                total_timeout: None,
+                low_speed: Some(LowSpeed { bytes_per_second: 1024, time: Duration::from_secs(30) }),
+                max_send_speed: (rate != 0).then_some(rate),
+                max_receive_speed: (rate != 0).then_some(rate),
+                proxy: ProxyPolicy::CurlEnvironment,
+            },
         };
-        match env.http.request(&request) {
-            Ok(response) if response.status == 200 => {
-                run.response = response.body;
-                run.stage = Stage::Decode;
+        match env.http.start(request) {
+            Ok(transfer) => {
+                run.transfer = Some(transfer);
                 Progress::Continue
             }
-            Ok(_) | Err(_) => Progress::Fail,
+            Err(_) => Progress::Fail,
         }
     }
 

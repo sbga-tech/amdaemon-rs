@@ -114,8 +114,9 @@ pub struct LoadedConfig {
 
 /// The configuration loader behind the cabinet-type callback.
 pub trait ConfigLoader: Debug {
-    /// `ConfigFileLoader` (`0x140089110`, called by `anon::load`): `None` when the loader reports failure.
-    fn load(&mut self, request: &ConfigLoadRequest<'_>) -> Option<LoadedConfig>;
+    /// `ConfigFileLoader` (`0x140089110`, called by `anon::load`). Ordinary code 2/3/4 failures
+    /// reject the cabinet config; [`LoadError::is_fatal`] failures must escape that normal path.
+    fn load(&mut self, request: &ConfigLoadRequest<'_>) -> Result<LoadedConfig, LoadError>;
 
     /// Config → `am::AppConfig` conversion `0x140006380`: runs the 21 converters against `app_config`
     /// (including `abaas_log_root`); `false` when any converter fails.
@@ -123,16 +124,28 @@ pub trait ConfigLoader: Debug {
 }
 
 /// The loader that reads the JSON config files from disk.
-#[derive(Debug, Default)]
 pub struct FileConfigLoader {
+    files: Box<dyn backend::Fs>,
     document: Option<Config>,
     error: Option<LoadError>,
     convert_error: Option<ConvertError>,
 }
 
+impl std::fmt::Debug for FileConfigLoader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileConfigLoader")
+            .field("document", &self.document)
+            .field("error", &self.error)
+            .field("convert_error", &self.convert_error)
+            .finish_non_exhaustive()
+    }
+}
+
 impl FileConfigLoader {
-    pub fn new() -> Self {
-        Self::default()
+    /// Uses the cabinet filesystem for configuration opens, merged-dump writes (including EWF interception) and the
+    /// resolution of the payment resource paths it compares.
+    pub fn new(files: Box<dyn backend::Fs>) -> Self {
+        Self { files, document: None, error: None, convert_error: None }
     }
 
     /// The configuration of the last successful [`ConfigLoader::load`].
@@ -152,18 +165,18 @@ impl FileConfigLoader {
 }
 
 impl ConfigLoader for FileConfigLoader {
-    fn load(&mut self, request: &ConfigLoadRequest<'_>) -> Option<LoadedConfig> {
-        match load_config(request) {
+    fn load(&mut self, request: &ConfigLoadRequest<'_>) -> Result<LoadedConfig, LoadError> {
+        match load_config(self.files.as_ref(), request) {
             Ok(config) => {
                 let loaded = config.loaded();
                 self.document = Some(config);
                 self.error = None;
-                Some(loaded)
+                Ok(loaded)
             }
             Err(error) => {
                 self.document = None;
-                self.error = Some(error);
-                None
+                self.error = Some(error.clone());
+                Err(error)
             }
         }
     }

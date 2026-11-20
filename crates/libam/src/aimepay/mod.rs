@@ -392,7 +392,7 @@ impl AimePay {
     }
 
     fn now_tm(cx: &Cx<'_>) -> crate::time::Tm {
-        tm_from_date_time(cx.clock.local_now())
+        tm_from_date_time(crate::time::DateTime::from(cx.clock.local_now()))
     }
 
     /// `execute` (`0x140238CB0`), once per frame.
@@ -499,19 +499,12 @@ impl AimePay {
         }
     }
 
-    /// `env.json` (`0x14028AE40`, `0x14028B4D0`): `aimepay.root_endpoint`.
+    /// Shared SEGA_AM_LOG/whitelist fallback, then one exclusive 4096-byte `env.json` read; returns
+    /// `aimepay.root_endpoint` (`0x14028AE40`, `0x14028B4D0`).
     fn load_env(&self, cx: &Cx<'_>) -> Option<String> {
-        use std::io::Read;
-        let mut dir = self.config.resource_path.as_str().to_owned();
-        if dir.is_empty() {
-            dir.push('.');
-        }
-        if !dir.ends_with(['\\', '/']) {
-            dir.push('\\');
-        }
-        let path = cx.backend.fs.map(&format!("{dir}env.json"));
-        let mut bytes = Vec::new();
-        std::fs::File::open(path).ok()?.take(4096).read_to_end(&mut bytes).ok()?;
+        let fs = &*cx.backend.fs;
+        let dir = crate::emoney::env::resource_directory(fs, self.config.resource_path.as_str());
+        let bytes = crate::emoney::env::read_environment(fs, &format!("{dir}env.json")).ok()?;
         let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         let endpoint = value.get("aimepay")?.get("root_endpoint")?.as_str()?;
         (model::units(endpoint) <= MAX_ENDPOINT_UNITS).then(|| endpoint.to_owned())

@@ -1,7 +1,8 @@
 //! Section `usb_io` (`Config+0x4FAAC`, `spec/libam/config.md` Part F §2).
+//! Firmware text validates full UTF-16 length before its fixed-buffer C-string copy.
 
 use super::json::{Json, Map};
-use super::reader::{Arr, Obj, Res, bad_described, range_u32, utf16_len};
+use super::reader::{Arr, Obj, Res, bad_described, c_text, range_u32, utf16_len};
 
 /// `required_function.switch_input`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,7 +114,7 @@ impl UsbIo {
             if utf16_len(path) >= 261 {
                 return Err(section.bad("firmware_path", "too large length.", &Json::String(path.to_owned())));
             }
-            out.firmware_path = path.replace('/', "\\");
+            out.firmware_path = c_text(path).replace('/', "\\");
         }
         out.append_sub_number_to_device_error = section.bool("append_sub_number_to_device_error")?.unwrap_or(false);
         Ok(out)

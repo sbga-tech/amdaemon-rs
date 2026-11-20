@@ -163,6 +163,10 @@ pub trait AmInterface: Debug {
     /// `Manager::generateAppRootPath` handle call (accessor k = 16 + `0x140217990`): the app root folder libam
     /// resolved, `None` while it has not resolved one. `Err` when libam is not initialised.
     fn app_root_path(&self) -> AmResult<Option<String>>;
+
+    /// The host path of `cabinet_path` on the cabinet's volumes ([`backend::Fs::map`] of libam's backend): where the
+    /// daemon finds a folder libam names, such as the app root.
+    fn host_path(&self, cabinet_path: &str) -> std::path::PathBuf;
 }
 
 /// `AmInterface` over the shared libam state.
@@ -195,5 +199,9 @@ impl AmInterface for InterfaceHandle {
     fn app_root_path(&self) -> AmResult<Option<String>> {
         self.0.guard()?;
         Ok(self.0.read(|core| core.storage.app_root_path(core.apm.sub_game_id().is_some()).map(str::to_owned)))
+    }
+
+    fn host_path(&self, cabinet_path: &str) -> std::path::PathBuf {
+        self.0.read(|core| core.backend.fs.map(cabinet_path))
     }
 }

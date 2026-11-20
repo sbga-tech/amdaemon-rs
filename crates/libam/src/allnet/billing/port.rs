@@ -4,6 +4,7 @@
 use super::reporter::{load_play_history_from, load_report_time_from};
 use super::schedule;
 use crate::allnet::TimeSlot;
+use crate::core::cx;
 use crate::result::{AmError, AmResult};
 use crate::shared::Shared;
 
@@ -65,7 +66,7 @@ pub trait AccountingPort {
     /// `0x140215C50`: seconds until the next accounting report.
     fn seconds_until_report(&self) -> AmResult<u32>;
 
-    /// `0x140215B80`: enables or disables near-full reporting.
+    /// `0x140215B80`: changes eligible near-full reporting and persists the five-slot settings file.
     fn set_near_full(&mut self, enable: bool) -> AmResult<()>;
 
     /// `0x140215830`: starts a credit and returns its libam slot index.
@@ -138,7 +139,7 @@ impl AccountingPort for AccountingHandle {
             if !billing.accounting_available() {
                 return Err(AmError::code(AmError::NOT_INITIALIZED));
             }
-            let now = schedule::seconds_of(core.clock.local_now().civil());
+            let now = schedule::seconds_of(crate::time::DateTime::from(core.clock.local_now()).civil());
             Ok(billing.reporter.seconds_until(now))
         })
     }
@@ -146,12 +147,8 @@ impl AccountingPort for AccountingHandle {
     fn set_near_full(&mut self, enable: bool) -> AmResult<()> {
         self.0.guard()?;
         self.0.with(|core| {
-            let billing = &mut core.allnet.billing;
-            if !billing.initialized {
-                return Err(AmError::code(AmError::NOT_INITIALIZED));
-            }
-            billing.reporter.near_full_enabled = enable;
-            Ok(())
+            let mut cx = cx!(core);
+            core.allnet.billing.set_near_full(&mut cx, enable).map_err(AmError::code)
         })
     }
 

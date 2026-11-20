@@ -1,12 +1,20 @@
 //! Adapter enumeration, read-back and address configuration (`network.md` P.4, P.8).
 //!
 //! The Sega-OUI grouping, the eight-adapter cap and the property-word encoding stay with the network engine.
-//! This is only what the operating system reports and what `netsh` changes.
+//! This is only what the operating system reports and what `netsh` changes. Enumeration is `netdev` on every
+//! platform (`netdev_nics`, shared by the Windows and Unix implementations).
 
 use std::fmt;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+
+use netdev::interface::state::OperState;
+use netdev::interface::types::InterfaceType;
 
 use crate::Unsupported;
+
+/// Connecting a UDP socket here (the documentation range, the discard port) selects the default route and sends
+/// nothing.
+pub(crate) const ROUTE_PROBE: (Ipv4Addr, u16) = (Ipv4Addr::new(192, 0, 2, 1), 9);
 
 /// An adapter the engine has chosen: interface index, the GUID name `ipconfig` and `netsh` use, and its MAC.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,8 +96,8 @@ pub enum DhcpApply {
     Dns,
     /// The link is up: `set address dhcp` must succeed, then DNS switches to DHCP.
     Address,
-    /// The link is down: a failed `set address dhcp` is ignored (DHCP is armed for the next connect), then DNS
-    /// switches to DHCP. The caller writes `DisableDhcpOnConnect` before this.
+    /// The link is down: ignore only a completed non-zero address exit code, then switch DNS to DHCP.
+    /// The caller must successfully write `DisableDhcpOnConnect=0` first; process execution failures still fail.
     AddressBestEffort,
 }
 
@@ -123,6 +131,9 @@ pub trait Adapters: Send + Sync + fmt::Debug {
     /// `None` when it cannot be determined. The caller then uses `0.0.0.0`, which is what a failed lookup
     /// reported before this lived on the adapter interface.
     fn local_address(&self) -> Option<Ipv4Addr>;
+
+    /// Whether the OS can select a route to destination zero from this source (`GetBestRoute` in ALL.Net).
+    fn route_ready(&self, source: Ipv4Addr) -> bool;
 }
 
 /// No adapter enumeration: no adapter, no read-back, no configuration.
@@ -152,5 +163,46 @@ impl Adapters for Unsupported {
 
     fn local_address(&self) -> Option<Ipv4Addr> {
         None
+    }
+
+    fn route_ready(&self, _source: Ipv4Addr) -> bool {
+        false
+    }
+}
+
+/// Every interface `netdev` enumerates, one [`Nic`] each. Ordering and the Sega-OUI cap are the engine's.
+pub(crate) fn netdev_nics() -> Vec<Nic> {
+    netdev::get_interfaces()
+        .into_iter()
+        .map(|interface| {
+            let (ip, mask) = interface
+                .ipv4
+                .first()
+                .map_or((Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED), |net| (net.addr(), net.netmask()));
+            Nic {
+                index: interface.index,
+                name: interface.name,
+                mac: interface.mac_addr.map(|mac| mac.octets()),
+                kind: match interface.if_type {
+                    InterfaceType::Unknown => InterfaceKind::Unknown,
+                    InterfaceType::Loopback => InterfaceKind::Loopback,
+                    InterfaceType::Wireless80211 => InterfaceKind::Wireless,
+                    _ => InterfaceKind::Other,
+                },
+                ip,
+                mask,
+                up: interface.oper_state == OperState::Up,
+            }
+        })
+        .collect()
+}
+
+/// The local address of the default route.
+pub(crate) fn default_route_address() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect(ROUTE_PROBE).ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(address) => Some(address),
+        IpAddr::V6(_) => None,
     }
 }

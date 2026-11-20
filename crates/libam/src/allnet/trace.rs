@@ -1,13 +1,11 @@
 //! The altr traceroute (`allnet.md` part 5 sections 7.3 and 7.4): 3 probes per hop, up to 10 hops, 5000 ms
-//! each. [`Tracer`] runs the probes on a worker through [`backend::Icmp`]; [`run`] decides what the
-//! answers mean. [`Reply`] is the same four outcomes as [`backend::EchoStatus`].
+//! each. [`Tracer`] starts at most one probe per poll through [`backend::Icmp`], retaining asynchronous
+//! outstanding replies. [`run`] describes row verdicts; [`Reply`] matches [`backend::EchoStatus`].
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
-use std::thread;
-use std::time::Duration;
 
+use crate::network::{ProbeTrace, TraceState};
 use backend::Icmp;
 
 /// What one probe was answered with (the reply class of `0x1403F08D0`).
@@ -75,11 +73,7 @@ pub fn run(max_hops: u8, probes_per_hop: u8, mut send: impl FnMut(u8) -> Reply) 
     None
 }
 
-/// Probes per hop, maximum hops and the probe timeout the authentication configures (`alwAuthPhaseGateway`).
-const PROBES_PER_HOP: u8 = 3;
 const MAX_HOPS: u8 = 10;
-/// The probe timeout of altr.
-const PROBE_TIMEOUT: Duration = Duration::from_millis(5000);
 
 /// The state of a traceroute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,52 +84,32 @@ pub enum Trace {
     Done(Option<u32>),
 }
 
-/// One altr traceroute on a worker thread (`allnet.md` part 5 section 7.3).
-///
-/// [`Tracer::poll`] is called once per frame with the same target until it answers. The first call starts the
-/// probes, so the frame never waits. A different target drops that worker and starts another. A finished trace
-/// is forgotten, so the next poll starts again (the authentication retries a failed trace once).
+/// Execute-driven altr trace for ALL.Net, sharing the Context scheduler with TTL 10.
+/// Each poll starts at most one probe; a suspended caller cannot emit further probes or advance hops.
 #[derive(Default)]
 pub struct Tracer {
-    job: Option<(Ipv4Addr, Receiver<Option<u32>>)>,
+    job: Option<(Ipv4Addr, ProbeTrace)>,
 }
 
 impl Tracer {
-    /// Polls the trace to `target`: [`Trace::Running`] until the worker answers, then [`Trace::Done`].
+    /// Advances one execute for `target`, returning the original completed-row hop verdict.
     pub fn poll(&mut self, icmp: &Arc<dyn Icmp>, target: Ipv4Addr) -> Trace {
-        let answer = match &mut self.job {
-            Some((current, answer)) if *current == target => answer,
-            _ => {
-                self.job = Some((target, spawn(Arc::clone(icmp), target)));
-                &mut self.job.as_mut().expect("the worker was just started").1
-            }
-        };
-        let state = match answer.try_recv() {
-            Ok(hops) => Trace::Done(hops),
-            Err(mpsc::TryRecvError::Empty) => Trace::Running,
-            Err(mpsc::TryRecvError::Disconnected) => Trace::Done(None),
+        if self.job.as_ref().is_none_or(|(current, _)| *current != target) {
+            self.job = Some((target, ProbeTrace::new(Arc::clone(icmp), target, MAX_HOPS)));
+        }
+        let Some((_, trace)) = self.job.as_mut() else { return Trace::Done(None) };
+        let state = if trace.step().is_err() {
+            Trace::Done(None)
+        } else if trace.state == TraceState::Finished {
+            Trace::Done((trace.hops() != 0).then(|| trace.hops()))
+        } else {
+            Trace::Running
         };
         if state != Trace::Running {
             self.job = None;
         }
         state
     }
-}
-
-/// Starts the trace to `target`; the answer (`hops`, or unknown) arrives on the returned channel.
-fn spawn(icmp: Arc<dyn Icmp>, target: Ipv4Addr) -> Receiver<Option<u32>> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        // The receiver is gone when the authentication was reset meanwhile; nobody wants the answer then.
-        let _ = tx.send(trace_to(icmp.as_ref(), target));
-    });
-    rx
-}
-
-fn trace_to(icmp: &dyn Icmp, target: Ipv4Addr) -> Option<u32> {
-    run(MAX_HOPS, PROBES_PER_HOP, |ttl| {
-        icmp.echo(target, ttl, PROBE_TIMEOUT).map(|reply| Reply::from(reply.status)).unwrap_or(Reply::Silent)
-    })
 }
 
 #[cfg(test)]

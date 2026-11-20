@@ -6,11 +6,12 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use aes::Aes128;
-use backend::aime_db::{AimeDbTransport, TcpTransport};
+use backend::aime_db::{AimeDbStream, AimeDbTransport, ServerAddr, TcpTransport};
 use ecb::cipher::{BlockDecryptMut, BlockEncryptMut, KeyInit, block_padding::NoPadding};
 use libam::aime::lib::{AimeLib, BoardInfo, InternalCode, LibConfig, LibManager, Op, PollKind, ResultBlock, flags};
 
@@ -183,9 +184,11 @@ fn account_get_exchange_over_tcp() {
         assert_eq!(wire.plain, expected, "plaintext of command {command}");
         assert_eq!(wire.raw, encrypt(&expected), "ciphertext of command {command}");
     }
+    let mut expected_goodbye = header(102, 32);
+    expected_goodbye[8..].fill(0);
     for goodbye in [&frames[1], &frames[3]] {
-        assert_eq!(goodbye.plain, header(102, 32));
-        assert_eq!(goodbye.raw, encrypt(&header(102, 32)));
+        assert_eq!(goodbye.plain, expected_goodbye);
+        assert_eq!(goodbye.raw, encrypt(&expected_goodbye));
     }
 
     // The decrypted answer of the lookup 2 reaches the result block.
@@ -195,4 +198,76 @@ fn account_get_exchange_over_tcp() {
     assert_eq!(result.aime_found, 2, "the id and one related id");
     assert_eq!(&result.sega_id[..10], b"SEGA-ID-1\0");
     assert_eq!(result.flags & (flags::KIND_1 | flags::KIND_2), flags::KIND_1);
+}
+
+/// Injects hard refusals at the network boundary; successful connections use the real TCP implementation.
+#[derive(Debug)]
+struct RefusingTransport {
+    tcp: TcpTransport,
+    remaining: AtomicUsize,
+}
+
+impl AimeDbTransport for RefusingTransport {
+    fn resolve(&self, host: &str, port: u16) -> std::io::Result<ServerAddr> {
+        self.tcp.resolve(host, port)
+    }
+
+    fn connect(&self, addr: ServerAddr, timeout: Duration) -> std::io::Result<Box<dyn AimeDbStream>> {
+        if self.remaining.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+            return Err(std::io::ErrorKind::ConnectionRefused.into());
+        }
+        self.tcp.connect(addr, timeout)
+    }
+}
+
+#[test]
+fn hard_reconnect_allowance_is_independent_of_the_request_retry() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let SocketAddr::V4(address) = listener.local_addr().expect("address") else { panic!("IPv4 listener") };
+    let server = serve(listener, 1);
+    // Three reconnects on each of two request attempts recover on the eighth hard-connect attempt.
+    let transport: Arc<dyn AimeDbTransport> =
+        Arc::new(RefusingTransport { tcp: TcpTransport::fixed(address), remaining: AtomicUsize::new(7) });
+    let manager = LibManager::new();
+    let config = LibConfig { scan_timeout_sec: 15, polling_interval: 100 };
+    let mut lib = AimeLib::new(0, config, &manager, &transport, None);
+    lib.set_board_info(&BoardInfo { game_id: "SBZZ".into(), serial: SERIAL.into(), arg: 0x0102_0304 });
+    let block = ResultBlock { access_code: ACCESS_CODE, ..ResultBlock::default() };
+    run(&mut lib, Op::AccountCheck(Box::new(block)), PollKind::AccountCheck, &mut 0);
+    assert_eq!(lib.result().error, InternalCode::NONE);
+    assert_eq!(lib.result().aime_id, LOOKUP_ID);
+    let frames = server.join().expect("server thread");
+    assert_eq!(frames.iter().map(Wire::command).collect::<Vec<_>>(), [4, 102]);
+}
+
+#[test]
+fn unknown_reply_completes_on_the_first_block_without_waiting_for_eof() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let SocketAddr::V4(address) = listener.local_addr().expect("address") else { panic!("IPv4 listener") };
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream.set_read_timeout(Some(Duration::from_secs(1))).expect("read timeout");
+        let mut request = [0; 48];
+        stream.read_exact(&mut request).expect("lookup request");
+        let mut reply = [0; 16];
+        reply[..4].copy_from_slice(&[0x3E, 0xA1, 0x23, 0x40]);
+        reply[4..6].copy_from_slice(&0x7777u16.to_le_bytes());
+        reply[8..10].copy_from_slice(&1u16.to_le_bytes());
+        stream.write_all(&encrypt(&reply)).expect("unknown reply");
+        // Keep the socket open: the client must complete now, not after EOF or its five-second deadline.
+        let mut goodbye = [0; 32];
+        stream.read_exact(&mut goodbye).expect("immediate goodbye");
+        decrypt(&goodbye)
+    });
+    let transport: Arc<dyn AimeDbTransport> = Arc::new(TcpTransport::fixed(address));
+    let manager = LibManager::new();
+    let config = LibConfig { scan_timeout_sec: 15, polling_interval: 100 };
+    let mut lib = AimeLib::new(0, config, &manager, &transport, None);
+    lib.set_board_info(&BoardInfo { game_id: "SBZZ".into(), serial: SERIAL.into(), arg: 0x0102_0304 });
+    let block = ResultBlock { access_code: ACCESS_CODE, ..ResultBlock::default() };
+    run(&mut lib, Op::AccountCheck(Box::new(block)), PollKind::AccountCheck, &mut 0);
+    assert_eq!(lib.result().error, InternalCode::SERVER_TIMEOUT);
+    let goodbye = server.join().expect("server thread");
+    assert_eq!(&goodbye[..8], &[0x3E, 0xA1, 0x23, 0x40, 102, 0, 32, 0]);
+    assert_eq!(&goodbye[8..], &[0; 24]);
 }

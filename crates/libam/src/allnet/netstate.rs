@@ -34,7 +34,8 @@ impl Default for NetState {
 fn progress(phase: Phase) -> Option<u8> {
     Some(match phase {
         Phase::Setup => 0,
-        Phase::WaitNetwork => 1,
+        Phase::LinkUp | Phase::IpAddress => 1,
+        Phase::DefaultGateway | Phase::Gateway | Phase::GatewayRetryWait => 2,
         Phase::DnsLan => 2,
         Phase::Traceroute => 3,
         Phase::LineType => 4,
@@ -42,7 +43,7 @@ fn progress(phase: Phase) -> Option<u8> {
         Phase::Auth20Init | Phase::Auth20Wait | Phase::Auth20Dongle | Phase::Auth20Server | Phase::AuthInit => 6,
         Phase::Authentication => 7,
         Phase::AuthOk => 8,
-        Phase::Offline | Phase::Fatal => return None,
+        Phase::Offline | Phase::OfflineLan | Phase::Fatal => return None,
     })
 }
 
@@ -66,11 +67,11 @@ impl NetState {
         let reached = progress(phase);
         let at_least = |stage: u8| reached.is_some_and(|rank| rank >= stage);
         let latched = auth.latched();
-        word(&mut self.ip, at_least(2), matches!(latched, 8001 | 8002));
-        word(&mut self.gateway, self.ip == 1, matches!(latched, 8003 | 8004));
+        word(&mut self.ip, auth.ip_obtained() && !matches!(latched, 8001 | 8002), matches!(latched, 8001 | 8002));
+        word(&mut self.gateway, phase == Phase::DnsLan || at_least(3), latched == 8301);
         word(&mut self.dns, at_least(3), latched == 8008);
-        // The title router path (allnet type 2) has no traceroute: the counter stays unset.
-        if self.hops <= 0 && auth.allnet_type() != 2 && at_least(4) {
+        // Title mode publishes one hop after successful gateway validation; wired/mobile traces may be unknown.
+        if self.hops <= 0 && at_least(4) {
             self.hops = auth.hops();
         }
         word(&mut self.line, at_least(5), phase == Phase::Offline && latched == 8005);

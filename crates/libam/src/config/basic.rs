@@ -4,15 +4,15 @@
 use crate::sequence::{HistogramRule, PlayAccountingTiming, SequenceConfig};
 
 use super::json::{Json, Map};
-use super::reader::{Obj, Res, bad_described, utf16_len};
+use super::reader::{Obj, Res, bad_described, c_text, utf16_len};
 
 /// Section `common` (`Config+0x0`, 0xA8 bytes).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Common {
     /// `common.max_player`, `0..=8`.
     pub max_player: u32,
-    /// `common.language` (at most 14 UTF-16 units). Empty after parsing when absent; the loader's prelude fills it
-    /// from the region (`japanese`, `chinese`, `english`).
+    /// `common.language` (at most 14 UTF-16 units before the C-string copy). A leading NUL stores empty
+    /// text, so the loader's prelude fills it from the region (`japanese`, `chinese`, `english`).
     pub language: String,
     /// `common.custom_resource_id`: up to four ids of at most 15 UTF-16 units each. Empty strings are kept in
     /// place; the converter skips them.
@@ -33,7 +33,7 @@ impl Common {
             if utf16_len(language) >= 15 {
                 return Err(section.bad("language", "too large length", &Json::String(language.to_owned())));
             }
-            out.language = language.to_owned();
+            out.language = c_text(language).to_owned();
         }
         if let Some(ids) = section.array("custom_resource_id")? {
             if ids.len() > 4 {
@@ -44,7 +44,7 @@ impl Common {
                 if utf16_len(id) >= 16 {
                     return Err(ids.bad("too large length"));
                 }
-                out.custom_resource_ids.push(id.to_owned());
+                out.custom_resource_ids.push(c_text(id).to_owned());
             }
         }
         if let Some(log) = section.object("log")? {

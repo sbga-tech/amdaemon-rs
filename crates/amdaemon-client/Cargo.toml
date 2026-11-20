@@ -1,0 +1,37 @@
+[package]
+name = "amdaemon-client"
+description = "The game side of amdaemon: the client library games link to talk to the daemon (amdaemonLib Ver.91f83d14 behaviour)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The protocol shared with the daemon: schemas, framing, session crypto and streams.
+amdaemon-proto.workspace = true
+# The clocks of `DateTime` and the IPC objects of the default exchange (`Client::connect`).
+backend = { workspace = true, features = ["clock", "ipc"] }
+# Aligned byte views of the owned block snapshots.
+zerocopy = { version = "0.8", features = ["derive", "alloc"] }
+# UTF-16 strings of the facades (language tags, names, paths).
+widestring = { version = "1.2", default-features = false, features = ["alloc"] }
+# The registry and pump working lists without per-frame allocation.
+arrayvec = { version = "0.7", default-features = false }
+# Diagnostics; the game installs the subscriber.
+tracing.workspace = true
+
+[dev-dependencies]
+# The daemon end of the integration test, on the in-process IPC hub.
+backend = { workspace = true, features = ["mock"] }
+amdaemon-server.workspace = true
+# The daemon's libam on a simulated healthy cabinet, and its temporary directories.
+libam = { workspace = true, features = ["mock"] }
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

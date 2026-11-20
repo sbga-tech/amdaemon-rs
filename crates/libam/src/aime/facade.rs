@@ -18,9 +18,9 @@ use super::facade_error::record_error;
 use super::facade_log::{CAPACITY, LogQueue};
 use super::facade_unit::{Tick, Unit};
 use super::lib::{AimeLib, BoardInfo, CampaignError, LibConfig, NetworkClient, PlayLogRecord, PlayLogStore};
-use crate::clock::Clock;
 use crate::module::{Cx, ErrorCell, StateWord};
 use crate::nvram::{GameId, NvramContext, Record, RecordStatus};
+use backend::Clock;
 use backend::aime_db::AimeDbTransport;
 use backend::{Backend, SerialPorts};
 
@@ -39,7 +39,7 @@ macro_rules! tick {
             db_alive: $aime.net.as_ref().is_some_and(NetworkClient::is_alive),
             develop: $aime.develop,
             rescan_ok: $aime.phase == 3,
-            tm: crate::util::tm_from_date_time($clock.local_now()),
+            tm: crate::util::tm_from_date_time($crate::time::DateTime::from($clock.local_now())),
             paths: &*backend.fs,
             firmware: $aime.config.firmware_paths.as_slice().first().map(|path| path.as_str()),
             events: &mut $aime.events,
@@ -104,9 +104,10 @@ impl Aime {
         };
     }
 
-    /// The reader id of a configured unit (`0x140257EB0`): `port + 1000 * unit number`.
-    fn reader_id(com_port: u64, unit_index: u64) -> u32 {
-        (com_port + 1000 * unit_index) as u32
+    /// The reader id of a configured unit (`0x140257EB0`): `port + 1000 * (unit number - 1)` in 32-bit arithmetic,
+    /// so unit 1 of COM n is plain `n` and talks to wire unit 0 (`spec/libam/aime.md`, "unitCode").
+    fn reader_id(com_port: u64, unit_number: u64) -> u32 {
+        (com_port as u32).wrapping_add(1000u32.wrapping_mul((unit_number as u32).wrapping_sub(1)))
     }
 
     /// `OperatingState::enter` (`0x140228B70`): takes `AppConfig.aime` and the platform record flag
@@ -122,7 +123,6 @@ impl Aime {
         self.log = LogQueue::default();
         self.log_loaded = false;
         self.pending = false;
-        self.stopped = false;
         self.board_set = false;
         self.game_id.clear();
         self.serial.clear();
@@ -137,7 +137,7 @@ impl Aime {
         self.sync_state();
     }
 
-    /// The units, the reader manager and the network client (`0x140255970`).
+    /// Creates bindable reader contexts without acquiring physical COM ownership (`0x140255970`).
     fn create_units(&mut self, serial: &Rc<dyn SerialPorts>, db: &Arc<dyn AimeDbTransport>, now: u64) {
         let ports = super::device::ReaderPorts::new(Rc::clone(serial), self.config.high_baudrate);
         let ids: Vec<u32> =
@@ -401,10 +401,14 @@ impl Aime {
         })
     }
 
-    /// `0x14022A530(permit, suspended)`: `suspended` wins.
+    /// `0x14022A530(permit, suspended)`: `suspended` wins for readers and periodic campaign scheduling,
+    /// but queued SendPlayLog work remains independently scheduled.
     pub fn set_permit(&mut self, permit: bool, suspended: bool) {
         self.permit = permit && !suspended;
         self.suspended = suspended;
+        if let Some(net) = &mut self.net {
+            net.set_periodic(self.permit);
+        }
     }
 
     /// `aime.log(status, id, tm, credit)` (`0x14022A0D0`).
@@ -456,8 +460,11 @@ impl Aime {
     // APM hand-over (storage.md 5.4 steps 5, 7, 8, 11)
     // -----------------------------------------------------------------------------------------------------
 
-    /// Step 5: every unit's running sequence is cancelled (the result is ignored).
+    /// Step 5: force reader/campaign permission, then cancel every running unit sequence (result ignored).
     pub(crate) fn apm_prepare(&mut self) {
+        if self.config.enable && self.net.is_some() {
+            self.set_permit(true, false);
+        }
         if self.usable() {
             for unit in &mut self.units {
                 unit.cancel();
@@ -465,8 +472,8 @@ impl Aime {
         }
     }
 
-    /// Step 7, `0x14022A670`: 2 when already pending; otherwise 0 after the stop of the network work was
-    /// requested, 2 module not running, 6 a unit still busy, 4 no unit.
+    /// Step 7, `0x14022A670`: mark pending, then wake nonempty usable play-log work. Codes are 2 for
+    /// already pending/not running, 6 for busy readers/SendPlayLog, 4 for unavailable or empty logs, else 0.
     pub(crate) fn apm_begin_change(&mut self) -> u32 {
         if self.pending {
             return 2;
@@ -475,34 +482,29 @@ impl Aime {
         if !self.usable() {
             return 2;
         }
-        if self.units.is_empty() {
-            return 4;
-        }
-        if self.units.iter().any(Unit::busy) {
+        if self.units.iter().any(Unit::busy) || self.net.is_none() {
             return 6;
         }
-        if let Some(net) = &mut self.net {
-            net.set_periodic(false);
+        if !self.log_loaded || self.log.is_empty() {
+            return 4;
         }
-        self.stopped = true;
+        let Some(net) = &mut self.net else { return 6 };
+        if net.play_log_running() {
+            return 6;
+        }
+        net.wake_play_log();
         0
     }
 
-    /// Step 8, `0x140229390`: every unit is idle and the network work has stopped.
+    /// Step 8, `0x140229390`: every unit is idle and SendPlayLog is not running (not a queue-drained test).
     pub(crate) fn apm_stopped(&self) -> bool {
-        self.units.iter().all(|unit| !unit.busy()) && self.net.as_ref().is_none_or(|net| !net.play_log_running())
+        self.units.iter().all(|unit| !unit.busy()) && self.net.as_ref().is_some_and(|net| !net.play_log_running())
     }
 
-    /// Step 11, `0x1402293D0`: the new game id and serial, the pending flag cleared, the network work resumed.
+    /// Step 11, `0x1402293D0`: apply the new game identity and clear pending; periodic permission is separate.
     pub(crate) fn apm_finish_change(&mut self, game_id: GameId, serial: &str) {
         self.set_board(game_id, serial);
         self.pending = false;
-        if self.stopped {
-            self.stopped = false;
-            if let Some(net) = &mut self.net {
-                net.set_periodic(true);
-            }
-        }
     }
 
     // -----------------------------------------------------------------------------------------------------
@@ -568,12 +570,25 @@ impl Aime {
 
     /// The raw unit-command access of unit `index` for the e-money store-card reader (`spec/libam/payment.md`
     /// PayEmSvc 6.4), sharing the unit's owner slot; `None` while the module is unusable or the unit is not bound
-    /// to an open port.
+    /// to a persistent port context.
     pub fn store_reader(&self, index: usize) -> Option<UnitCommands> {
         let unit = self.unit(index)?;
         let config = self.config.units.as_slice().get(index)?;
         let id = Self::reader_id(config.com_port, config.unit_index);
         self.ports.as_ref()?.unit_commands(id, unit.slot())
+    }
+
+    /// Invalidates cached reader readiness after SDK progress (`0x140256400`), without dropping the owner lease
+    /// or resetting the physical transport. The next detect operation queries and republishes reader state.
+    pub fn invalidate_emoney_reader(&mut self, unit: u32) {
+        if let Some(unit) = self.units.get_mut(unit as usize) {
+            unit.invalidate_reader();
+        }
+    }
+
+    /// Shared readiness used by e-money command gating; false until detection republishes it after invalidation.
+    pub fn emoney_reader_ready(&self, unit: usize) -> bool {
+        self.unit(unit).is_some_and(Unit::reader_ready)
     }
 
     pub(super) fn reader_info(&self, unit: usize) -> Option<ReaderInfo> {

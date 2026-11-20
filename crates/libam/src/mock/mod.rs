@@ -1,11 +1,11 @@
-//! Device and server emulators, the internal clock double and the healthy-cabinet assembly.
+//! Device and server emulators and the healthy-cabinet assembly.
 //!
 //! The emulators live with libam because they reuse its protocol codecs: Aime DB packets, keychip properties,
-//! Aime reader commands, AS-6DB frames and VFD text. Generic doubles of external interfaces belong to
-//! [`backend::mock`], not here. This module is available for tests and through the optional `mock` feature.
+//! Aime reader commands, AS-6DB frames and VFD text. Generic doubles of external interfaces, the clock double
+//! among them, belong to [`backend::mock`], not here. This module is available for tests and through the optional
+//! `mock` feature.
 //!
-//! [`SimBackend::new`] returns the external [`Backend`] and script handles for a healthy cabinet. Pass
-//! `Box::new(sim.clock.clone())` separately to [`crate::Libam::new`]; the clock is internal libam state.
+//! [`SimBackend::new`] returns the external [`Backend`] and script handles for a healthy cabinet.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -13,14 +13,13 @@ use std::sync::Arc;
 
 use backend::Backend;
 use backend::mock::{
-    SimAdapters, SimDns, SimFs, SimHid, SimHttp, SimHwMonitor, SimIcmp, SimLan, SimPreloader, SimRegistry, SimServices,
-    SimSystem, SimThinca, SimTls, SimVideoDriver, SimWlan,
+    SimAdapters, SimClock, SimDns, SimFs, SimHid, SimHttp, SimHwMonitor, SimIcmp, SimLan, SimPreloader, SimRegistry,
+    SimServices, SimSystem, SimThinca, SimTls, SimVideoDriver, SimWlan,
 };
 
 pub mod aime_db;
 pub mod aimepay;
 pub mod cabinet;
-pub mod clock;
 pub mod devices;
 pub mod keychip;
 pub mod serial;
@@ -28,20 +27,19 @@ pub mod serial;
 pub use aime_db::SimDb;
 pub use aimepay::SimAimePayServer;
 pub use cabinet::SIMULATED_RESOURCE_PATH;
-pub use clock::SimClock;
 pub use keychip::SimKeychip;
 pub use serial::{SerialDevice, SimSerial};
 
-/// Handles for scripting and inspecting the external interfaces returned by [`SimBackend::new`] and its clock.
+/// Handles for scripting and inspecting the external interfaces returned by [`SimBackend::new`].
 #[derive(Debug)]
 pub struct SimBackend {
     /// Directory every cabinet drive maps below.
     pub root: PathBuf,
-    /// The internal clock to pass separately to [`crate::Libam::new`].
+    /// The clocks the backend uses.
     pub clock: SimClock,
     /// The registry the backend uses.
     pub registry: SimRegistry,
-    /// The HTTP client the backend uses.
+    /// Scripted delivery requests and nonblocking ABaaS transfers.
     pub http: SimHttp,
     /// The system actions the backend uses.
     pub system: SimSystem,
@@ -109,31 +107,28 @@ impl SimBackend {
             root,
         };
         cabinet::seed_healthy_cabinet(&sim.root, &sim.registry, &sim.system);
-        let serial = Rc::new(sim.serial.clone());
-        let backend = Backend {
-            registry: Box::new(sim.registry.clone()),
-            services: Box::new(sim.services.clone()),
-            system: Box::new(sim.system.clone()),
-            fs: Box::new(SimFs::new(sim.root.clone())),
-
-            http: Box::new(sim.http.clone()),
-            tls: Box::new(sim.tls.clone()),
-            lan: Box::new(sim.lan.clone()),
-            wlan: Box::new(sim.wlan.clone()),
-            aime_db: Arc::new(sim.aime_db.clone()),
-            dns: Arc::new(sim.dns.clone()),
-            icmp: Arc::new(sim.icmp.clone()),
-            adapters: Arc::new(sim.adapters.clone()),
-
-            keychip: Box::new(sim.keychip.clone()),
-            hwm: Box::new(sim.hwm.clone()),
-            video: Box::new(sim.video.clone()),
-            preload: Box::new(sim.preload.clone()),
-            hid: Box::new(sim.hid.bus()),
-            serial,
-
-            thinca: Box::new(sim.thinca.clone()),
-        };
+        let mut backend = backend::mock::machine(sim.root.clone());
+        backend.clock = Rc::new(sim.clock.clone());
+        backend.registry = Box::new(sim.registry.clone());
+        backend.services = Box::new(sim.services.clone());
+        backend.system = Box::new(sim.system.clone());
+        backend.fs = Box::new(SimFs::new(sim.root.clone()));
+        backend.http = Box::new(sim.http.clone());
+        backend.abaas_http = Box::new(sim.http.clone());
+        backend.tls = Box::new(sim.tls.clone());
+        backend.lan = Arc::new(sim.lan.clone());
+        backend.wlan = Box::new(sim.wlan.clone());
+        backend.aime_db = Arc::new(sim.aime_db.clone());
+        backend.dns = Arc::new(sim.dns.clone());
+        backend.icmp = Arc::new(sim.icmp.clone());
+        backend.adapters = Arc::new(sim.adapters.clone());
+        backend.keychip = Box::new(sim.keychip.clone());
+        backend.hwm = Box::new(sim.hwm.clone());
+        backend.video = Box::new(sim.video.clone());
+        backend.preload = Box::new(sim.preload.clone());
+        backend.hid = Box::new(sim.hid.bus());
+        backend.serial = Rc::new(sim.serial.clone());
+        backend.thinca = Box::new(sim.thinca.clone());
         (backend, sim)
     }
 }

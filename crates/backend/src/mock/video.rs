@@ -3,11 +3,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::video::VideoSession;
 use crate::{DisplayRequest, VideoDriver, VideoError};
 
 #[derive(Debug, Default)]
 struct SimDriverState {
-    /// What `apply` answers.
+    /// What the command answers.
     outcome: Option<Result<u32, VideoError>>,
     /// The library names and requests received.
     calls: Vec<(String, DisplayRequest)>,
@@ -37,9 +38,22 @@ impl SimVideoDriver {
 }
 
 impl VideoDriver for SimVideoDriver {
-    fn apply(&mut self, library: &str, request: &DisplayRequest) -> Result<u32, VideoError> {
+    fn begin(&mut self, library: &str) -> Result<Box<dyn VideoSession>, VideoError> {
+        Ok(Box::new(SimVideoSession { state: Rc::clone(&self.state), library: library.to_owned() }))
+    }
+}
+
+struct SimVideoSession {
+    state: Rc<RefCell<SimDriverState>>,
+    library: String,
+}
+
+impl VideoSession for SimVideoSession {
+    fn command(&mut self, request: &DisplayRequest) -> Result<u32, VideoError> {
         let mut state = self.state.borrow_mut();
-        state.calls.push((library.to_owned(), *request));
+        state.calls.push((self.library.clone(), *request));
         state.outcome.unwrap_or(Ok(0))
     }
+
+    fn close(self: Box<Self>) {}
 }

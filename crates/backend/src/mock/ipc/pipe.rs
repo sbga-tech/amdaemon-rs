@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::ipc::pipe::{PipeEndpoint, PipeRole, WaitResult};
 use crate::mock::ipc::hub::{Hub, locked};
-use crate::pipe::{PipeEndpoint, PipeRole, WaitResult};
 
 /// State of one named pipe shared by its server and client endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,21 +139,24 @@ impl LoopbackPipe {
         }
     }
 
-    /// Server: `DisconnectNamedPipe` (listen again); client: `CloseHandle`.
+    /// Server: `DisconnectNamedPipe` (listen again); client: `CloseHandle`, so the next connect opens the pipe by
+    /// name again and finds a newly created instance.
     fn disconnect(&mut self) {
         let Some(session) = self.session.take() else { return };
         let Some(core) = &self.core else { return };
-        let mut core = locked(core);
+        let mut link = locked(core);
         match self.role {
             PipeRole::Server => {
-                core.link = Link::Listening;
-                core.stream.clear();
+                link.link = Link::Listening;
+                link.stream.clear();
             }
             PipeRole::Client => {
-                if core.link == Link::Connected(session) {
-                    core.link = Link::ClientGone;
-                    core.stream.clear();
+                if link.link == Link::Connected(session) {
+                    link.link = Link::ClientGone;
+                    link.stream.clear();
                 }
+                drop(link);
+                self.core = None;
             }
         }
     }

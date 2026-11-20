@@ -28,8 +28,8 @@ fn init_and_mifare_card_read_match_the_simulated_reader() {
     let sim = serial.aime_reader(COM);
     sim.place_aime_card(ACCESS_CODE);
     let ports = ReaderPorts::new(Rc::new(serial), false);
-    assert_eq!(ports.open(&[u32::from(COM)]).opened, vec![COM]);
-    let mut reader = ports.bind(u32::from(COM), ReaderConfig::default()).expect("open port");
+    assert_eq!(ports.open(&[u32::from(COM)]), vec![COM]);
+    let mut reader = ports.bind(u32::from(COM), ReaderConfig::default()).expect("port context");
     let mut now = 1000;
 
     let init = run(&mut reader, &mut now, InitStep::Running, |reader, now| reader.init_step(now));

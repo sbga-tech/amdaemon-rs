@@ -133,10 +133,10 @@ impl Core {
     /// fires `ChangeState(1)`) and storage.
     fn enter_checking(&mut self) {
         let sub_storage = self.platform.sub_storage();
-        self.error.enter(&mut self.master);
+        self.error.enter(&mut self.master, crate::time::DateTime::from(self.clock.local_now()));
         self.dongle.enter();
         self.systemio.enter(&mut cx!(self), sub_storage);
-        self.sequence.enter(&mut self.events);
+        self.sequence.enter(self.clock.tick_ms(), &mut self.events);
         self.storage.enter();
         self.flow = FlowState::Checking;
     }
@@ -281,9 +281,13 @@ impl Core {
         let app_info_ready = self.sequence.is_ready() && dongle_done && platform_done;
         let inputs = SetupInputs { ready: app_info_ready, first_launch: self.sequence.first_launch(), region, game_id };
         self.app_info.update(&cx!(self), inputs);
-        let (keychip_done, keychip_error) = (self.dongle.is_done(), self.dongle.error_cell());
-        self.network.update(&mut cx!(self), keychip_done, keychip_error);
+        let (keychip_done, keychip_error, network_address) =
+            (self.dongle.is_done(), self.dongle.error_cell(), self.dongle.info().network_address);
+        self.network.update(&mut cx!(self), keychip_done, keychip_error, network_address);
         self.update_credit();
+        if let Some(config) = self.credit.accounting_configuration() {
+            self.allnet.billing.set_credit_configuration(config);
+        }
         let auth_enabled = self.config.allnet_auth.enable;
         let network_ready = self.network.is_ready();
         // The identity the alw init record carries (allnet.md part 1): published once the keychip is done.
@@ -336,12 +340,12 @@ impl Core {
             (self.network.is_lan_available(), self.network.property().is_some())
         };
         let clock = &*self.clock;
+        let (server_time, location_bias) = self.allnet.delivery_clock(clock).unwrap_or((0, -540));
         NetInputs {
             deliver: DeliverInputs {
-                serial: self.dongle.keychip_short_serial().unwrap_or_default().to_owned(),
-                game_id: self.dongle.game_id().map(|id| id.to_string()).unwrap_or_default(),
-                platform_id: self.platform.id().map(|id| id.name.clone()).unwrap_or_default(),
                 server_time_synced: self.allnet.server_time_synced(clock),
+                server_time,
+                location_bias,
                 lan_available,
             },
             auth: if auth_enabled { self.allnet.deliver_auth_param() } else { DeliverAuthParam::default() },
@@ -405,6 +409,7 @@ impl Core {
                 self.emoney.attach_store_reader(unit);
             }
             inputs.reader_available = self.emoney.store_reader_free();
+            inputs.reader_ready = self.aime.emoney_reader_ready(self.emoney.aime_unit());
         }
         for player in 0..8u32 {
             let slot = player as usize;
@@ -414,6 +419,9 @@ impl Core {
             }
         }
         self.emoney.update_with(&mut cx!(self), &inputs, &mut self.credit);
+        if self.emoney.take_reader_reset() {
+            self.aime.invalidate_emoney_reader(self.emoney.aime_unit() as u32);
+        }
         // `AimePayInfo::setSmsEnabled` (`0x1402611F0`): the e-money module's sales-reporting flag, which the Aime
         // Pay module reads for its deal-blocked predicate (`0x14023B7F0`) later in this frame.
         self.aimepay.set_sms_enabled(self.emoney.sms_enabled());

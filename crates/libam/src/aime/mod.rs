@@ -11,7 +11,7 @@
 //! * [`Aime::log`] (`0x14022A0D0`): what `SequencePort::aime_log` forwards to (sequence.md 5.4, aime.md send
 //!   play log).
 //! * [`Aime::set_permit`] (`0x14022A530`): the idle/error refresh `0x140254C40` and the Operating step apply; the
-//!   readers accept cards only while `permit` and not `suspended`.
+//!   readers and periodic campaign traffic require `permit` and not `suspended`; SendPlayLog does not.
 //! * [`Aime::clear_play_log`] (`0x14022A5E0`): the first-launch step of the main flow (sequence.md 5.4).
 //! * [`Aime::unit_com_ports`]: the `aime.unit` list the e-money module reads (`core.md` 7, row 22).
 //! * [`Aime::card_id`]: the FeliCa card id of an Aime id (the Aime user-info list the Aime Pay module reads).
@@ -61,8 +61,6 @@ pub struct Aime {
     develop: bool,
     /// `module+24`, the APM `pending` flag of `0x14022A670`.
     pending: bool,
-    /// The APM stop of the periodic network work is in effect.
-    stopped: bool,
     game_id: String,
     serial: String,
     /// `set_board` stored the game id and serial (`+45688`).

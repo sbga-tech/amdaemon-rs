@@ -6,10 +6,14 @@ use std::thread;
 use std::time::Duration;
 
 use libam::Libam;
-use libam::aime::{AimeEvent, AimePort, FinishedStatus, FinishedTask};
+use libam::aime::{AimeEvent, AimePort, FinishedStatus, FinishedTask, LibamAimeId, PlayLogStatus};
+use libam::apm::{ApmPort, AppVersion};
 use libam::config::{AimeUnit, WideStr};
 use libam::interface::{AmInterface, CabinetAppConfig, LibamwConfig};
 use libam::mock::SimBackend;
+use libam::nvram::GameId;
+use libam::result::AmError;
+use libam::time::Tm;
 use tempfile::TempDir;
 
 /// The access code of the card on the reader and of the account on the server.
@@ -23,25 +27,31 @@ const COM_PORT: u16 = 1;
 struct Cabinet {
     interface: Box<dyn AmInterface>,
     aime: Box<dyn AimePort>,
+    apm: Box<dyn ApmPort>,
     sim: SimBackend,
     _root: TempDir,
 }
 
 impl Cabinet {
     fn new() -> Self {
+        Self::with_apm(false)
+    }
+
+    fn with_apm(enabled: bool) -> Self {
         let root = tempfile::tempdir().expect("temporary directory");
         let (backend, sim) = SimBackend::new(root.path());
         let resources = root.path().join("r").join("res");
         fs::create_dir_all(&resources).expect("resource directory");
         fs::write(resources.join("error.en.json"), "[]").expect("error resource");
         fs::write(resources.join("warning.en.json"), "[]").expect("warning resource");
-        let libam = Libam::new(backend, Box::new(sim.clock.clone()));
+        let libam = Libam::new(backend);
         let mut interface = libam.interface();
 
         let mut config = CabinetAppConfig::default();
         config.am.common.resource.resource_path = WideStr::new(r"R:\res").expect("resource path");
         config.am.common.resource.language = WideStr::new("en").expect("language");
         config.am.aime.enable = true;
+        config.am.apm.enable = enabled;
         config.controllers.aime.install_listeners();
         config
             .am
@@ -61,7 +71,7 @@ impl Cabinet {
             }
         }
         interface.load_cabinet_type_result(true, config);
-        Self { interface, aime: libam.aime(), sim, _root: root }
+        Self { interface, aime: libam.aime(), apm: libam.apm(), sim, _root: root }
     }
 
     /// One frame: 20 ms of simulated time, then a short real pause for the Aime DB worker thread.
@@ -169,4 +179,34 @@ fn scan_reads_the_card_and_resolves_the_aime_id() {
     let access_code = cabinet.aime.access_code(0).expect("access code");
     assert_eq!(access_code.0, ACCESS_CODE);
     assert!(cabinet.aime.card_info(0).is_some());
+}
+
+#[test]
+fn apm_handover_only_adds_a_busy_poll_for_usable_nonempty_play_logs() {
+    let mut cabinet = Cabinet::with_apm(true);
+    cabinet.run_until(|events| tasks(events).contains(&(FinishedTask::SequenceFinished, FinishedStatus::Succeeded)));
+    for _ in 0..20 {
+        cabinet.frame();
+    }
+    let id = GameId::parse(&[b'S', b'B', b'Z', b'Z', 0].map(u16::from)).expect("game id");
+    let version = AppVersion::from_raw(0x0001_0000).expect("version");
+    // A reader exists but an empty usable log store does not need the send opportunity/BUSY poll.
+    cabinet.apm.start_app(&id, version, false).expect("empty queue handover completes immediately");
+    cabinet.apm.end_app(false).expect("empty queue exit completes immediately");
+    cabinet
+        .aime
+        .send_play_log(
+            PlayLogStatus::from_request(0),
+            LibamAimeId { id: AIME_ID as u32, flag: false },
+            &Tm::default(),
+            1,
+        )
+        .expect("queue play log");
+    let busy = cabinet.apm.start_app(&id, version, true).expect_err("nonempty queue gets a send opportunity");
+    assert_eq!(busy.code, AmError::BUSY);
+    cabinet.frame();
+    // No authenticated campaign/DB exists in this cabinet: the scheduler cannot send, but a queue-drained
+    // condition must not hold the handover indefinitely.
+    cabinet.apm.start_app(&id, version, true).expect("idle SendPlayLog allows handover with queued records");
+    assert_eq!(cabinet.apm.state(), 1);
 }

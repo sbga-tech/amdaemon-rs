@@ -4,9 +4,10 @@ use crate::config::AmConfig;
 use crate::interface::LibamEvent;
 
 use super::*;
-use crate::mock::{SimBackend, SimClock};
+use crate::mock::SimBackend;
 use crate::module::EventQueue;
 use backend::Backend;
+use backend::mock::SimClock;
 
 struct Rig {
     backend: Backend,

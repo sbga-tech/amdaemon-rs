@@ -1,13 +1,16 @@
 //! The LAN interface of LAN install: the beacon UDP socket and the sync channel (`spec/libam/network.md` L.9).
 //! The adapter LAN install binds to is the Eth0 choice over [`Adapters`](crate::Adapters).
 //!
-//! [`StdLanNet`] is the default implementation, sockets from `std::net`: the datagram goes to a target address and
-//! the sockets bind configurable ports; [`StdLanNet::real`] uses the beacon and sync ports of LAN install.
+//! [`StdLanNet`] uses `socket2` for pre-bind options and backlog one, then standard-library I/O.
+//! UDP roles share a local port; sync listeners are recreated after every bounded receive cycle.
 
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use socket2::{Domain, Protocol, Socket, Type};
 
 /// UDP port of the beacon (`0x9CB0`).
 pub const BEACON_PORT: u16 = 40112;
@@ -17,27 +20,27 @@ pub const SYNC_PORT: u16 = 40110;
 pub const MAX_DATAGRAM: usize = 1020;
 
 /// The beacon UDP socket (non-blocking).
-pub trait Datagram: fmt::Debug {
+pub trait Datagram: Send + fmt::Debug {
     /// Sends one datagram to the beacon destination.
     fn send(&mut self, bytes: &[u8]) -> io::Result<()>;
     /// The next received datagram, `None` when nothing is waiting.
     fn recv(&mut self) -> io::Result<Option<Vec<u8>>>;
 }
 
-/// The TCP sync listener of a server (non-blocking).
-pub trait SyncListener: fmt::Debug {
-    /// A client's 4-byte payload, `None` when no connection with data is waiting.
+/// The TCP sync listener of a server, driven only by its independent role worker.
+pub trait SyncListener: Send + fmt::Debug {
+    /// One accept/receive cycle, bounded by 1000 ms, followed by unconditional socket recreation.
     fn accept(&mut self) -> io::Result<Option<[u8; 4]>>;
 }
 
 /// The sockets LAN install opens.
-pub trait LanNet: fmt::Debug {
-    /// Opens the beacon socket bound to `<local>:40112`; `broadcast` selects the sending role.
-    fn open_udp(&mut self, local: Ipv4Addr, broadcast: bool) -> io::Result<Box<dyn Datagram>>;
-    /// Listens on `<local>:40110`.
-    fn listen_sync(&mut self, local: Ipv4Addr) -> io::Result<Box<dyn SyncListener>>;
-    /// Connects to `<server>:40110` and sends the 4 bytes of `own` (`SendSyncData`).
-    fn send_sync(&mut self, server: Ipv4Addr, own: Ipv4Addr) -> io::Result<()>;
+pub trait LanNet: Send + Sync + fmt::Debug {
+    /// Opens the beacon socket bound to `<local>:40112`; both roles enable reuse before binding.
+    fn open_udp(&self, local: Ipv4Addr, broadcast: bool) -> io::Result<Box<dyn Datagram>>;
+    /// Listens on `<local>:40110` with backlog one.
+    fn listen_sync(&self, local: Ipv4Addr) -> io::Result<Box<dyn SyncListener>>;
+    /// Connects to `<server>:40110` and sends the 4 bytes of `own` on the catcher worker.
+    fn send_sync(&self, server: Ipv4Addr, own: Ipv4Addr) -> io::Result<()>;
 }
 
 /// Sockets from `std::net`. The datagram goes to `target`, the sockets bind `bind_port` / `sync_port`.
@@ -72,9 +75,11 @@ impl Datagram for StdDatagram {
     }
 
     fn recv(&mut self) -> io::Result<Option<Vec<u8>>> {
-        let mut buffer = [0u8; MAX_DATAGRAM + 4];
+        // The extra byte detects successful Unix truncation; Windows truncation errors remain errors.
+        let mut buffer = [0u8; MAX_DATAGRAM + 1];
         match self.socket.recv_from(&mut buffer) {
-            Ok((len, _)) => Ok(Some(buffer[..len.min(MAX_DATAGRAM)].to_vec())),
+            Ok((len, _)) if len <= MAX_DATAGRAM => Ok(Some(buffer[..len].to_vec())),
+            Ok(_) => Err(io::ErrorKind::InvalidData.into()),
             Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionReset) => {
                 Ok(None)
             }
@@ -84,40 +89,85 @@ impl Datagram for StdDatagram {
 }
 
 #[derive(Debug)]
-struct StdSyncListener(TcpListener);
+struct StdSyncListener {
+    listener: Option<TcpListener>,
+    address: SocketAddr,
+}
+
+fn sync_listener(address: SocketAddr) -> io::Result<TcpListener> {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    // Unix needs address reuse to reproduce Windows' immediate listener recreation after an accepted peer closes.
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+impl StdSyncListener {
+    fn receive(&self, listener: &TcpListener) -> io::Result<Option<[u8; 4]>> {
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        return Ok(None);
+                    };
+                    stream.set_nonblocking(false)?;
+                    stream.set_read_timeout(Some(remaining))?;
+                    let mut payload = [0u8; 4];
+                    return match stream.read(&mut payload) {
+                        Ok(0) => Ok(None),
+                        Ok(_) => Ok(Some(payload)),
+                        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                            Ok(None)
+                        }
+                        Err(error) => Err(error),
+                    };
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Ok(None);
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
 
 impl SyncListener for StdSyncListener {
     fn accept(&mut self) -> io::Result<Option<[u8; 4]>> {
-        let mut stream = match self.0.accept() {
-            Ok((stream, _)) => stream,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-            Err(error) => return Err(error),
+        let result = match self.listener.take() {
+            Some(listener) => self.receive(&listener),
+            None => Err(io::ErrorKind::NotConnected.into()),
         };
-        stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(Duration::from_millis(50)))?;
-        let mut payload = [0u8; 4];
-        let read = stream.read(&mut payload).unwrap_or(0);
-        Ok((read != 0).then_some(payload))
+        // Drop the old listener before reopening, including after timeout/error. Reopen failure is retried next tick.
+        self.listener = sync_listener(self.address).ok();
+        result
     }
 }
 
 impl LanNet for StdLanNet {
-    fn open_udp(&mut self, local: Ipv4Addr, broadcast: bool) -> io::Result<Box<dyn Datagram>> {
-        let socket = UdpSocket::bind(SocketAddr::from((local, self.bind_port)))?;
+    fn open_udp(&self, local: Ipv4Addr, broadcast: bool) -> io::Result<Box<dyn Datagram>> {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_reuse_address(true)?;
+        socket.set_broadcast(broadcast)?;
+        socket.bind(&SocketAddr::from((local, self.bind_port)).into())?;
         socket.set_nonblocking(true)?;
-        if broadcast {
-            socket.set_broadcast(true)?;
-        }
+        let socket: UdpSocket = socket.into();
         Ok(Box::new(StdDatagram { socket, target: self.target }))
     }
 
-    fn listen_sync(&mut self, local: Ipv4Addr) -> io::Result<Box<dyn SyncListener>> {
-        let listener = TcpListener::bind(SocketAddr::from((local, self.sync_port)))?;
-        listener.set_nonblocking(true)?;
-        Ok(Box::new(StdSyncListener(listener)))
+    fn listen_sync(&self, local: Ipv4Addr) -> io::Result<Box<dyn SyncListener>> {
+        let listener = sync_listener(SocketAddr::from((local, self.sync_port)))?;
+        let address = listener.local_addr()?;
+        Ok(Box::new(StdSyncListener { listener: Some(listener), address }))
     }
 
-    fn send_sync(&mut self, server: Ipv4Addr, own: Ipv4Addr) -> io::Result<()> {
+    fn send_sync(&self, server: Ipv4Addr, own: Ipv4Addr) -> io::Result<()> {
         let mut stream =
             TcpStream::connect_timeout(&SocketAddr::from((server, self.sync_port)), Duration::from_millis(1000))?;
         stream.set_write_timeout(Some(Duration::from_millis(1000)))?;

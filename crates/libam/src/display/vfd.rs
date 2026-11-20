@@ -5,15 +5,13 @@
 //! control and DTR asserted, and a write older than 3000 ms is a timeout.
 //!
 //! The packet layout is specific to this panel firmware, so it is hand-written here (the byte values are
-//! [vfd.command_table], the shapes [vfd.plain_message] and [vfd.scroll_message]); only the CP932 conversion uses a
-//! crate (`encoding_rs`, `shift_jis`).
+//! [vfd.command_table], the shapes [vfd.plain_message] and [vfd.scroll_message]); the CP932 conversion
+//! ([vfd.set_message]) is [`crate::util::encode_cp932`].
 
 use std::io;
 use std::time::Duration;
 
-use encoding_rs::{EncoderResult, SHIFT_JIS};
-
-use backend::{FlowControl, SerialPort, SerialPorts, SerialSettings};
+use backend::{FlowControl, RtsControl, SerialPort, SerialPorts, SerialSettings};
 
 /// Packet buffer capacity [vfd.packet_buffer]: appending past it fails with [`VfdError::PacketOverflow`].
 const PACKET_CAPACITY: usize = 300;
@@ -55,11 +53,12 @@ pub enum SendStatus {
     Failed,
 }
 
-/// 115200 baud, 8N1, CTS flow control, DTR asserted, a 3000 ms write timeout.
+/// 115200 baud, 8N1, CTS output gating and RTS receive handshake, DTR asserted, a 3000 ms write timeout.
 fn line_settings() -> SerialSettings {
     SerialSettings {
         baud: 115_200,
         flow_control: FlowControl::Hardware,
+        rts: RtsControl::Handshake,
         dtr: true,
         write_timeout: Duration::from_millis(3_000),
         ..SerialSettings::default()
@@ -127,24 +126,6 @@ impl LineBuffer {
 /// The position byte of a line: line 0 is `0x00`, line 1 is `0x02`, anything else `0x00`.
 fn position(line: usize) -> u8 {
     if line == 1 { 0x02 } else { 0x00 }
-}
-
-/// UTF-16 to CP932 as `WideCharToMultiByte(932, 0)` does it: unmappable characters become `?` [vfd.set_message].
-fn encode_cp932(text: &str) -> Vec<u8> {
-    let mut encoder = SHIFT_JIS.new_encoder();
-    let mut out = Vec::with_capacity(text.len() * 2);
-    let mut rest = text;
-    let mut chunk = [0u8; 128];
-    loop {
-        let (result, read, written) = encoder.encode_from_utf8_without_replacement(rest, &mut chunk, true);
-        out.extend_from_slice(&chunk[..written]);
-        rest = &rest[read..];
-        match result {
-            EncoderResult::InputEmpty => return out,
-            EncoderResult::OutputFull => {}
-            EncoderResult::Unmappable(_) => out.push(b'?'),
-        }
-    }
 }
 
 /// The panel driver (SEGA `ampdGd1232a01a` API): state is the open flag, the one-in-flight phase, the two line
@@ -255,7 +236,7 @@ impl Vfd {
         if text.is_empty() || line > 1 {
             return Err(VfdError::InvalidArgument);
         }
-        let mut bytes = encode_cp932(text);
+        let mut bytes = crate::util::encode_cp932(text);
         if bytes.len() > LINE_BUFFER {
             bytes.clear();
         }

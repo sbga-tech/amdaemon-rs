@@ -4,7 +4,7 @@
 //! read-back and `netsh` are [`Adapters`](backend::Adapters); name lookup is [`Dns`](backend::Dns);
 //! traceroute probes are [`Icmp`](backend::Icmp). Registry reads and the `DisableDhcpOnConnect` write go
 //! through [`Registry`](backend::Registry) on the frame thread. The 10 s settle is measured on libam's internal
-//! [`Clock`](crate::clock::Clock), not slept inside the worker.
+//! [`Clock`](backend::Clock), not slept inside the worker.
 //!
 //! * amNetwork (P.4 - P.8): adapter choice (Sega OUI first, lowest MAC first, `main_nic` registry flag), the
 //!   property words, validation, the settle and the APIPA check. A get runs on a worker. A set is staged:
@@ -12,17 +12,16 @@
 //!   contract requires before `netsh`), a worker applies, the frame starts the settle, the clock waits 10 s,
 //!   a worker reads back, and the frame does the link and APIPA checks.
 //! * amDns (P.10): an A lookup on a worker (system DNS, 30 s limit).
-//! * altr (P.11): an ICMP echo traceroute, one worker per trace, hop rows through [`crate::allnet::trace`].
+//! * altr (P.11): each execute starts at most one ICMP probe and polls outstanding replies; no execute means no sends.
 
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::allnet::trace::{self, Reply};
+use crate::allnet::trace::Reply;
 use backend::{AdapterId, Adapters, Backend, DhcpApply, Dns, Icmp, InterfaceKind, KeyMode, RegValue, Registry};
 
 /// The fixed wait after a write before the read-back (P.5 `0x1402CCE30`).
@@ -41,7 +40,6 @@ const PROBES_PER_HOP: u8 = 3;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(5000);
 
 const MEDIA_KEY: &str = r"System\Sega\SystemProperty\wirelessNetwork";
-const KEYCHIP_KEY: &str = r"System\Sega\SystemProperty\keychip";
 const TCPIP_INTERFACES: &str = r"SYSTEM\CurrentControlSet\services\Tcpip\Parameters\Interfaces";
 
 /// The raw amNetwork property buffer, first six dwords (`0x1402CBFC0`).
@@ -97,6 +95,7 @@ struct Adapter {
     mac: [u8; 6],
     /// First IPv4 address (`0.0.0.0` when unset).
     ip: Ipv4Addr,
+    mask: Ipv4Addr,
     /// The operational state is "up" (`IsLinkup`).
     up: bool,
 }
@@ -138,7 +137,7 @@ fn select_eth0(adapters: &dyn Adapters, wireless: bool) -> Option<Adapter> {
             InterfaceKind::Wireless => &mut wifi,
             InterfaceKind::Other => &mut wired,
         };
-        group.push(Adapter { index: nic.index, guid: nic.name, mac, ip: nic.ip, up: nic.up });
+        group.push(Adapter { index: nic.index, guid: nic.name, mac, ip: nic.ip, mask: nic.mask, up: nic.up });
     }
     let (mut wired, mut wifi) = (wired.ordered(), wifi.ordered());
     // P.4 step 6: the merged list holds at most eight entries.
@@ -147,19 +146,19 @@ fn select_eth0(adapters: &dyn Adapters, wireless: bool) -> Option<Adapter> {
             wired.truncate(4);
             wifi.truncate(4);
         } else if wired.len() >= wifi.len() {
-            wifi.truncate(8 - wired.len());
-        } else {
             wired.truncate(8 - wifi.len());
+        } else {
+            wifi.truncate(8 - wired.len());
         }
     }
     let chosen = if wireless { wifi } else { wired };
     chosen.into_iter().next()
 }
 
-/// The address and link state of the adapter LAN install binds to (`amyNetwork`, `0x1402F6EE0`): the same
-/// adapter choice as Eth0. `None` when there is no such adapter.
-pub(crate) fn lan_adapter(adapters: &dyn Adapters, wireless: bool) -> Option<(Ipv4Addr, bool)> {
-    select_eth0(adapters, wireless).map(|adapter| (adapter.ip, adapter.up))
+/// The selected LAN adapter's stable index and current IPv4/mask/link snapshot. Roles retain the index and
+/// refresh that NIC at opening rather than using the network manager's earlier permission classification.
+pub(crate) fn lan_adapter(adapters: &dyn Adapters, wireless: bool) -> Option<(u32, Ipv4Addr, Ipv4Addr, bool)> {
+    select_eth0(adapters, wireless).map(|adapter| (adapter.index, adapter.ip, adapter.mask, adapter.up))
 }
 
 /// `IsLinkup`: `Some(operational)`, `None` when the adapter is not enumerated any more.
@@ -253,8 +252,8 @@ enum ApplyPlan {
 
 /// `amyNetworkSetPropertyIpv4` (`0x1402F8FE0`), the frame's half: validation and the DHCP decision.
 ///
-/// The link-down `DisableDhcpOnConnect` write happens here, before [`ApplyPlan`] is handed to the worker.
-/// [`DhcpApply::AddressBestEffort`] is specified to run after that write.
+/// The link-down `DisableDhcpOnConnect` write must succeed before [`ApplyPlan`] is handed to the worker.
+/// A denied/missing interface key fails the request without invoking `netsh`.
 fn plan_apply(
     registry: &mut dyn Registry,
     adapters: &dyn Adapters,
@@ -284,12 +283,9 @@ fn plan_apply(
             let up = link_up(adapters, adapter.index) == Some(true);
             if !up {
                 // The link is down: DHCP is switched on for the next connect, before `netsh`.
-                let _ = registry.write(
-                    &tcpip_key(&adapter.guid),
-                    KeyMode::Open,
-                    "DisableDhcpOnConnect",
-                    &RegValue::Dword(0),
-                );
+                registry
+                    .write(&tcpip_key(&adapter.guid), KeyMode::Open, "DisableDhcpOnConnect", &RegValue::Dword(0))
+                    .map_err(|_| WriteError::Failed)?;
             }
             let how = if up { DhcpApply::Address } else { DhcpApply::AddressBestEffort };
             Ok(ApplyPlan::Dhcp(how))
@@ -343,92 +339,79 @@ fn run_get(adapters: &dyn Adapters, adapter: &Adapter) -> JobOutcome {
     }
 }
 
-/// One hop: the probes of the row go out together, each on its own ICMP handle as in the original, and the row is
-/// complete when the last probe has answered or timed out. `None` when a probe failed hard (no ICMP handle, or a
-/// send error that is no reply class), which aborts the trace.
-fn probe_row(icmp: &Arc<dyn Icmp>, target: Ipv4Addr, ttl: u8) -> Option<Vec<Reply>> {
-    thread::scope(|scope| {
-        let probes: Vec<_> = (0..PROBES_PER_HOP)
-            .map(|_| {
-                let icmp = Arc::clone(icmp);
-                thread::Builder::new()
-                    .spawn_scoped(scope, move || {
-                        icmp.echo(target, ttl, PROBE_TIMEOUT).ok().map(|reply| Reply::from(reply.status))
-                    })
-                    .ok()
-            })
-            .collect();
-        probes.into_iter().map(|probe| probe?.join().ok().flatten()).collect()
-    })
+enum Probe {
+    Ready,
+    Waiting { answer: Receiver<Option<Reply>>, started: Instant },
+    Complete(Reply),
 }
 
-/// The traceroute on its worker thread (`altrServerMain`): the result is the hop count (0: unknown), `None` when
-/// the trace was aborted or cancelled.
-fn run_trace(icmp: Arc<dyn Icmp>, target: Ipv4Addr, cancel: &AtomicBool) -> Option<u32> {
-    let mut failed = false;
-    let mut row = Vec::new();
-    // `trace::run` asks for exactly `PROBES_PER_HOP` answers of a hop in a row; they come from one concurrent row.
-    let hops = trace::run(MAX_TTL, PROBES_PER_HOP, |ttl| {
-        if failed || cancel.load(Ordering::Relaxed) {
-            return Reply::Silent;
-        }
-        if row.is_empty() {
-            match probe_row(&icmp, target, ttl) {
-                Some(answers) => row = answers,
-                None => {
-                    failed = true;
-                    return Reply::Silent;
-                }
-            }
-        }
-        row.pop().unwrap_or(Reply::Silent)
-    });
-    (!failed && !cancel.load(Ordering::Relaxed)).then_some(hops.unwrap_or(0))
-}
-
-/// The traceroute in progress (`altr` context).
-struct Trace {
-    state: TraceState,
+/// Execute-driven altr scheduling shared by the Context and ALL.Net: outstanding replies remain asynchronous.
+pub(crate) struct ProbeTrace {
+    pub(crate) state: TraceState,
     hops: u32,
-    outcome: Receiver<Option<u32>>,
-    cancel: Arc<AtomicBool>,
+    icmp: Arc<dyn Icmp>,
+    target: Ipv4Addr,
+    ttl: u8,
+    max_ttl: u8,
+    previous_expired: bool,
+    row: [Probe; PROBES_PER_HOP as usize],
 }
 
-impl Trace {
-    fn new(icmp: Arc<dyn Icmp>, target: Ipv4Addr) -> Self {
-        let (sender, outcome) = channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&cancel);
-        // A thread that cannot start drops the sender: the first poll then sees an aborted trace.
-        let _ = thread::Builder::new().name("altr".into()).spawn(move || {
-            let _ = sender.send(run_trace(icmp, target, &flag));
-        });
-        Self { state: TraceState::Running, hops: 0, outcome, cancel }
-    }
-
-    /// `altrServerMain`: `Err` aborts the traceroute.
-    fn step(&mut self) -> Result<(), ()> {
-        match self.outcome.try_recv() {
-            Ok(Some(hops)) => {
-                self.hops = hops;
-                self.state = TraceState::Finished;
-                Ok(())
-            }
-            Ok(None) | Err(TryRecvError::Disconnected) => Err(()),
-            Err(TryRecvError::Empty) => Ok(()),
+impl ProbeTrace {
+    pub(crate) fn new(icmp: Arc<dyn Icmp>, target: Ipv4Addr, max_ttl: u8) -> Self {
+        Self {
+            state: TraceState::Running,
+            hops: 0,
+            icmp,
+            target,
+            ttl: 1,
+            max_ttl,
+            previous_expired: true,
+            row: std::array::from_fn(|_| Probe::Ready),
         }
     }
 
-    /// `altrGetHopCount`.
-    fn hops(&self) -> u32 {
-        if self.state == TraceState::Finished { self.hops } else { 0 }
+    /// Starts only the first ready probe, then polls every outstanding reply and completes the row.
+    pub(crate) fn step(&mut self) -> Result<(), ()> {
+        if let Some(probe) = self.row.iter_mut().find(|probe| matches!(probe, Probe::Ready)) {
+            let icmp = Arc::clone(&self.icmp);
+            let (target, ttl) = (self.target, self.ttl);
+            let started = Instant::now();
+            let answer = spawn("altr-probe", move || {
+                icmp.echo(target, ttl, PROBE_TIMEOUT).ok().map(|reply| Reply::from(reply.status))
+            })?;
+            *probe = Probe::Waiting { answer, started };
+        }
+        for probe in &mut self.row {
+            let Probe::Waiting { answer, started } = probe else { continue };
+            match answer.try_recv() {
+                Ok(Some(reply)) => *probe = Probe::Complete(reply),
+                Ok(None) | Err(TryRecvError::Disconnected) => return Err(()),
+                Err(TryRecvError::Empty) if started.elapsed() > PROBE_TIMEOUT => {
+                    *probe = Probe::Complete(Reply::Silent)
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if !self.row.iter().all(|probe| matches!(probe, Probe::Complete(_))) {
+            return Ok(());
+        }
+        let reached = self.row.iter().any(|probe| matches!(probe, Probe::Complete(Reply::Reached)));
+        let unreachable = self.row.iter().any(|probe| matches!(probe, Probe::Complete(Reply::Unreachable)));
+        if reached || unreachable || self.ttl == self.max_ttl {
+            self.hops = if reached && self.previous_expired { u32::from(self.ttl) } else { 0 };
+            self.state = TraceState::Finished;
+        } else {
+            self.previous_expired = self.row.iter().any(|probe| matches!(probe, Probe::Complete(Reply::Expired)));
+            self.ttl += 1;
+            self.row = std::array::from_fn(|_| Probe::Ready);
+        }
+        Ok(())
     }
-}
 
-impl Drop for Trace {
-    /// A probe in flight finishes on its own (an ICMP echo cannot be withdrawn); its answer is dropped.
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+    /// Only finished traces expose a hop count; dropping the trace discards outstanding probe replies.
+    pub(crate) fn hops(&self) -> u32 {
+        if self.state == TraceState::Finished { self.hops } else { 0 }
     }
 }
 
@@ -442,9 +425,10 @@ pub struct AmNetwork {
     job: Option<Job>,
     last_result: i32,
     property: PropertyBuffer,
+    keychip_address: u32,
     lookup: Option<Receiver<Option<Ipv4Addr>>>,
     dns_out: u32,
-    trace: Option<Trace>,
+    trace: Option<ProbeTrace>,
 }
 
 impl fmt::Debug for AmNetwork {
@@ -531,18 +515,20 @@ impl AmNetwork {
         *self = Self::default();
     }
 
-    /// The keychip network address (`amDongleGetNetworkAddress`).
-    pub fn keychip_address(&self, registry: &mut dyn Registry) -> u32 {
-        match registry.read(KEYCHIP_KEY, KeyMode::Open, "serverIpIpv4") {
-            Ok(RegValue::Binary(bytes)) => <[u8; 4]>::try_from(bytes).map_or(0, u32::from_le_bytes),
-            _ => 0,
-        }
+    /// The setup-validated dongle snapshot consumed by network/ALL.Net classification, not a registry reread.
+    pub fn keychip_address(&self) -> u32 {
+        self.keychip_address
+    }
+
+    /// Publishes the dongle's validated network address before either classification consumer initializes.
+    pub(crate) fn set_keychip_address(&mut self, address: u32) {
+        self.keychip_address = address;
     }
 
     /// amNetwork poll (`0x1402CB7C0`): advances the pending request. The settle compares
-    /// [`Clock::tick_ms`](crate::clock::Clock::tick_ms) with the tick at which the apply was observed; cancelling
+    /// [`Clock::tick_ms`](backend::Clock::tick_ms) with the tick at which the apply was observed; cancelling
     /// is [`Self::exit`] dropping the stage.
-    pub fn poll(&mut self, backend: &mut Backend, clock: &dyn crate::clock::Clock) {
+    pub fn poll(&mut self, backend: &mut Backend, clock: &dyn backend::Clock) {
         let Some(job) = self.job.take() else { return };
         self.job = match job {
             Job::Ready(outcome) => {
@@ -723,7 +709,7 @@ impl AmNetwork {
         if self.trace.as_ref().is_some_and(|trace| trace.state == TraceState::Running) {
             return 4;
         }
-        self.trace = Some(Trace::new(Arc::clone(icmp), Ipv4Addr::from(target.to_le_bytes())));
+        self.trace = Some(ProbeTrace::new(Arc::clone(icmp), Ipv4Addr::from(target.to_le_bytes()), MAX_TTL));
         0
     }
 
@@ -744,7 +730,7 @@ impl AmNetwork {
 
     /// The hop count of a finished trace (0 when the destination was not reached).
     pub fn trace_hops(&self) -> u32 {
-        self.trace.as_ref().map_or(0, Trace::hops)
+        self.trace.as_ref().map_or(0, ProbeTrace::hops)
     }
 
     /// altr cancel.

@@ -46,4 +46,12 @@ impl HttpClient for SimAimePayServer {
         self.log.borrow_mut().push((path, body));
         Ok(HttpResponse { status: 200, headers: Vec::new(), body: answer.into_bytes() })
     }
+
+    fn start(
+        &mut self,
+        request: HttpRequest,
+        _options: backend::http::DeliveryOptions,
+    ) -> Result<Box<dyn backend::HttpTransfer>, HttpError> {
+        Ok(Box::new(backend::http::CompletedTransfer(Some(self.request(&request)))))
+    }
 }

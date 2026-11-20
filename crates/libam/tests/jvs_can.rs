@@ -17,8 +17,8 @@ struct Cabinet {
 impl Cabinet {
     fn new() -> Self {
         let root = tempfile::tempdir().expect("temporary directory");
-        let (backend, sim) = SimBackend::new(root.path());
-        let libam = Libam::new(backend, Box::new(sim.clock.clone()));
+        let (backend, _) = SimBackend::new(root.path());
+        let libam = Libam::new(backend);
         let interface = libam.interface();
         Self { libam, interface, _root: root }
     }

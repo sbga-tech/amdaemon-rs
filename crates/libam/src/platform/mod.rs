@@ -8,7 +8,7 @@
 //!   [`Platform::bailed_out`] is true for error 901 at `initialize`: the main flow is then never started.
 //! * [`Platform::update`] (`0x14024B8B0`, C.5): runs `setup` while the state is not 2/3; every frame.
 //! * [`Platform::refresh`] (`0x14024B8D0`, C.4): 2/3 -> 1; part of the forced module restart.
-//! * [`Platform::reboot`] (C.7): requests the reboot, waits 20 s on the clock and latches 4105.
+//! * [`Platform::reboot`] (C.7): requests the reboot, waits 20 s only after privilege preparation, and latches 4105.
 //! * [`dongle::Dongle`], [`storage::Storage`], [`video::Video`], [`hwm::Hwm`]: one manager each, driven by
 //!   [`crate::flow`] in the order of `core.md` M.3.
 
@@ -17,14 +17,15 @@ pub mod hwm;
 pub mod keychip;
 mod port;
 pub mod rtc;
-mod serial;
+pub(crate) mod serial;
 pub mod storage;
 pub mod video;
 
 use crate::module::{Cx, ErrorCell, Lifecycle, StateWord};
 use crate::nvram::NvramContext;
-use crate::registry_keys::{MOUNT_KEY, OS_VERSION_KEY, STATIC_KEY};
-use backend::{Backend, KeyMode, RegValue};
+use crate::registry_keys::{MOUNT_KEY, STATIC_KEY};
+use backend::system::{ComputerName, RebootError};
+use backend::{Backend, KeyMode, RegistryOptions};
 use serial::Serial;
 
 pub use dongle::{Dongle, DongleInfo};
@@ -54,8 +55,10 @@ const BOARD_NAME_LEN: usize = 15;
 /// The 4-character platform id (`platform+324`): three characters and a numeric value of the fourth.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformId {
-    /// The first three characters.
+    /// The first three converted bytes, represented losslessly as byte-valued characters.
     pub name: String,
+    /// The original CP_ACP identifier bytes, without Unicode normalization.
+    pub name_bytes: [u8; 3],
     /// The fourth character: digit value for a digit, else its character code.
     pub number: u32,
 }
@@ -76,6 +79,8 @@ pub struct Platform {
     bailed_out: bool,
     /// The board information block (`+0x1B0`): valid only after a successful serial parse.
     board: Option<Serial>,
+    /// The successful raw name snapshot outlives published-board resets and is cleared only on release.
+    board_record: Option<ComputerName>,
 }
 
 impl Platform {
@@ -121,29 +126,29 @@ impl Platform {
         self.board = None;
     }
 
-    /// `0x1402FAF90` + `0x1402CEE40`: the id is exactly four ASCII characters, the fourth graphic.
+    /// `0x1402FAF90` + `0x1402CEE40`: exactly four WCHARs, converted through CP_ACP into five bytes.
     fn read_platform_id(backend: &mut Backend) -> Option<PlatformId> {
-        let RegValue::Text(text) = backend.registry.read(STATIC_KEY, KeyMode::CreateVolatile, "PlatformId").ok()?
-        else {
-            return None;
-        };
-        let units: Vec<u16> = text.encode_utf16().collect();
-        if units.len() != 4 || !text.is_ascii() {
+        let options = RegistryOptions::read(STATIC_KEY, KeyMode::CreateVolatile, "PlatformId");
+        let raw = backend.registry.query_raw(STATIC_KEY, options, "PlatformId", Some(1), 512).ok()?;
+        let units = raw.string_units(512, options.guard).ok()?;
+        if units.iter().position(|&unit| unit == 0)? != 4 {
             return None;
         }
-        let fourth = text.as_bytes()[3];
+        let mut converted = [0; 5];
+        crate::util::wide_to_cp932(&units, &mut converted)?;
+        let fourth = converted[3];
         if !fourth.is_ascii_graphic() {
             return None;
         }
         let number = if fourth.is_ascii_digit() { u32::from(fourth - b'0') } else { u32::from(fourth) };
-        Some(PlatformId { name: text[..3].to_owned(), number })
+        let name_bytes = [converted[0], converted[1], converted[2]];
+        Some(PlatformId { name: name_bytes.into_iter().map(char::from).collect(), name_bytes, number })
     }
 
     /// `0x1402D0080`: the AMFS path has the form `<letter>:\...` and the letter is not `d`.
     fn read_sub_storage(backend: &mut Backend) -> bool {
-        let Ok(RegValue::Text(path)) = backend.registry.read(MOUNT_KEY, KeyMode::CreateVolatile, "AMFS") else {
-            return false;
-        };
+        let options = RegistryOptions::read(MOUNT_KEY, KeyMode::CreateVolatile, "AMFS");
+        let Ok(path) = backend.registry.read_text(MOUNT_KEY, options, "AMFS", 522) else { return false };
         let mut chars = path.chars();
         match (chars.next(), chars.next(), chars.next()) {
             (Some(letter), Some(':'), Some('\\')) => letter.is_ascii_alphabetic() && !letter.eq_ignore_ascii_case(&'d'),
@@ -161,36 +166,40 @@ impl Platform {
 
     /// `setup` (`0x14024BA90`, C.5).
     fn setup(&mut self, cx: &mut Cx<'_>) {
-        match cx.backend.registry.read(OS_VERSION_KEY, KeyMode::Open, "OSVersion") {
-            Ok(RegValue::Text(text)) if !text.is_empty() => {
-                self.version = parse_version(&text);
-            }
-            _ => self.life.error.set(error_code::PLATFORM_ID, 0),
+        let cached = cx.backend.registry.os_version();
+        if cached[0] != 0 {
+            let end = cached.iter().position(|&byte| byte == 0).unwrap_or(cached.len());
+            self.version = parse_version(std::str::from_utf8(&cached[..end]).unwrap_or(""));
+        } else {
+            self.life.error.set(error_code::PLATFORM_ID, 0);
         }
         self.load_board_record(cx);
         self.life.state = if self.life.error.is_empty() { StateWord::READY } else { StateWord::FAILED };
     }
 
-    /// The last step of `setup` (`0x14024BBF0`, A.6.2): the computer name of the machine becomes the board serial.
-    /// A name that is not exactly 15 characters fails the record load: error 84, or 87 with the sub-storage flag
-    /// (A.6.3), latched only when the cell is still empty. A name that is no serial leaves the block invalid and
-    /// raises nothing.
+    /// The last step of `setup` (`0x14024BBF0`, A.6.2). A successful raw ANSI record is retained across refresh;
+    /// a wrong API byte count fails loading (84/87), while failed CP932/serial conversion only leaves the
+    /// published board invalid. Every accepted serial is ASCII, so non-ASCII bytes cannot pass that conversion.
     fn load_board_record(&mut self, cx: &mut Cx<'_>) {
-        match cx.backend.system.computer_name() {
-            Some(name) if name.len() == BOARD_NAME_LEN => {
-                // `name[0..4)` + `-` + `name[4..15)`; a non-ASCII name is no serial.
-                self.board = name
-                    .is_ascii()
-                    .then(|| format!("{}-{}", &name[..4], &name[4..]))
-                    .and_then(|image| Serial::from_text(&image));
-            }
-            _ => {
-                if self.life.error.is_empty() {
-                    let number =
-                        if self.sub_storage { error_code::RECORD_SUB_STORAGE } else { error_code::RECORD_LOAD };
-                    self.life.error.set(number, 0);
+        if self.board_record.is_none() {
+            match cx.backend.system.computer_name() {
+                Some(name) if name.len == BOARD_NAME_LEN as u32 => self.board_record = Some(name),
+                _ => {
+                    if self.life.error.is_empty() {
+                        let number =
+                            if self.sub_storage { error_code::RECORD_SUB_STORAGE } else { error_code::RECORD_LOAD };
+                        self.life.error.set(number, 0);
+                    }
+                    return;
                 }
             }
+        }
+        if let Some(name) = self.board_record {
+            let mut image = [0; 16];
+            image[..4].copy_from_slice(&name.bytes[..4]);
+            image[4] = b'-';
+            image[5..].copy_from_slice(&name.bytes[4..BOARD_NAME_LEN]);
+            self.board = std::str::from_utf8(&image).ok().and_then(Serial::from_text);
         }
     }
 
@@ -210,12 +219,15 @@ impl Platform {
         *self = Self::new();
     }
 
-    /// `reboot` (`0x14024B8F0`, C.7): the reboot request, the 20 s wait, then error 4105 whatever happened.
+    /// `reboot` (`0x14024B8F0`, C.7): wait only after privilege preparation, then latch 4105 in every case.
     pub fn reboot(&mut self, cx: &mut Cx<'_>) {
-        if cx.backend.system.reboot().is_err() {
-            tracing::error!("reboot request failed");
+        let result = cx.backend.system.reboot();
+        if result.is_err() {
+            tracing::error!(?result, "reboot request failed");
         }
-        cx.clock.sleep_ms(REBOOT_WAIT_MS);
+        if !matches!(result, Err(RebootError::Preparation(_))) {
+            cx.clock.sleep_ms(REBOOT_WAIT_MS);
+        }
         self.life.error.set(error_code::REBOOT_OR_NVRAM, 0);
     }
 

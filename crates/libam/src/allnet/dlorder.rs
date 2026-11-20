@@ -1,7 +1,7 @@
 //! The download-order context of the ALL.Net manager (`am::allnet::Context`, manager `+7848`; `0x14028FA40`
 //! initialise, `0x14028FA90` stop, `0x14028FAB0` per-frame poll, `0x14028FC60` read the URI). It watches the alw
 //! status kind 1, asks for a download order whenever the authentication finished or the last order failed long
-//! enough ago, and keeps the `uri=` text NetDeliver reads as its key.
+//! enough ago, and preserves the byte-bounded native instruction key until the HTTP consumer decodes it.
 
 use crate::config::NetDeliverConfig;
 
@@ -32,8 +32,8 @@ pub struct DlOrder {
     /// `+1`: the constant `netdeliver` byte; set, an answered order is repeated every half hour.
     refresh: bool,
     state: State,
-    /// `+8`: the `uri=` text.
-    key: String,
+    /// `+8`: the raw `uri=` C-string bytes.
+    key: Vec<u8>,
     /// `+536`: the key changed in the last poll.
     key_changed: bool,
     /// `+524`: the status kind 1 of the previous poll.
@@ -49,7 +49,7 @@ impl DlOrder {
             enabled: config.enable,
             refresh: config.const_one,
             state: State::Idle,
-            key: String::new(),
+            key: Vec::new(),
             key_changed: false,
             last_kind: 0,
             stamp: now_ms,
@@ -71,9 +71,9 @@ impl DlOrder {
         self.key_changed
     }
 
-    /// `0x14023BBC0`: the key while the context is enabled and running.
-    pub fn key(&self) -> Option<&str> {
-        (self.enabled && self.state != State::Stopped).then_some(self.key.as_str())
+    /// `0x14023BBC0`: the raw instruction key while the context is enabled and running.
+    pub fn key(&self) -> Option<&[u8]> {
+        (self.enabled && self.state != State::Stopped).then_some(self.key.as_slice())
     }
 
     fn elapsed_seconds(&self, now_ms: u64) -> u64 {
@@ -129,12 +129,16 @@ impl DlOrder {
     fn read_key(&mut self, auth: &Auth) {
         let text = match auth.download_uri() {
             Ok(text) => text,
-            Err(10) => "",
+            Err(10) => &[],
             Err(_) => {
                 self.key.clear();
                 return;
             }
         };
+        // Native UTF-8 -> wchar publication restores the previous key on conversion failure.
+        if std::str::from_utf8(text).is_err() {
+            return;
+        }
         if self.key != text {
             self.key = text.to_owned();
             self.key_changed = true;

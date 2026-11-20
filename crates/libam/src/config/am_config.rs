@@ -91,8 +91,10 @@ impl<'a, T, const N: usize> IntoIterator for &'a BoundedList<T, N> {
 pub struct WideStr<const CAP: usize>(String);
 
 impl<const CAP: usize> WideStr<CAP> {
-    /// Setter semantics: `am::Result` code 1 when the text needs `CAP` or more UTF-16 code units.
+    /// C-string setter semantics: ignores text after NUL and returns code 1 when its prefix needs
+    /// `CAP` or more UTF-16 code units (`wcsnlen`/`wcscpy_s` at the native AppConfig boundary).
     pub fn new(text: &str) -> AmResult<Self> {
+        let text = super::reader::c_text(text);
         if text.encode_utf16().count() >= CAP {
             return Err(AmError::with_message(AmError::INVALID_ARGUMENT, "string does not fit the buffer"));
         }

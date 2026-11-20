@@ -1,4 +1,4 @@
-//! `ThincaPayment.dll` bound at run time (`spec/libam/payment.md` part "thinca", sections 1 to 4 and 7.2).
+//! Static `ThincaPayment.dll` imports (`spec/libam/payment.md` part "thinca", sections 1 to 4 and 7.2).
 //!
 //! The DLL is a C++ library: `ThincaPaymentGetInstance(0x01040B00)` returns the process-wide SDK object, whose
 //! virtual table libam calls through 21 slots ([`WindowsThinca`] implements [`ThincaSdk`] over them), and libam hands
@@ -6,13 +6,17 @@
 //! SDK threads call the listener; every callback copies its payload into the [`Callbacks`] rings, exactly as the
 //! original does (section 4.2), and returns.
 //!
+//! Normal PE imports match the original descriptor `0x140BA2924` and IAT `0x1405B23B0`/`0x1405B23B8`:
+//! the loader requires both exports before entry, and segatools can replace their import-table entries.
+//! Only linked code that uses this backend retains these imports; no dynamic symbol lookup is involved.
+//!
 //! This module holds all the `unsafe` code of the SDK binding: raw vtable calls, getters on the SDK's result
 //! objects, and the listener object whose layout the SDK expects (a vtable pointer first).
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr::{from_ref, null_mut};
 
-use libloading::Library;
+use chrono::{Datelike, NaiveDate};
 
 use crate::ThincaSdk;
 use crate::thinca::{API_VERSION, Callbacks, SdkDeal, SdkDetail, SdkError, SdkResult, ThincaError, ThincaInit, kind};
@@ -28,6 +32,12 @@ const THINCA_LOG_SIZE: &CStr = c"20M";
 const GOODS_CODE: &str = "0990";
 
 type Object = *mut c_void;
+
+#[link(name = "ThincaPayment", kind = "raw-dylib")]
+unsafe extern "C" {
+    fn ThincaPaymentGetInstance(api_version: u32) -> Object;
+    fn ThincaPaymentGetVersion() -> u32;
+}
 
 /// The vtable slot at byte `offset` of the C++ object `object`.
 ///
@@ -56,19 +66,23 @@ unsafe fn getter<R>(object: Object, offset: usize) -> R {
     unsafe { slot::<unsafe extern "C" fn(Object) -> R>(object, offset)(object) }
 }
 
-/// A getter slot with a count out-parameter: `fn(this, int* count) -> *const E`; the elements as a slice.
+/// A counted getter's array; `None` preserves NULL independently of a present zero-length array.
 ///
 /// # Safety
 ///
 /// As [`getter`]; the returned array must hold `count` valid elements until the end of the callback.
-unsafe fn array<'a, E>(object: Object, offset: usize) -> &'a [E] {
+unsafe fn array<'a, E>(object: Object, offset: usize) -> Option<&'a [E]> {
     let mut count = 0i32;
     // SAFETY: the SDK returns an array of `count` elements (3.1, 3.3) that stays valid during the callback.
     unsafe {
         let items = slot::<unsafe extern "C" fn(Object, *mut i32) -> *const E>(object, offset)(object, &mut count);
-        match usize::try_from(count) {
-            Ok(len) if len > 0 && !items.is_null() => std::slice::from_raw_parts(items, len),
-            _ => &[],
+        if items.is_null() {
+            None
+        } else {
+            Some(match usize::try_from(count) {
+                Ok(len) if len > 0 => std::slice::from_raw_parts(items, len),
+                _ => &[],
+            })
         }
     }
 }
@@ -89,6 +103,27 @@ fn c_text(value: &str) -> CString {
     CString::new(value).unwrap_or_default()
 }
 
+/// Native fixed path conversion (`WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS)` from the original's
+/// `wchar[260]` field into a pre-zeroed 260-byte buffer, status ignored, byte 259 forced to NUL). The original passes
+/// the buffer even when the conversion fails, so its partial content matters; this writes what Windows leaves there
+/// (measured under Wine): whole characters while they fit, an unpaired surrogate as U+FFFD, then the NUL if it fits.
+/// The source is cut to the 259 units the field holds.
+fn sdk_path(value: &str) -> [u8; 260] {
+    let mut output = [0u8; 260];
+    let units = value.encode_utf16().take_while(|&unit| unit != 0).take(259);
+    let mut used = 0;
+    for ch in char::decode_utf16(units).map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER)) {
+        let len = ch.len_utf8();
+        if used + len > output.len() {
+            break;
+        }
+        ch.encode_utf8(&mut output[used..]);
+        used += len;
+    }
+    output[259] = 0;
+    output
+}
+
 fn check(method: &'static str, code: u32) -> Result<(), ThincaError> {
     if code == 0 { Ok(()) } else { Err(ThincaError { method, code }) }
 }
@@ -106,6 +141,26 @@ unsafe fn read_tm(time: *const i32) -> Option<[i32; 9]> {
     Some(unsafe { time.cast::<[i32; 9]>().read_unaligned() })
 }
 
+/// The native callback fallback (`0x140262F00`): the local civil time read as if it were UTC and broken down like
+/// `gmtime` (`tm_isdst = 0`, a leap second clamped to 59). All zero for a date the calendar cannot hold.
+fn callback_time() -> [i32; 9] {
+    let now = crate::windows::clock::wall_clock(false).time;
+    let Some(date) = NaiveDate::from_ymd_opt(i32::from(now.year), u32::from(now.month), u32::from(now.day)) else {
+        return [0; 9];
+    };
+    [
+        i32::from(now.second.min(59)),
+        i32::from(now.minute),
+        i32::from(now.hour),
+        i32::from(now.day),
+        i32::from(now.month) - 1,
+        i32::from(now.year) - 1900,
+        date.weekday().num_days_from_sunday() as i32,
+        date.ordinal0() as i32,
+        0,
+    ]
+}
+
 /// The detail record `T` of a result (3.3): the getters of its kind and type.
 ///
 /// # Safety
@@ -120,7 +175,7 @@ unsafe fn read_detail(detail: Object) -> SdkDetail {
         match (kind, type_) {
             (1, 1) => {
                 read.time = read_tm(getter::<*const i32>(detail, 0x40));
-                read.card = text(getter::<*const c_char>(detail, 0x30)).unwrap_or_default();
+                read.card = text(getter::<*const c_char>(detail, 0x30));
                 read.amount = getter::<i32>(detail, 0x38);
                 read.has_balance = getter::<u32>(detail, 0x28);
                 if read.has_balance == 1 {
@@ -131,7 +186,7 @@ unsafe fn read_detail(detail: Object) -> SdkDetail {
             (1 | 2, 3) => {
                 read.status = getter::<u32>(detail, 0x18);
                 read.time = read_tm(getter::<*const i32>(detail, 0x48));
-                read.card = text(getter::<*const c_char>(detail, 0x38)).unwrap_or_default();
+                read.card = text(getter::<*const c_char>(detail, 0x38));
                 read.amount = getter::<i32>(detail, 0x40);
                 read.has_balance = getter::<u32>(detail, 0x28);
                 if read.has_balance == 1 {
@@ -140,7 +195,7 @@ unsafe fn read_detail(detail: Object) -> SdkDetail {
             }
             (1, 5) => {
                 read.time = read_tm(getter::<*const i32>(detail, 0x38));
-                read.card = text(getter::<*const c_char>(detail, 0x28)).unwrap_or_default();
+                read.card = text(getter::<*const c_char>(detail, 0x28));
                 read.balance_after = getter::<i32>(detail, 0x30);
             }
             _ => {}
@@ -159,21 +214,26 @@ unsafe fn read_result(result: Object) -> SdkResult {
     // callback that received `result`.
     unsafe {
         let deal = getter::<Object>(result, 0x48);
+        let details = array::<Object>(result, 0x80);
+        let kind = if details.is_none() { getter::<u32>(result, 0x28) } else { 0 };
         SdkResult {
             code: getter::<u32>(result, 0x10),
             brand: getter::<u32>(result, 0x30),
             text: text(getter::<*const c_char>(result, 0x78)).unwrap_or_default(),
-            brands: array::<u32>(result, 0x38).to_vec(),
+            brands: array::<u32>(result, 0x38).unwrap_or_default().to_vec(),
             deal: (!deal.is_null()).then(|| SdkDeal {
                 card: text(getter::<*const c_char>(deal, 0x00)).unwrap_or_default(),
                 balance_after: getter::<i32>(deal, 0x08),
+                idm_text: (getter::<u32>(deal, 0x70) == 4)
+                    .then(|| text(getter::<*const c_char>(deal, 0x78)))
+                    .flatten()
+                    .filter(|text| text.encode_utf16().count() < 17),
             }),
-            details: array::<Object>(result, 0x80)
-                .iter()
-                .filter(|detail| !detail.is_null())
-                .map(|&detail| read_detail(detail))
-                .collect(),
-            kind: getter::<u32>(result, 0x28),
+            kind,
+            fallback_time: (details.is_none() && matches!(kind, kind::PAYMENT | kind::BALANCE)).then(callback_time),
+            details: details.map(|items| {
+                items.iter().filter(|detail| !detail.is_null()).map(|&detail| read_detail(detail)).collect()
+            }),
         }
     }
 }
@@ -307,8 +367,12 @@ unsafe extern "C" fn listener_hold_card(this: *const Listener, value: u8) {
 }
 
 unsafe extern "C" fn listener_play_sound(this: *const Listener, path: *const c_char) {
-    // SAFETY: `this` is the listener libam registered; `path` is NULL or a C string valid for the call.
-    unsafe { (*this).callbacks.play_sound(text(path).as_deref()) }
+    // SAFETY: the SDK owns this live NUL-terminated UTF-8 string for the callback; strict conversion rejects
+    // invalid UTF-8 rather than fabricating replacement characters. The ring applies secure-copy overflow rules.
+    unsafe {
+        let path = if path.is_null() { None } else { CStr::from_ptr(path).to_str().ok() };
+        (*this).callbacks.play_sound(path);
+    }
 }
 
 unsafe extern "C" fn listener_deal_id(this: *const Listener, id: *const c_char) -> u8 {
@@ -321,7 +385,7 @@ unsafe extern "C" fn listener_progress(this: *const Listener, result: Object) {
         return;
     }
     // SAFETY: `this` is the listener libam registered; `result` is a live result object during the call.
-    unsafe { (*this).callbacks.progress(&read_result(result)) }
+    unsafe { (*this).callbacks.progress(read_result(result)) }
 }
 
 unsafe extern "C" fn listener_finished(this: *const Listener, result: Object) {
@@ -329,15 +393,13 @@ unsafe extern "C" fn listener_finished(this: *const Listener, result: Object) {
         return;
     }
     // SAFETY: as above.
-    unsafe { (*this).callbacks.finished(&read_result(result)) }
+    unsafe { (*this).callbacks.finished(read_result(result)) }
 }
 
-/// `ThincaPayment.dll` loaded at run time. Without the DLL (or its two exports) every call fails, like a library
-/// whose `ThincaPaymentGetInstance` returns NULL.
-#[derive(Debug)]
+/// The statically imported vendor SDK; the process loader enforces DLL/export availability.
+/// A genuine NULL `GetInstance` reply remains a separate, recoverable SDK-open failure.
+#[derive(Debug, Default)]
 pub struct WindowsThinca {
-    /// Declared first: dropped first, so the listener outlives the SDK threads' last callback.
-    library: Option<Library>,
     listener: Option<Box<Listener>>,
     opened: bool,
 }
@@ -349,30 +411,15 @@ impl std::fmt::Debug for Listener {
 }
 
 impl WindowsThinca {
-    /// Loads `ThincaPayment.dll` from the loader's search path (the original links it at process start).
-    pub fn load() -> Self {
-        // SAFETY: loading the vendor's SDK runs its initialisers, exactly as the original's import does.
-        let library = unsafe { Library::new("ThincaPayment.dll") }.ok();
-        Self { library, listener: None, opened: false }
-    }
-
-    /// `ThincaPaymentGetInstance(0x01040B00)`: the process-wide SDK object; NULL when the DLL or the export is
-    /// missing. libam calls it again at every use (1.1).
+    /// The genuine vendor singleton result; the loader has resolved the SDK imports before entry.
     fn instance(&self) -> Object {
-        let Some(library) = &self.library else { return null_mut() };
-        // SAFETY: the export is `ThincaPayment* GetInstance(u32 apiVersion)` (1.1).
-        unsafe {
-            library
-                .get::<unsafe extern "C" fn(u32) -> Object>(b"ThincaPaymentGetInstance\0")
-                .map_or(null_mut(), |get| get(API_VERSION))
-        }
+        // SAFETY: the vendor export accepts the SDK API version and returns its singleton or NULL.
+        unsafe { ThincaPaymentGetInstance(API_VERSION) }
     }
 
-    /// `ThincaPaymentGetVersion()`.
     fn version(&self) -> u32 {
-        let Some(library) = &self.library else { return 0 };
-        // SAFETY: the export is `u32 GetVersion()` (1.1).
-        unsafe { library.get::<unsafe extern "C" fn() -> u32>(b"ThincaPaymentGetVersion\0").map_or(0, |get| get()) }
+        // SAFETY: the vendor export takes no arguments and returns the packed SDK version.
+        unsafe { ThincaPaymentGetVersion() }
     }
 
     /// Runs a slot call on the instance; [`NO_SDK`] without one.
@@ -445,7 +492,12 @@ impl ThincaSdk for WindowsThinca {
             slot::<unsafe extern "C" fn(Object, Object) -> u32>(object, 0x70)(object, listener)
         });
         check("setThincaEventInterface", code)?;
-        check("setResource", self.call_text(0x20, &init.resource_dir))?;
+        let resource = sdk_path(&init.resource_dir);
+        // SAFETY: setResource receives the terminated fixed UTF-8 conversion buffer, even after conversion failure.
+        let code = self.call(|object| unsafe {
+            slot::<unsafe extern "C" fn(Object, *const c_char) -> u32>(object, 0x20)(object, resource.as_ptr().cast())
+        });
+        check("setResource", code)?;
         if let Some((level, path)) = &init.icas_log {
             let path = c_text(path);
             // SAFETY: slot `+0x30` is `setIcasClientLog(u32 level, const char* path)`.
@@ -505,7 +557,16 @@ impl ThincaSdk for WindowsThinca {
     }
 
     fn set_client_certificate(&mut self, p12: &str, password: &str) -> u32 {
-        self.call_text_text(0x50, p12, password)
+        let p12 = sdk_path(p12);
+        let password = c_text(password);
+        // SAFETY: slot +0x50 takes two C strings; the fixed path/error buffer is passed regardless of conversion status.
+        self.call(|object| unsafe {
+            slot::<unsafe extern "C" fn(Object, *const c_char, *const c_char) -> u32>(object, 0x50)(
+                object,
+                p12.as_ptr().cast(),
+                password.as_ptr(),
+            )
+        })
     }
 
     fn set_terminal_serial(&mut self, serial: &str) -> u32 {

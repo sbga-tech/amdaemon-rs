@@ -6,6 +6,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use backend::Backend;
+use backend::mock::SimClock;
 use libam::Libam;
 use libam::config::{CreditAs6db, UNSET_U64, WideStr};
 use libam::core::Core;
@@ -14,8 +15,8 @@ use libam::credit::as6db::driver::Driver;
 use libam::credit::as6db::frame::{self, Key};
 use libam::credit::{CoinSlots, CreditMode};
 use libam::interface::{AmInterface, CabinetAppConfig, LibamEvent, LibamwConfig};
+use libam::mock::SimBackend;
 use libam::mock::devices::{SimAs6db, Yen};
-use libam::mock::{SimBackend, SimClock};
 use libam::module::Cx;
 use tempfile::TempDir;
 
@@ -68,6 +69,25 @@ fn scrambled_frames_match_the_model() {
     assert_eq!(state, 0xF4BB);
 }
 
+/// A CRC-valid reply followed by queued noise must lose completion without rolling back its key state.
+#[test]
+fn receive_validator_does_not_hide_trailing_bytes() {
+    use frame::{RxKey, RxVerdict};
+
+    let mut key = RxKey { seed: 0xBEEF, state: 0xEFBE };
+    let mut rx = Vec::new();
+    let mut verdict = RxVerdict::Incomplete;
+    for byte in bytes("4A FC 01 02 04 9B EE 2F FB 4B F7") {
+        verdict = frame::feed_rx(&mut rx, byte, 2, 4, &mut key, None);
+    }
+    assert!(matches!(verdict, RxVerdict::Complete(_)));
+    assert_eq!(key.state, 0x4BBE);
+    assert_eq!(frame::feed_rx(&mut rx, 0, 2, 4, &mut key, None), RxVerdict::Incomplete);
+    assert_eq!(key.state, 0x4BBE, "accepted key state survives a trailing rejection");
+    assert_eq!(frame::feed_rx(&mut rx, frame::SYNC0, 2, 4, &mut key, None), RxVerdict::Incomplete);
+    assert_eq!(rx, [frame::SYNC0], "the partial next frame is retained rather than the accepted prefix");
+}
+
 /// The driver started with a seed generator that yields `BEEF`: the whole session (NEW_SEED, SETUP, CONTROL
 /// lock, INFO, STATUS with one 100 yen coin, the acknowledgement that clears it) is byte-identical to the
 /// model's frames, in both directions.
@@ -78,10 +98,16 @@ fn driver_session_matches_the_model() {
     let mut now = 1000;
     let mut counted = 0;
     for frame in 0..24 {
-        if frame == 8 {
+        if frame == 5 {
             sim.insert_coin(Yen::Hundred);
         }
         driver.frame(&sim, now);
+        if frame == 4 {
+            assert_eq!(
+                hex(&sim.wire().last().expect("same-cycle INFO acknowledgement").bytes),
+                "4A FC 02 01 04 C0 75 22 57 8C F2"
+            );
+        }
         counted += driver.stats().yen_100;
         now += 20;
     }
@@ -191,7 +217,7 @@ impl Machine {
     fn boot(root: TempDir, config: CabinetAppConfig) -> Self {
         let (backend, sim) = prepare(root.path());
         let clock = sim.clock.clone();
-        let mut core = Core::new(backend, Box::new(sim.clock.clone()));
+        let mut core = Core::new(backend);
         core.initialize().expect("initialize");
         let mut requested = false;
         for _ in 0..20 {
@@ -414,7 +440,7 @@ impl Cabinet {
             sim.serial.attach(1, Rc::new(selector.clone()));
         }
         let clock = sim.clock.clone();
-        let libam = Libam::new(backend, Box::new(sim.clock.clone()));
+        let libam = Libam::new(backend);
         let mut interface = libam.interface();
         interface.initialize(&LibamwConfig::default()).expect("initialize");
         let mut cabinet = Self { libam, interface, clock, _root: root };
@@ -433,6 +459,38 @@ impl Cabinet {
         }
         events
     }
+}
+
+#[test]
+fn credit_port_reports_library_defaults_without_operator_settings() {
+    let expected = libam::config::CreditRule {
+        chute_share_type: 1,
+        service_share_type: 2,
+        operation: 1,
+        coin_chute_multiplier: [1; 2],
+        coin_to_credit: 1,
+        bonus_adder: 0,
+        game_cost: [1; 8],
+        coin_amount: 100,
+    };
+    assert_eq!(libam::credit::Credit::new().rule_block(), &expected);
+
+    let mut config = CabinetAppConfig::default();
+    config.am.common.max_player = 2;
+    let cabinet = Cabinet::boot(None, config);
+    let port = cabinet.libam.credit();
+    port.handle().expect("initialized credit handle");
+    let published = libam::config::CreditRule {
+        chute_share_type: port.config_chute_share_type(),
+        service_share_type: port.config_service_share_type(),
+        operation: port.config_operation(),
+        coin_chute_multiplier: std::array::from_fn(|index| port.config_multiplier(index as u32).unwrap()),
+        coin_to_credit: port.config_coin_to_credit(),
+        bonus_adder: port.config_bonus_adder(),
+        game_cost: std::array::from_fn(|index| port.config_game_cost(index as u32).unwrap()),
+        coin_amount: port.config_coin_amount(),
+    };
+    assert_eq!(published, expected);
 }
 
 #[test]

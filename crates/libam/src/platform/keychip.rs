@@ -5,8 +5,13 @@
 //! address). Both sit behind the backend interface [`KeychipDriver`]. Everything above it, the request frame rules,
 //! the completion rules, the setup state machine, the health poll and the API checks, is in [`Link`] and runs the
 //! same way on a simulated and on a real keychip.
+//!
+//! Frame callers use [`Link::issue`], [`Link::update`] and [`Link::poll_request`]: one request is retained until its
+//! completion is consumed. The blocking convenience calls remain for synchronous callers. Fixed-width replies
+//! consume retained output buffers even when the driver reports a short successful transfer; only the certificate,
+//! public-key, trace and NVRAM reads use the reported byte count.
 
-use backend::keychip::{Failure, KeychipDriver, OpenError, Poll, Property, PropertyError, Request};
+use backend::keychip::{Failure, KeychipDriver, OpenError, Poll, Property, PropertyError, Reply, Request, SubmitError};
 
 /// `CTL_CODE(FILE_DEVICE_UNKNOWN 0x22, function, METHOD_BUFFERED, access)`: `FILE_WRITE_ACCESS` (2) for the
 /// functions `0x843..=0x845`, read and write (3) for every other one.
@@ -116,7 +121,10 @@ pub enum KeychipError {
     /// `-16`: the device could not be opened.
     #[error("the keychip device cannot be opened")]
     Open,
-    /// `-1`: the request failed.
+    /// `-16`: an ordinary billing/Auth driver request failure (`amy 0x81000002`).
+    #[error("the keychip driver request failed")]
+    RequestFailed,
+    /// `-1`: an unsupported function or a failure of the simple NVRAM/crypto API.
     #[error("the keychip request failed")]
     Failed,
 }
@@ -134,7 +142,7 @@ impl KeychipError {
             Self::Signature => -7,
             Self::TraceWrite => -8,
             Self::NoTraceData => -9,
-            Self::Open => -16,
+            Self::Open | Self::RequestFailed => -16,
         }
     }
 }
@@ -185,6 +193,10 @@ enum Op {
     SetupBillingMode,
     /// The health poll (`op` 64).
     Health,
+    /// A billing/Auth (or raw device) request whose completion is consumed by the issuing caller.
+    Request(u32),
+    /// Cached systemFlag getter with ack=1: completes locally on the next manager update.
+    CachedSystemFlag(u8),
 }
 
 /// The sources of the property loader, in the order of the original's sub-states (4.2).
@@ -210,11 +222,15 @@ const SOURCES: [Source; 7] = [
 ];
 
 /// The C layer state (`off_1408ADBB0`, 2.3).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Link {
     initialised: bool,
     ready: bool,
     in_flight: Option<Op>,
+    completion: Option<Result<Vec<u8>, KeychipError>>,
+    /// The original's retained 258-byte IO slots (geometry/availability/TD log/AuthStart and AuthPacket).
+    scratch_a: [u8; AUTH_BUFFER],
+    scratch_b: [u8; AUTH_BUFFER],
     setup_state: u8,
     property_step: usize,
     setup_started_ms: u64,
@@ -223,6 +239,26 @@ pub struct Link {
     properties: Properties,
     /// NVRAM geometry: `(area count, area size)`.
     nvram: (u32, u32),
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Self {
+            initialised: false,
+            ready: false,
+            in_flight: None,
+            completion: None,
+            scratch_a: [0; AUTH_BUFFER],
+            scratch_b: [0; AUTH_BUFFER],
+            setup_state: 0,
+            property_step: 0,
+            setup_started_ms: 0,
+            last_check_ms: 0,
+            billing_mode: false,
+            properties: Properties::default(),
+            nvram: (0, 0),
+        }
+    }
 }
 
 impl Link {
@@ -323,9 +359,20 @@ impl Link {
                 return None;
             };
             self.in_flight = None;
-            return Some(complete(request().code, result));
+            let code = match op {
+                Op::SetupAvailability => ioctl::IS_AVAILABLE,
+                Op::SetupGeometry => ioctl::GEOMETRY_NVRAM,
+                Op::SetupBillingMode => ioctl::BILLING_MODE,
+                Op::Health | Op::Request(_) | Op::CachedSystemFlag(_) => return Some(Err(Fail::Failed)),
+            };
+            return Some(self.finish(code, result));
         }
-        match keychip.submit(request()) {
+        let mut request = request();
+        if matches!(op, Op::SetupGeometry | Op::SetupBillingMode) {
+            let len = request.output.len();
+            request.output.copy_from_slice(&self.scratch_a[..len]);
+        }
+        match keychip.submit(request) {
             Ok(()) => self.in_flight = Some(op),
             Err(_) => return Some(Err(Fail::Failed)),
         }
@@ -351,7 +398,7 @@ impl Link {
         match self.step(keychip, Op::SetupGeometry, || Request {
             code: ioctl::GEOMETRY_NVRAM,
             input: Vec::new(),
-            output_len: 8,
+            output: vec![0; 8],
         }) {
             Some(Ok(reply)) if reply.len() >= 8 => {
                 self.nvram = (le32(&reply, 0), le32(&reply, 4));
@@ -366,6 +413,7 @@ impl Link {
         match self.step(keychip, Op::SetupBillingMode, billing_mode_request) {
             Some(Ok(reply)) => {
                 self.billing_mode = reply.len() >= 4 && u16::from_le_bytes([reply[2], reply[3]]) & 1 != 0;
+                self.scratch_a[..4].copy_from_slice(&u32::from(self.billing_mode).to_le_bytes());
                 self.setup_state = 4;
                 self.property_step = 0;
             }
@@ -424,10 +472,16 @@ impl Link {
             Some(Op::Health) => {
                 if let Poll::Done(result) = keychip.poll() {
                     self.in_flight = None;
-                    match complete(ioctl::IS_AVAILABLE, result) {
+                    match self.finish(ioctl::IS_AVAILABLE, result) {
                         Ok(reply) if reply.first() == Some(&1) => self.last_check_ms = now_ms,
                         _ => self.ready = false,
                     }
+                }
+            }
+            Some(Op::Request(_)) => self.progress_request(keychip),
+            Some(Op::CachedSystemFlag(flag)) => {
+                if self.completion.is_none() {
+                    self.completion = Some(Ok(vec![flag]));
                 }
             }
             Some(_) => {}
@@ -435,235 +489,120 @@ impl Link {
         Ok(())
     }
 
-    /// Sends `request` and waits for the reply (the original's synchronous calls block on the event).
-    fn call(&mut self, keychip: &mut dyn KeychipDriver, request: Request) -> Result<Vec<u8>, KeychipError> {
+    /// Starts `amDongleGetSystemFlag(ack=1)`: snapshots the cached byte, then acknowledges it on the
+    /// next [`Self::update`]. This getter is not a driver IOCTL; it shares the request/health Busy gate
+    /// and leaves its completion owned by the caller until [`Self::poll_request`] consumes it.
+    pub fn request_system_flag(&mut self) -> Result<(), KeychipError> {
         self.check()?;
-        let code = request.code;
-        keychip.submit(request).map_err(|_| KeychipError::Failed)?;
-        let result = loop {
-            match keychip.poll() {
-                Poll::Pending => std::thread::yield_now(),
-                Poll::Done(result) => break result,
-            }
-        };
-        complete(code, result).map_err(Fail::error)
-    }
-
-    /// `amDongleBillingGetPlayCount`.
-    pub fn play_count(&mut self, keychip: &mut dyn KeychipDriver) -> Result<u32, KeychipError> {
-        let reply = self.call(keychip, Request { code: ioctl::GET_PLAY_COUNT, input: Vec::new(), output_len: 4 })?;
-        word(&reply)
-    }
-
-    /// `amDongleBillingAddPlayCount`: increments and returns the new count.
-    pub fn add_play_count(&mut self, keychip: &mut dyn KeychipDriver) -> Result<u32, KeychipError> {
-        let request = Request { code: ioctl::ADD_PLAY_COUNT, input: 1u32.to_le_bytes().to_vec(), output_len: 4 };
-        word(&self.call(keychip, request)?)
-    }
-
-    /// `amDongleBillingGetPlaylimit`.
-    pub fn playlimit(&mut self, keychip: &mut dyn KeychipDriver) -> Result<u32, KeychipError> {
-        let reply = self.call(keychip, Request { code: ioctl::GET_PLAYLIMIT, input: Vec::new(), output_len: 4 })?;
-        word(&reply)
-    }
-
-    /// `amDongleBillingUpdatePlaylimit`: the value and its 128-byte signature.
-    pub fn update_playlimit(
-        &mut self,
-        keychip: &mut dyn KeychipDriver,
-        value: u32,
-        signature: &[u8; 128],
-    ) -> Result<(), KeychipError> {
-        self.call(keychip, signed_update(ioctl::UPDATE_PLAYLIMIT, value, signature)).map(drop)
-    }
-
-    /// `amDongleBillingGetNearfull`: the raw dword of the billing-mode IOCTL.
-    pub fn nearfull(&mut self, keychip: &mut dyn KeychipDriver) -> Result<u32, KeychipError> {
-        let reply = self.call(keychip, Request { code: ioctl::BILLING_MODE, input: Vec::new(), output_len: 4 })?;
-        word(&reply)
-    }
-
-    /// `amDongleBillingUpdateNearfull`.
-    pub fn update_nearfull(
-        &mut self,
-        keychip: &mut dyn KeychipDriver,
-        value: u32,
-        signature: &[u8; 128],
-    ) -> Result<(), KeychipError> {
-        self.call(keychip, signed_update(ioctl::UPDATE_NEARFULL, value, signature)).map(drop)
-    }
-
-    /// `amDongleBillingGetSignaturePubKey`: at most `capacity` bytes.
-    pub fn signature_pub_key(
-        &mut self,
-        keychip: &mut dyn KeychipDriver,
-        capacity: usize,
-    ) -> Result<Vec<u8>, KeychipError> {
-        self.call(keychip, Request { code: ioctl::GET_SIGNATURE_PUB_KEY, input: Vec::new(), output_len: capacity })
-    }
-
-    /// `amDongleBillingGetCaCertification`: at most `capacity` bytes.
-    pub fn ca_certification(
-        &mut self,
-        keychip: &mut dyn KeychipDriver,
-        capacity: usize,
-    ) -> Result<Vec<u8>, KeychipError> {
-        self.call(keychip, Request { code: ioctl::GET_CA_CERTIFICATION, input: Vec::new(), output_len: capacity })
-    }
-
-    /// `amDongleBillingGetTraceData`: up to `count` records of 60 bytes from `first`.
-    pub fn trace_data(
-        &mut self,
-        keychip: &mut dyn KeychipDriver,
-        first: u32,
-        count: u32,
-    ) -> Result<Vec<[u8; 60]>, KeychipError> {
-        let mut input = first.to_le_bytes().to_vec();
-        input.extend_from_slice(&count.to_le_bytes());
-        let output_len = count as usize * TRACE_RECORD;
-        let reply = self.call(keychip, Request { code: ioctl::GET_TRACE_DATA, input, output_len })?;
-        Ok(reply.chunks_exact(TRACE_RECORD).filter_map(|record| <[u8; 60]>::try_from(record).ok()).collect())
-    }
-
-    /// `amDongleBillingPutTraceData`.
-    pub fn put_trace_data(&mut self, keychip: &mut dyn KeychipDriver, record: &[u8; 60]) -> Result<(), KeychipError> {
-        self.call(keychip, Request { code: ioctl::PUT_TRACE_DATA, input: record.to_vec(), output_len: 0 }).map(drop)
-    }
-
-    /// `amDongleBillingTdRestore`.
-    pub fn td_restore(&mut self, keychip: &mut dyn KeychipDriver) -> Result<(), KeychipError> {
-        self.call(keychip, Request { code: ioctl::TD_RESTORE, input: Vec::new(), output_len: 0 }).map(drop)
-    }
-
-    /// `amDongleBillingTdLogicalErase`: the keychip's "no such record" answer counts as success.
-    pub fn td_logical_erase(&mut self, keychip: &mut dyn KeychipDriver, logical_id: u32) -> Result<(), KeychipError> {
-        let request =
-            Request { code: ioctl::TD_LOGICAL_ERASE, input: logical_id.to_le_bytes().to_vec(), output_len: 0 };
-        self.call(keychip, request).map(drop)
-    }
-
-    /// `amDongleBillingTdEraseUsedSector`.
-    pub fn td_erase_used_sector(&mut self, keychip: &mut dyn KeychipDriver) -> Result<(), KeychipError> {
-        self.call(keychip, Request { code: ioctl::TD_ERASE_USED_SECTOR, input: Vec::new(), output_len: 0 }).map(drop)
-    }
-
-    /// `amDongleBillingTdEraseAll`.
-    pub fn td_erase_all(&mut self, keychip: &mut dyn KeychipDriver) -> Result<(), KeychipError> {
-        self.call(keychip, Request { code: ioctl::TD_ERASE_ALL, input: Vec::new(), output_len: 0 }).map(drop)
-    }
-
-    /// `amDongleBillingTdGetFreeLogNum`.
-    pub fn td_free_log_num(&mut self, keychip: &mut dyn KeychipDriver) -> Result<u32, KeychipError> {
-        let reply =
-            self.call(keychip, Request { code: ioctl::TD_GET_FREE_LOG_NUM, input: Vec::new(), output_len: 4 })?;
-        word(&reply)
-    }
-
-    /// `amDongleBillingTdGetLogNum`: the two reply dwords.
-    pub fn td_log_num(&mut self, keychip: &mut dyn KeychipDriver) -> Result<(u32, u32), KeychipError> {
-        let reply = self.call(keychip, Request { code: ioctl::TD_GET_LOG_NUM, input: Vec::new(), output_len: 8 })?;
-        if reply.len() < 8 {
-            return Err(KeychipError::Failed);
-        }
-        Ok((le32(&reply, 0), le32(&reply, 4)))
-    }
-
-    /// The NVRAM argument checks of `amDongleReadNvram*` / `WriteNvram*`: the area index in
-    /// `[min_index, areaCount - 1]`, a non-empty span inside the area.
-    fn check_nvram(&self, index: u8, min_index: u8, address: u32, length: u32) -> Result<(), KeychipError> {
-        let (areas, size) = self.nvram;
-        let in_area = length != 0 && length <= size && length <= size.saturating_sub(address);
-        if index < min_index || u32::from(index) >= areas || address >= size || !in_area {
-            return Err(KeychipError::InvalidArgument);
-        }
+        self.in_flight = Some(Op::CachedSystemFlag(self.properties.system_flag));
         Ok(())
     }
 
-    /// `amDongleReadNvram` (`min_index` 1) / `amDongleReadNvram*` (internal, `min_index` 0).
-    pub fn read_nvram(
-        &mut self,
-        keychip: &mut dyn KeychipDriver,
-        index: u8,
-        address: u32,
-        length: u32,
-        min_index: u8,
-    ) -> Result<Vec<u8>, KeychipError> {
+    /// Starts one request without waiting or polling it, even if the driver completes immediately.
+    ///
+    /// Returns [`KeychipError::Busy`] without submitting anything while a health check, another request or its
+    /// unconsumed completion occupies the shared lifecycle. Setup must already have made the link ready.
+    /// Call [`Self::update`] once per frame, then [`Self::poll_request`] to consume the result. Output length is
+    /// driver capacity; global geometry/TD/Auth slots start from retained scratch, other buffers use caller bytes.
+    pub fn issue(&mut self, keychip: &mut dyn KeychipDriver, mut request: Request) -> Result<(), KeychipError> {
         self.check()?;
-        self.check_nvram(index, min_index, address, length)?;
-        let mut input = vec![index, 0, 0, 0];
-        input.extend_from_slice(&address.to_le_bytes());
-        input.extend_from_slice(&length.to_le_bytes());
-        input.extend_from_slice(&0u32.to_le_bytes());
-        self.call(keychip, Request { code: ioctl::READ_NVRAM, input, output_len: length as usize })
+        let scratch = match request.code {
+            ioctl::GEOMETRY_NVRAM | ioctl::TD_GET_LOG_NUM | ioctl::AUTH_START => Some(&self.scratch_a),
+            ioctl::AUTH_PACKET => Some(&self.scratch_b),
+            _ => None,
+        };
+        if let Some(scratch) = scratch {
+            let len = request.output.len().min(scratch.len());
+            request.output[..len].copy_from_slice(&scratch[..len]);
+        }
+        let code = request.code;
+        keychip.submit(request).map_err(|error| match error {
+            SubmitError::InvalidFunction => KeychipError::Failed,
+            SubmitError::Failed(_) => request_failure(code),
+        })?;
+        self.in_flight = Some(Op::Request(code));
+        Ok(())
     }
 
-    /// `amDongleWriteNvram` / `WriteNvram*`: the address is always 0 (5.3).
-    pub fn write_nvram(
-        &mut self,
-        keychip: &mut dyn KeychipDriver,
-        index: u8,
-        data: &[u8],
-        flag: u8,
-        min_index: u8,
-    ) -> Result<(), KeychipError> {
+    /// Takes a request completion produced by [`Self::update`], without touching or waiting for the driver.
+    ///
+    /// `Pending` is a normal unfinished request, not a failure. A ready result (including a device failure) is
+    /// consumed exactly once, releasing the slot. Setup/health owns the slot: returns `Ready(Err(Busy))`;
+    /// no issued request: `Ready(Err(Failed))`. The issuing caller must retain its phase until this is ready.
+    pub fn poll_request(&mut self) -> std::task::Poll<Result<Vec<u8>, KeychipError>> {
+        if !self.initialised {
+            return std::task::Poll::Ready(Err(KeychipError::NotInitialised));
+        }
+        match self.in_flight {
+            Some(Op::Request(_) | Op::CachedSystemFlag(_)) => match self.completion.take() {
+                Some(result) => {
+                    self.in_flight = None;
+                    std::task::Poll::Ready(result)
+                }
+                None => std::task::Poll::Pending,
+            },
+            Some(_) => std::task::Poll::Ready(Err(KeychipError::Busy)),
+            None => std::task::Poll::Ready(Err(KeychipError::Failed)),
+        }
+    }
+
+    /// One nonblocking driver poll; an unconsumed completion must never be overwritten or polled again.
+    fn progress_request(&mut self, keychip: &mut dyn KeychipDriver) {
+        let Some(Op::Request(code)) = self.in_flight else { return };
+        if self.completion.is_none()
+            && let Poll::Done(result) = keychip.poll()
+        {
+            self.completion = Some(self.finish(code, result).map_err(|failure| failure.error(code)));
+        }
+    }
+
+    /// Applies completion rules while retaining the original's shared scratch slots independently of byte count.
+    fn finish(&mut self, code: u32, result: Result<Reply, Failure>) -> Result<Vec<u8>, Fail> {
+        if let Ok(reply) = &result {
+            let scratch = match code {
+                ioctl::GEOMETRY_NVRAM | ioctl::AUTH_START | ioctl::TD_GET_LOG_NUM => Some(&mut self.scratch_a),
+                ioctl::AUTH_PACKET => Some(&mut self.scratch_b),
+                _ => None,
+            };
+            if let Some(scratch) = scratch {
+                let len = reply.output.len().min(scratch.len());
+                scratch[..len].copy_from_slice(&reply.output[..len]);
+            }
+        }
+        let reply = complete(code, result)?;
+        if code == ioctl::IS_AVAILABLE {
+            self.scratch_a[..4].copy_from_slice(&u32::from(reply[0]).to_le_bytes());
+        }
+        Ok(reply)
+    }
+
+    /// Issues `amDongleAuthStart` without polling; its reply updates the persistent shared input scratch.
+    pub fn issue_auth_start(&mut self, keychip: &mut dyn KeychipDriver) -> Result<(), KeychipError> {
         self.check()?;
-        let length = u32::try_from(data.len()).map_err(|_| KeychipError::InvalidArgument)?;
-        self.check_nvram(index, min_index, 0, length)?;
-        let mut input = vec![index, flag, 0, 0];
-        input.extend_from_slice(&0u32.to_le_bytes());
-        input.extend_from_slice(&length.to_le_bytes());
-        input.extend_from_slice(&[0, 0, 0]);
-        input.extend_from_slice(data);
-        self.call(keychip, Request { code: ioctl::WRITE_NVRAM, input, output_len: 0 }).map(drop)
+        self.issue(keychip, Request { code: ioctl::AUTH_START, input: Vec::new(), output: vec![0; AUTH_BUFFER] })
     }
 
-    /// `amDongleSetIv`.
-    pub fn set_iv(&mut self, keychip: &mut dyn KeychipDriver) -> Result<(), KeychipError> {
-        self.call(keychip, Request { code: ioctl::SET_IV, input: Vec::new(), output_len: 0 }).map(drop)
-    }
-
-    /// `amDongleEncrypt`: one block of 16 bytes.
-    pub fn encrypt(&mut self, keychip: &mut dyn KeychipDriver, block: &[u8; 16]) -> Result<[u8; 16], KeychipError> {
-        self.block_call(keychip, ioctl::ENCRYPT, block)
-    }
-
-    /// `amDongleDecrypt`.
-    pub fn decrypt(&mut self, keychip: &mut dyn KeychipDriver, block: &[u8; 16]) -> Result<[u8; 16], KeychipError> {
-        self.block_call(keychip, ioctl::DECRYPT, block)
-    }
-
-    fn block_call(
-        &mut self,
-        keychip: &mut dyn KeychipDriver,
-        code: u32,
-        block: &[u8; 16],
-    ) -> Result<[u8; 16], KeychipError> {
-        let reply = self.call(keychip, Request { code, input: block.to_vec(), output_len: 16 })?;
-        <[u8; 16]>::try_from(reply.as_slice()).map_err(|_| KeychipError::Failed)
-    }
-
-    /// `amDongleAuthStart`: the reply of the ALL.Net authentication start (`u16` length + up to 256 bytes).
-    pub fn auth_start(&mut self, keychip: &mut dyn KeychipDriver) -> Result<Vec<u8>, KeychipError> {
-        let reply =
-            self.call(keychip, Request { code: ioctl::AUTH_START, input: Vec::new(), output_len: AUTH_BUFFER })?;
-        auth_payload(&reply)
-    }
-
-    /// `amDongleAuthPacket`: sends `packet` (up to 256 bytes) and returns the reply payload.
-    pub fn auth_packet(&mut self, keychip: &mut dyn KeychipDriver, packet: &[u8]) -> Result<Vec<u8>, KeychipError> {
+    /// Issues `amDongleAuthPacket`, retaining all input bytes beyond the new length and payload.
+    ///
+    /// AuthStart output and packet input share scratch A; packet replies use scratch B and must not replace A.
+    /// Busy leaves both buffers untouched. Completion is consumed with [`Self::poll_auth`].
+    pub fn issue_auth_packet(&mut self, keychip: &mut dyn KeychipDriver, packet: &[u8]) -> Result<(), KeychipError> {
         if packet.len() > 256 {
             return Err(KeychipError::InvalidArgument);
         }
-        let mut input = (packet.len() as u16).to_le_bytes().to_vec();
-        input.extend_from_slice(packet);
-        input.resize(AUTH_BUFFER, 0);
-        let reply = self.call(keychip, Request { code: ioctl::AUTH_PACKET, input, output_len: AUTH_BUFFER })?;
-        auth_payload(&reply)
+        self.check()?;
+        self.scratch_a[..2].copy_from_slice(&(packet.len() as u16).to_le_bytes());
+        self.scratch_a[2..2 + packet.len()].copy_from_slice(packet);
+        let input = self.scratch_a.to_vec();
+        self.issue(keychip, Request { code: ioctl::AUTH_PACKET, input, output: vec![0; AUTH_BUFFER] })
+    }
+
+    /// Consumes an AuthStart/Packet completion without driver I/O, extracting its embedded payload length.
+    pub fn poll_auth(&mut self) -> std::task::Poll<Result<Vec<u8>, KeychipError>> {
+        self.poll_request().map(|result| result.and_then(|reply| auth_payload(&reply)))
     }
 }
 
-/// One trace record.
-const TRACE_RECORD: usize = 60;
 /// Records the keychip trace log holds (`datamax=7154` of the accounting request).
 pub const TRACE_CAPACITY: usize = 7154;
 /// `{u16 len; u8 data[256]}`.
@@ -677,27 +616,17 @@ fn auth_payload(reply: &[u8]) -> Result<Vec<u8>, KeychipError> {
     reply.get(2..2 + len).map(<[u8]>::to_vec).ok_or(KeychipError::Failed)
 }
 
-fn signed_update(code: u32, value: u32, signature: &[u8; 128]) -> Request {
-    let mut input = value.to_le_bytes().to_vec();
-    input.extend_from_slice(signature);
-    Request { code, input, output_len: 0 }
-}
-
 fn availability_request() -> Request {
-    Request { code: ioctl::IS_AVAILABLE, input: Vec::new(), output_len: 0 }
+    Request { code: ioctl::IS_AVAILABLE, input: Vec::new(), output: Vec::new() }
 }
 
 /// The billing-mode request of setup (the `+0x28 == 1` marker): its reply is reduced by [`complete`].
 fn billing_mode_request() -> Request {
-    Request { code: ioctl::BILLING_MODE, input: Vec::new(), output_len: 4 }
+    Request { code: ioctl::BILLING_MODE, input: Vec::new(), output: vec![0; 4] }
 }
 
 fn le32(bytes: &[u8], at: usize) -> u32 {
     bytes.get(at..at + 4).and_then(|chunk| <[u8; 4]>::try_from(chunk).ok()).map_or(0, u32::from_le_bytes)
-}
-
-fn word(reply: &[u8]) -> Result<u32, KeychipError> {
-    if reply.len() < 4 { Err(KeychipError::Failed) } else { Ok(le32(reply, 0)) }
 }
 
 fn dword(keychip: &mut dyn KeychipDriver, name: &str) -> Result<u32, PropertyError> {
@@ -728,9 +657,9 @@ enum Fail {
 }
 
 impl Fail {
-    fn error(self) -> KeychipError {
+    fn error(self, code: u32) -> KeychipError {
         match self {
-            Self::Failed => KeychipError::Failed,
+            Self::Failed => request_failure(code),
             Self::Signature => KeychipError::Signature,
             Self::TraceWrite => KeychipError::TraceWrite,
             Self::NoTraceData => KeychipError::NoTraceData,
@@ -738,8 +667,18 @@ impl Fail {
     }
 }
 
+/// NVRAM and crypto use the original's simpler nonzero-to-`-1` status mapper.
+fn request_failure(code: u32) -> KeychipError {
+    match code {
+        ioctl::READ_NVRAM | ioctl::WRITE_NVRAM | ioctl::SET_IV | ioctl::ENCRYPT | ioctl::DECRYPT => {
+            KeychipError::Failed
+        }
+        _ => KeychipError::RequestFailed,
+    }
+}
+
 /// The completion rules of `amyDongleDriverEnd` (5.3): what a finished request means for each IOCTL.
-fn complete(code: u32, result: Result<Vec<u8>, Failure>) -> Result<Vec<u8>, Fail> {
+fn complete(code: u32, result: Result<Reply, Failure>) -> Result<Vec<u8>, Fail> {
     match (code, result) {
         (ioctl::IS_AVAILABLE, Ok(_)) => Ok(vec![1]),
         (ioctl::IS_AVAILABLE, Err(Failure { last_error: last_error::NOT_READY })) => Ok(vec![0]),
@@ -753,7 +692,15 @@ fn complete(code: u32, result: Result<Vec<u8>, Failure>) -> Result<Vec<u8>, Fail
         | (ioctl::UPDATE_PLAYLIMIT | ioctl::UPDATE_NEARFULL, Err(Failure { last_error: last_error::BAD_SIGNATURE })) => {
             Err(Fail::Signature)
         }
-        (_, Ok(reply)) => Ok(reply),
+        (_, Ok(mut reply)) => {
+            if matches!(
+                code,
+                ioctl::GET_SIGNATURE_PUB_KEY | ioctl::GET_CA_CERTIFICATION | ioctl::GET_TRACE_DATA | ioctl::READ_NVRAM
+            ) {
+                reply.output.truncate(reply.transferred);
+            }
+            Ok(reply.output)
+        }
         (_, Err(_)) => Err(Fail::Failed),
     }
 }

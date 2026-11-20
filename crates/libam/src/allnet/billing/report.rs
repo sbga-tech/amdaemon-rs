@@ -11,6 +11,52 @@ use super::driver::Counters;
 use super::link::{Exchange, LinkError, ReportLink};
 use super::records::{Identity, Record, render};
 
+/// A live RTC read: UTC calendar, synchronization validity and server (not location) bias.
+#[derive(Debug, Clone, Copy)]
+pub struct ReportClock {
+    /// UTC trace/query timestamp.
+    pub stamp: super::records::Stamp,
+    /// The persisted RTC synchronization stamp is currently valid.
+    pub synced: bool,
+    /// Minutes west of UTC in RTC server notation.
+    pub server_bias: i32,
+}
+
+impl ReportClock {
+    /// Converts RTC server notation to UTC, retaining RTC conversion failures.
+    pub fn from_server(time: i64, synced: bool, server_bias: i32) -> Result<Self, crate::platform::rtc::RtcError> {
+        let server = crate::platform::rtc::RtcTime::from_time_t(time)?;
+        if !(2000..=2099).contains(&server.year) || !(-1080..=1080).contains(&server_bias) {
+            return Err(crate::platform::rtc::RtcError::InvalidArgument);
+        }
+        let utc = crate::platform::rtc::RtcTime::from_time_t(
+            time.checked_add(60 * i64::from(server_bias)).ok_or(crate::platform::rtc::RtcError::Failed)?,
+        )?;
+        Ok(Self {
+            stamp: super::records::Stamp {
+                year: utc.year,
+                month: utc.month,
+                day: utc.day,
+                hour: utc.hour,
+                minute: utc.minute,
+                second: utc.second,
+            },
+            synced,
+            server_bias,
+        })
+    }
+}
+
+/// Frame-side inputs reread for each batch and again on certificate-date failure.
+pub struct ReportState {
+    /// RTC callback result, converted to UTC for this batch.
+    pub clock: ReportClock,
+    /// Cached keychip term-valid/near-full bit; unavailable getters leave the original zero output.
+    pub term_valid: bool,
+    /// Initialized ALPB operating-mode flag (0x1409D8334), independent of first-report completion.
+    pub operating_mode: u32,
+}
+
 /// TCP port of the accounting server.
 pub const REPORT_PORT: u16 = 8443;
 /// Entries per request until the server says otherwise.
@@ -25,7 +71,7 @@ pub enum Role {
     Background,
 }
 
-/// What one report needs; a snapshot so the exchange can run on a worker thread.
+/// Immutable report data; clock-dependent fields are fetched from the frame for every batch.
 #[derive(Debug, Clone)]
 pub struct ReportJob {
     /// Foreground or background.
@@ -40,22 +86,14 @@ pub struct ReportJob {
     pub tenpo: Option<Ipv4Addr>,
     /// `Host:` and TLS name.
     pub host: String,
-    /// PEM trust anchor.
-    pub ca_pem: Vec<u8>,
+    /// Successfully staged CA bytes; `None` when reopening the trust file failed (TLS setup failure).
+    pub ca_pem: Option<Vec<u8>>,
     /// Keychip counters at the report start.
     pub counters: Counters,
     /// The trace log, oldest first, the `Auth start` message included.
     pub records: Vec<Record>,
     /// Entries per request.
     pub line_limit: usize,
-    /// Time-zone bias in minutes (Windows sign, JST -540).
-    pub bias_minutes: i32,
-    /// Server clock `YYYYMMDDhhmmss`.
-    pub date: String,
-    /// The server clock is synchronised.
-    pub date_synced: bool,
-    /// Operating mode 1 or 2.
-    pub operating_mode: u32,
     /// `memrepair=`.
     pub mem_repair: u32,
     /// The global `sn` counter at the start.
@@ -195,14 +233,14 @@ pub fn base_query(job: &ReportJob) -> String {
 }
 
 /// The query line of one request, CR LF terminated.
-pub fn query_line(job: &ReportJob, trace_left: usize, request_no: u32, crc_errors: u32) -> String {
-    let timezone = super::schedule::timezone_number(job.bias_minutes);
+pub fn query_line(job: &ReportJob, clock: ReportClock, trace_left: usize, request_no: u32, crc_errors: u32) -> String {
+    let timezone = super::schedule::timezone_number(clock.server_bias);
     let timezone = if timezone < 0 { format!("{timezone:04}") } else { format!("{timezone:03}") };
     format!(
         "{}&traceleft={trace_left}&requestno={request_no}&datesync={}&timezone={timezone}&date={}&crcerrcnt={crc_errors}&memrepair={}&playcnt={}&playlimit={}&nearfull={}\r\n",
         base_query(job),
-        u8::from(job.date_synced),
-        job.date,
+        u8::from(clock.synced),
+        clock.stamp.digits(),
         job.mem_repair,
         job.counters.play_count,
         job.counters.play_limit,
@@ -285,15 +323,20 @@ pub struct ReportOutcome {
     pub fix_interval: Option<u32>,
     /// `fixlogcnt=`.
     pub fix_log_count: Option<u32>,
-    /// A certificate date error while the clock is synced (`TermDateError`).
+    /// Native TermDateError latch: synced RTC, invalid dongle term and operating-mode flag 1.
     pub term_date_error: bool,
     /// The global `sn` counter after the report.
     pub serial: u32,
 }
 
-/// Runs one report: batches of `line_limit` entries, retries, result handling (`SendTraceData`, `RecvResult`,
-/// `Connect`, `Disconnect`). The caller applies the outcome.
-pub fn run_report(job: &ReportJob, link: &mut ReportLink) -> ReportOutcome {
+/// Runs batches on the network worker. `wait` hands result-3/server-closed-result-6 delays to the frame-driven
+/// reporter and returns false on cancellation; it must close the session before awaiting frame permission.
+pub fn run_report(
+    job: &ReportJob,
+    link: &mut ReportLink,
+    mut read_state: impl FnMut() -> Result<ReportState, i32>,
+    mut wait: impl FnMut(u32, &mut ReportLink) -> bool,
+) -> ReportOutcome {
     let prefix = if job.role == Role::Foreground || job.first_skipped { "Auth" } else { "Shime" };
     let crc_errors = u32::try_from(job.records.iter().filter(|record| record[0] == 0xFF).count()).unwrap_or(0);
     let mut outcome = ReportOutcome { result: -1, serial: job.serial, ..ReportOutcome::default() };
@@ -319,12 +362,29 @@ pub fn run_report(job: &ReportJob, link: &mut ReportLink) -> ReportOutcome {
             return outcome;
         }};
     }
+    macro_rules! server_wait {
+        ($seconds:expr) => {{
+            if !wait($seconds, link) {
+                outcome.status = -800;
+                outcome.serial = serial;
+                return outcome;
+            }
+        }};
+    }
 
     loop {
         let remaining = job.records.len() - sent;
         let batch = remaining.min(line_limit);
         let last = remaining <= line_limit;
-        let mut body = query_line(job, remaining.saturating_sub(line_limit), request_no, crc_errors);
+        let clock = match read_state() {
+            Ok(state) => state.clock,
+            Err(status) => {
+                outcome.status = status;
+                outcome.serial = serial;
+                return outcome;
+            }
+        };
+        let mut body = query_line(job, clock, remaining.saturating_sub(line_limit), request_no, crc_errors);
         for record in &job.records[sent..sent + batch] {
             if let Some(line) = render(record, serial) {
                 body.push_str(&line);
@@ -350,9 +410,17 @@ pub fn run_report(job: &ReportJob, link: &mut ReportLink) -> ReportOutcome {
                         return outcome;
                     }
                     LinkError::CertificateDate => {
-                        if !job.date_synced {
+                        let state = match read_state() {
+                            Ok(state) => state,
+                            Err(status) => {
+                                outcome.status = if status == -9 { -801 } else { status };
+                                outcome.serial = serial;
+                                return outcome;
+                            }
+                        };
+                        if !state.clock.synced {
                             finish!("error auth term".to_owned());
-                        } else if job.counters.billing_type == 0 && job.operating_mode == 1 {
+                        } else if !state.term_valid && state.operating_mode == 1 {
                             outcome.term_date_error = true;
                             finish!("error auth term".to_owned());
                         }
@@ -410,19 +478,21 @@ pub fn run_report(job: &ReportJob, link: &mut ReportLink) -> ReportOutcome {
                 }
                 if last || http.server_closes {
                     if last || delivery.result != 6 {
-                        if delivery.result == 0 {
-                            outcome.messages.push(format!("{prefix} OK"));
+                        if delivery.result == 0 && (job.role == Role::Foreground || job.first_skipped) {
+                            outcome.messages.push("Auth OK".to_owned());
                         }
                         outcome.status = 3;
                         outcome.serial = serial;
                         return outcome;
                     }
                     new_session = true;
+                    server_wait!(delivery.wait_s);
                 }
             }
             3 if resends < 3 => {
                 resends += 1;
                 restart!();
+                server_wait!(delivery.wait_s);
             }
             1 | 2 | 3 | 4 | 5 | 9 => {
                 let message: String =

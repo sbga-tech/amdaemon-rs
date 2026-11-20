@@ -3,9 +3,10 @@
 use crate::config::AmConfig;
 
 use super::*;
-use crate::mock::{SimBackend, SimClock};
+use crate::mock::SimBackend;
 use crate::module::EventQueue;
 use backend::Backend;
+use backend::mock::SimClock;
 
 struct Rig {
     backend: Backend,

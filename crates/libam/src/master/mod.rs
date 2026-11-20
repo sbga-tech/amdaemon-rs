@@ -9,7 +9,7 @@
 //! per initialised libam), which is the same lifetime: it is created at `initialize` and read at `finalize`.
 
 use crate::registry_keys::MASTER_KEY;
-use backend::{Backend, KeyMode, RegValue, Registry, RegistryError};
+use backend::{Backend, KeyMode, RegValue, Registry, RegistryError, RegistryOptions};
 
 /// Next-process mode values stored by `ProcessPort::set_next_process` (A.6).
 pub mod mode {
@@ -133,11 +133,17 @@ impl Master {
         self.attached && self.mode == mode::SEGA_BOOT_ERROR
     }
 
-    /// `AppLoaderCount` (`amMasterGetProcessCount`, B.4.3): the launcher's REG_DWORD, 0 when unreadable.
+    /// Boot/error-manager launch count: only this wrapper substitutes zero after a registry failure.
     pub fn app_loader_count(registry: &mut dyn Registry) -> u32 {
-        match registry.read(MASTER_KEY, KeyMode::CreateVolatile, "AppLoaderCount") {
-            Ok(RegValue::Dword(count)) => count,
-            _ => 0,
+        Self::try_app_loader_count(registry).unwrap_or(0)
+    }
+
+    /// Raw delivery release-check read: volatile-create KEY_READ|KEY_WRITE, retry5, REG_DWORD <=4 bytes.
+    pub fn try_app_loader_count(registry: &mut dyn Registry) -> Result<u32, backend::RegistryError> {
+        let options = RegistryOptions::read(MASTER_KEY, KeyMode::CreateVolatile, "AppLoaderCount");
+        match registry.query_raw(MASTER_KEY, options, "AppLoaderCount", Some(4), 4)?.decode()? {
+            RegValue::Dword(count) => Ok(count),
+            _ => Err(backend::RegistryError::WrongType),
         }
     }
 
@@ -249,8 +255,8 @@ fn is_item_text(text: &str) -> bool {
 }
 
 /// The encoded `SystemError` line (B.5) for a message record, or `None` when an item is rejected (-3 in the
-/// original). Strings are accounted as the packed `name\0value\0` buffer: each addition needs
-/// `used + len + 2 <= 255`.
+/// original). The packed `name\0value\0` offsets count UTF-16 units, including each NUL and reserved CRLF:
+/// `used + units + 2 <= 255`, regardless of UTF-8 storage length.
 fn encode_system_error(record: Option<(u32, &str)>) -> Option<String> {
     let mut items: Vec<(&str, String)> = Vec::new();
     match record {
@@ -270,7 +276,7 @@ fn encode_system_error(record: Option<(u32, &str)>) -> Option<String> {
         if !is_item_text(name) || !is_item_text(value) {
             return None;
         }
-        for string in [name.len(), value.len()] {
+        for string in [name.encode_utf16().count(), value.encode_utf16().count()] {
             if used + string + 2 > MAX_SYSTEM_ERROR_LINE {
                 return None;
             }

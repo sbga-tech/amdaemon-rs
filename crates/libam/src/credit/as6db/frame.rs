@@ -215,27 +215,43 @@ pub fn check_rx(buf: &mut [u8], addr: u8, expect_len: u8, key: RxKey, new_seed: 
     }
 }
 
-/// Feeds one received byte: validates, and on a rejection drops everything before the next sync byte and
-/// re-validates the remainder from the start (`0x1404040D0`).
-pub fn feed_rx(buf: &mut Vec<u8>, byte: u8, addr: u8, expect_len: u8, key: RxKey, new_seed: Option<u16>) -> RxVerdict {
+/// Validates the newest byte, resynchronising on rejection (`0x1404040D0`).
+///
+/// Replay after resynchronisation must reach the last byte: a complete prefix cannot hide an over-length
+/// continuation. CRC-valid prefixes still commit key state even if later replayed bytes reject the packet.
+pub fn feed_rx(
+    buf: &mut Vec<u8>,
+    byte: u8,
+    addr: u8,
+    expect_len: u8,
+    key: &mut RxKey,
+    new_seed: Option<u16>,
+) -> RxVerdict {
     buf.push(byte);
-    'resync: loop {
-        for end in 1..=buf.len() {
-            match check_rx(&mut buf[..end], addr, expect_len, key, new_seed) {
-                RxVerdict::Incomplete => {}
-                RxVerdict::Complete(commit) => return RxVerdict::Complete(commit),
-                RxVerdict::Reject => match buf.iter().skip(1).position(|&b| b == SYNC0) {
-                    Some(offset) => {
-                        buf.drain(..offset + 1);
-                        continue 'resync;
-                    }
-                    None => {
-                        buf.clear();
-                        return RxVerdict::Incomplete;
-                    }
-                },
+    let mut end = buf.len();
+    loop {
+        let verdict = check_rx(&mut buf[..end], addr, expect_len, *key, new_seed);
+        match verdict {
+            RxVerdict::Reject => match buf.iter().skip(1).position(|&b| b == SYNC0) {
+                Some(offset) => {
+                    buf.drain(..offset + 1);
+                    end = 1;
+                    continue;
+                }
+                None => {
+                    buf.clear();
+                    return RxVerdict::Incomplete;
+                }
+            },
+            RxVerdict::Complete(Some(commit)) => {
+                key.seed = commit.seed;
+                key.state = commit.state;
             }
+            _ => {}
         }
-        return RxVerdict::Incomplete;
+        if end == buf.len() {
+            return verdict;
+        }
+        end += 1;
     }
 }

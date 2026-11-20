@@ -44,9 +44,10 @@ fn with_trailing_backslash(mut path: String) -> String {
     path
 }
 
-/// `create(path)` (`0x140284FB0`, `MakeSureDirectoryPathExists`): every missing component is created. Returns 0
-/// when the directory exists afterwards, 1 on failure and 2 for an empty or over-long path.
-fn create_folder(paths: &dyn Fs, path: &str) -> u32 {
+/// `0x140284FB0`: shared storage/payment/APM directory preconditions, evaluated on cabinet spelling before
+/// mapping. Existing directories bypass CP932 conversion; missing ones must fit 260 bytes including NUL and
+/// a separator only when the original bounded append would add one. 0 success, 1 failure, 2 unusable path.
+pub(crate) fn create_folder(paths: &dyn Fs, path: &str) -> u32 {
     let units = path.encode_utf16().count();
     if units == 0 || units > PATH_CAPACITY - 1 {
         return 2;
@@ -55,9 +56,36 @@ fn create_folder(paths: &dyn Fs, path: &str) -> u32 {
     if host.is_dir() {
         return 0;
     }
+    let appended_separator = !path.ends_with('\\') && units + 1 < PATH_CAPACITY;
+    if cp932_bytes(path) + usize::from(appended_separator) + 1 > PATH_CAPACITY {
+        return 1;
+    }
     match std::fs::create_dir_all(&host) {
         Ok(()) if host.is_dir() => 0,
         _ => 1,
+    }
+}
+
+/// Count the maintained Shift-JIS/CP932 encoder's output, using Win32's default `?` for unmappable scalars
+/// rather than encoding_rs's HTML replacement. The caller needs only the capacity boundary, not an allocated
+/// narrow copy of the path.
+pub(crate) fn cp932_bytes(mut text: &str) -> usize {
+    use encoding_rs::{EncoderResult, SHIFT_JIS};
+    let mut encoder = SHIFT_JIS.new_encoder();
+    let mut buffer = [0; PATH_CAPACITY];
+    let mut total = 0;
+    loop {
+        let (result, read, written) = encoder.encode_from_utf8_without_replacement(text, &mut buffer, true);
+        total += written;
+        text = &text[read..];
+        match result {
+            EncoderResult::InputEmpty => return total,
+            EncoderResult::Unmappable(_) => total += 1,
+            EncoderResult::OutputFull => {}
+        }
+        if total > PATH_CAPACITY {
+            return total;
+        }
     }
 }
 

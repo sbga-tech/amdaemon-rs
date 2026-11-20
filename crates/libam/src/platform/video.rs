@@ -3,12 +3,15 @@
 //! the display setting through the vendor DLL named by the registry (`amPlatformSetDisplaySettings`).
 //!
 //! The descriptors are configuration echoes: nothing here enumerates monitors.
+//! The initialized vendor session spans status mapping and registry commit, so Exit observes the new setting.
 
 use crate::config::VideoConfig;
 use crate::platform::VideoResolution;
 
 use crate::module::{Cx, ErrorCell, Lifecycle, StateWord};
-use backend::{DisplayMode, DisplayRequest, KeyMode, RegValue, VideoError};
+use backend::{
+    DisplayMode, DisplayRequest, KeyMode, RegValue, RegistryAccess, RegistryGuard, RegistryOptions, VideoError,
+};
 
 /// The configuration is unusable (a zero resolution).
 pub const ERROR_BAD_RESOLUTION: u16 = 4104;
@@ -241,18 +244,29 @@ fn set_resolution(cx: &mut Cx<'_>, request: &DisplayRequest) -> i32 {
     }
 }
 
-/// `amyVideoSetResolution` core (`0x1402FA0F0`, 2.7): the DLL name from the registry, the DLL command, the
-/// saved setting; returns the amy status.
+/// `amyVideoSetResolution` (`0x1402FA0F0`, 2.7): initialize, command, map/save, then close the live session.
 fn apply(cx: &mut Cx<'_>, request: &DisplayRequest) -> u32 {
-    let Ok(RegValue::Text(library)) = cx.backend.registry.read(DRIVER_KEY, KeyMode::Open, "name") else {
+    let options =
+        RegistryOptions { mode: KeyMode::Open, access: RegistryAccess::Read, guard: RegistryGuard::Amy { retries: 5 } };
+    let Ok(library) = cx.backend.registry.read_text(DRIVER_KEY, options, "name", 16640) else {
         return status::NO_REGISTRY;
     };
-    let code = match cx.backend.video.apply(&library, request) {
-        Ok(code) => code,
+    let mut session = match cx.backend.video.begin(&library) {
+        Ok(session) => session,
         Err(VideoError::NotFound) => return status::NO_LIBRARY,
         Err(VideoError::Failed) => return status::FAILED,
     };
-    let outcome = match code {
+    let code = match session.command(request) {
+        Ok(code) => code,
+        Err(error) => {
+            session.close();
+            return match error {
+                VideoError::NotFound => status::NO_LIBRARY,
+                VideoError::Failed => status::FAILED,
+            };
+        }
+    };
+    let mut outcome = match code {
         0 => status::OK,
         1 => status::BAD_ARGUMENT,
         4 => status::NO_LIBRARY,
@@ -262,11 +276,12 @@ fn apply(cx: &mut Cx<'_>, request: &DisplayRequest) -> u32 {
         10 => status::EXTRA_OUTPUT_1,
         11 => status::EXTRA_OUTPUT_2,
         12 => status::EXTRA_OUTPUT_BOTH,
-        _ => return status::FAILED,
+        _ => status::FAILED,
     };
     if (code == 0 || (8..=12).contains(&code)) && !save_setting(cx, request) {
-        return status::FAILED;
+        outcome = status::FAILED;
     }
+    session.close();
     outcome
 }
 

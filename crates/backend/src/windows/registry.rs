@@ -1,38 +1,32 @@
-//! The Windows registry: `HKLM` values through `winreg` with the per-value named mutex.
+//! Windows HKLM values: `winreg` owns keys; thin `windows-sys` calls preserve the native query phases.
 //!
-//! `winreg` supports `REG_OPTION_VOLATILE` creation and raw typed values, and shares `windows-sys` 0.61 with this
-//! crate. It has no named-mutex support and `named-lock` prefixes `Global\` to every name, so the per-value mutex
-//! of `core.md` B.4.5 stays a thin `windows-sys` helper (the exact names matter: other processes lock the same
-//! values). [`WindowsRegistry`] is a `Send + Sync` unit struct, so every production user that needs the registry
-//! goes through it, from any thread.
-//!
-//! Registry access masks: the trait carries only the key mode, so the mask is derived from the operation. Reads
-//! use `KEY_READ` (0x20019) for both modes; the original opens its create-volatile keys with 0x2001F even to read
-//! them, which only differs when the key denies write access (the read then succeeds here, as it does for the
-//! `Static` key). Writes use `KEY_WRITE` (0x20006, the `sgworker` key) when the key must exist and
-//! `KEY_READ | KEY_WRITE` (0x2001F) when it is created.
+//! `winreg::get_raw_value` retries/resizes internally, so it cannot implement the independently guarded,
+//! caller-bounded metadata/data protocol. The exact amy mutex names and the untyped 12-byte ANSI cache also
+//! require direct calls; no generic lock crate preserves these object names.
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::ptr::null;
+use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+use windows_sys::Win32::Foundation::{GetLastError, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Registry::{RegQueryValueExA, RegQueryValueExW, RegSetValueExW};
+use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, Sleep, WaitForSingleObject};
 use winreg::RegKey;
-use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_OPTION_VOLATILE, RegType};
+use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_OPTION_VOLATILE};
 
-use crate::{KeyMode, RegValue, Registry, RegistryError};
+use crate::{
+    KeyMode, RawRegValue, RegValue, Registry, RegistryAccess, RegistryError, RegistryGuard, RegistryOptions,
+    RegistryValueGuard,
+};
 
-/// Total mutex attempts per value access (`core.md` B.4.5: retry count 5).
-const MUTEX_ATTEMPTS: u32 = 6;
-/// Longest mutex name in UTF-16 units; longer names lose their front (`core.md` B.4.5).
 const MUTEX_NAME_MAX: usize = 259;
+static OS_VERSION: Mutex<[u8; 12]> = Mutex::new([0; 12]);
 
-/// A NUL-terminated UTF-16 copy of `text` for the `W` APIs.
 fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
+    text.encode_utf16().chain([0]).collect()
 }
 
-/// The mutex name of one value: the key path without backslashes followed by the value name, case as given.
+/// The case-sensitive native name, with backslashes removed and excess prefix units discarded.
 fn mutex_name(key: &str, value: &str) -> Vec<u16> {
     let mut name: Vec<u16> =
         key.encode_utf16().filter(|&unit| unit != u16::from(b'\\')).chain(value.encode_utf16()).collect();
@@ -43,162 +37,203 @@ fn mutex_name(key: &str, value: &str) -> Vec<u16> {
     name
 }
 
-/// A held value mutex. Dropping it releases and closes the mutex whether or not it was acquired (the original
-/// calls `ReleaseMutex` + `CloseHandle` after every attempt).
-struct ValueMutex(OwnedHandle);
-
-impl ValueMutex {
-    /// One attempt: `CreateMutexW(NULL, FALSE, name)` and `WaitForSingleObject(h, 0)`. Only `WAIT_OBJECT_0` counts as
-    /// acquired; abandoned and timed-out waits do not.
-    fn try_acquire(name: &[u16]) -> Option<Self> {
-        debug_assert_eq!(name.last(), Some(&0));
-        // SAFETY: `name` is NUL-terminated and outlives the call; null security attributes select the defaults.
+impl RegistryValueGuard {
+    fn try_acquire(name: &[u16]) -> Result<Option<Self>, RegistryError> {
+        // SAFETY: the NUL-terminated name outlives the call; default security attributes are selected.
         let raw = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
         if raw.is_null() {
-            return None;
+            // SAFETY: called immediately after the failed Win32 call.
+            return Err(RegistryError::Failed(unsafe { GetLastError() }));
         }
-        // SAFETY: `CreateMutexW` returned a valid handle that nothing else owns.
-        let mutex = Self(unsafe { OwnedHandle::from_raw_handle(raw) });
-        // SAFETY: the handle in `mutex` is open for the duration of the call.
-        let wait = unsafe { WaitForSingleObject(mutex.0.as_raw_handle(), 0) };
-        (wait == WAIT_OBJECT_0).then_some(mutex)
+        // SAFETY: this is the sole owner of the valid CreateMutexW handle.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: the handle is open. Only WAIT_OBJECT_0 is success, not WAIT_ABANDONED.
+        let wait = unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) };
+        let mutex = Self { handle: Some(handle) };
+        Ok((wait == WAIT_OBJECT_0).then_some(mutex))
     }
 }
 
-impl Drop for ValueMutex {
+impl Drop for RegistryValueGuard {
     fn drop(&mut self) {
-        // SAFETY: the handle is still open (the `OwnedHandle` field is dropped after this body). Releasing a mutex
-        // this thread does not own fails harmlessly, as in the original.
-        unsafe { ReleaseMutex(self.0.as_raw_handle()) };
+        if let Some(handle) = &self.handle {
+            // SAFETY: OwnedHandle closes after this body. Release without ownership fails harmlessly.
+            unsafe { ReleaseMutex(handle.as_raw_handle()) };
+        }
     }
 }
 
-/// Runs `op` while holding the mutex of `key`/`value`; `Busy` when it stays taken for `attempts` attempts.
-fn with_value_mutex<T>(attempts: u32, key: &str, value: &str, op: impl FnOnce() -> T) -> Result<T, RegistryError> {
-    let name = mutex_name(key, value);
-    for _ in 0..attempts {
-        if let Some(_held) = ValueMutex::try_acquire(&name) {
-            return Ok(op());
+fn acquire_named_guard(guard: RegistryGuard, name: &[u16]) -> Result<RegistryValueGuard, RegistryError> {
+    let RegistryGuard::Amy { retries } = guard else { return Ok(RegistryValueGuard::default()) };
+    for _ in 0..=retries {
+        if let Some(held) = RegistryValueGuard::try_acquire(name)? {
+            return Ok(held);
         }
-        std::thread::yield_now();
+        if retries != 0 {
+            // SAFETY: Sleep(0) yields the remaining timeslice, as in the native retry loop.
+            unsafe { Sleep(0) };
+        }
     }
     Err(RegistryError::Busy)
 }
 
-fn registry_error(error: &std::io::Error) -> RegistryError {
-    match error.raw_os_error().map(i32::cast_unsigned) {
-        // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND.
-        Some(2 | 3) => RegistryError::NotFound,
-        Some(code) => RegistryError::Failed(code),
-        None => RegistryError::Failed(0),
+fn acquire_guard(guard: RegistryGuard, key: &str, value: &str) -> Result<RegistryValueGuard, RegistryError> {
+    let name = if guard == RegistryGuard::Direct { Vec::new() } else { mutex_name(key, value) };
+    acquire_named_guard(guard, &name)
+}
+
+fn guarded<T>(
+    guard: RegistryGuard,
+    key: &str,
+    value: &str,
+    op: impl FnOnce() -> Result<T, RegistryError>,
+) -> Result<T, RegistryError> {
+    let _held = acquire_guard(guard, key, value)?;
+    op()
+}
+
+fn status(code: u32) -> Result<(), RegistryError> {
+    match code {
+        0 => Ok(()),
+        2 | 3 => Err(RegistryError::NotFound),
+        234 => Err(RegistryError::TooLarge),
+        code => Err(RegistryError::Failed(code)),
     }
 }
 
-/// Opens or creates (volatile) `key` below `HKLM`.
-fn open_key(key: &str, mode: KeyMode, access: u32) -> Result<RegKey, RegistryError> {
+fn open_key(key: &str, mode: KeyMode, access: RegistryAccess) -> Result<RegKey, RegistryError> {
+    let access = match access {
+        RegistryAccess::Read => KEY_READ,
+        RegistryAccess::Write => KEY_WRITE,
+        RegistryAccess::ReadWrite => KEY_READ | KEY_WRITE,
+    };
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    match mode {
+    let result = match mode {
         KeyMode::Open => hklm.open_subkey_with_flags(key, access),
         KeyMode::CreateVolatile => {
             hklm.create_subkey_with_options_flags(key, REG_OPTION_VOLATILE, access).map(|(key, _)| key)
         }
-    }
-    .map_err(|error| registry_error(&error))
+    };
+    result.map_err(|error| match error.raw_os_error().map(i32::cast_unsigned) {
+        Some(2 | 3) => RegistryError::NotFound,
+        Some(code) => RegistryError::Failed(code),
+        None => RegistryError::Failed(0),
+    })
 }
 
-/// `HKLM` registry access with the per-value named mutex.
+/// Native registry; the OS-version byte cache outlives all instances and platform refreshes.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WindowsRegistry;
 
-const _: () = {
-    const fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<WindowsRegistry>();
-};
-
+#[cfg(feature = "keychip")]
 impl WindowsRegistry {
-    /// One read with `attempts` tries of the value mutex.
-    fn read_with(attempts: u32, key: &str, mode: KeyMode, name: &str) -> Result<RegValue, RegistryError> {
-        let handle = open_key(key, mode, KEY_READ)?;
-        let raw = with_value_mutex(attempts, key, name, || handle.get_raw_value(name))?
-            .map_err(|error| registry_error(&error))?;
-        decode_value(raw.vtype, &raw.bytes)
-    }
-
-    /// A read with a single try of the value mutex: the keychip store's `amyRegistry` reads have retry count 0
-    /// (`platform.md` B 5.4), so a busy mutex is reported at once and the caller retries on its next poll.
+    /// Keychip polling uses retry zero, separately for the metadata and data guards.
     pub(crate) fn read_once(key: &str, mode: KeyMode, name: &str) -> Result<RegValue, RegistryError> {
-        Self::read_with(1, key, mode, name)
+        Self.query_raw(
+            key,
+            RegistryOptions { mode, access: RegistryAccess::Read, guard: RegistryGuard::Amy { retries: 0 } },
+            name,
+            None,
+            usize::MAX,
+        )?
+        .decode()
     }
 }
 
 impl Registry for WindowsRegistry {
-    fn read(&mut self, key: &str, mode: KeyMode, name: &str) -> Result<RegValue, RegistryError> {
-        Self::read_with(MUTEX_ATTEMPTS, key, mode, name)
+    fn query_raw(
+        &mut self,
+        key: &str,
+        options: RegistryOptions,
+        name: &str,
+        expected_type: Option<u32>,
+        capacity_bytes: usize,
+    ) -> Result<RawRegValue, RegistryError> {
+        let handle = open_key(key, options.mode, options.access)?;
+        let name_wide = wide(name);
+        let lock_name = if options.guard == RegistryGuard::Direct { Vec::new() } else { mutex_name(key, name) };
+        let mut kind = 0;
+        let mut size = 0;
+        {
+            let _held = acquire_named_guard(options.guard, &lock_name)?;
+            // SAFETY: the key is open, name is terminated, and metadata outputs are valid.
+            status(unsafe {
+                RegQueryValueExW(handle.raw_handle(), name_wide.as_ptr(), null(), &mut kind, null_mut(), &mut size)
+            })?;
+        }
+        if expected_type.is_some_and(|expected| kind != expected) {
+            return Err(RegistryError::WrongType);
+        }
+        let capacity = match kind {
+            4 => capacity_bytes.min(4),
+            11 => capacity_bytes.min(8),
+            _ => capacity_bytes,
+        };
+        if size as usize > capacity {
+            return Err(RegistryError::TooLarge);
+        }
+        let data_capacity = if options.guard == RegistryGuard::Direct && capacity_bytes != usize::MAX {
+            u32::try_from(capacity_bytes).map_err(|_| RegistryError::TooLarge)?
+        } else {
+            size
+        };
+        let mut bytes = vec![0; data_capacity as usize];
+        size = data_capacity;
+        let mut data_kind = kind;
+        {
+            let _held = acquire_named_guard(options.guard, &lock_name)?;
+            // SAFETY: the initialized allocation has the native input/output bound. Direct reads use
+            // the caller's full capacity; amy data reads use the earlier metadata count and omit type.
+            let type_output = if options.guard == RegistryGuard::Direct { &mut data_kind } else { null_mut() };
+            status(unsafe {
+                RegQueryValueExW(
+                    handle.raw_handle(),
+                    name_wide.as_ptr(),
+                    null(),
+                    type_output,
+                    bytes.as_mut_ptr(),
+                    &mut size,
+                )
+            })?;
+        }
+        bytes.truncate(size as usize);
+        Ok(RawRegValue { kind, bytes })
+    }
+
+    fn os_version(&mut self) -> [u8; 12] {
+        let mut cache = OS_VERSION.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache[0] == 0
+            && let Ok(handle) = open_key(r"SYSTEM\SEGA\SYSTEMPROPERTY", KeyMode::Open, RegistryAccess::Read)
+        {
+            let mut kind = 0;
+            let mut size = 12;
+            // SAFETY: the fixed cache and outputs are valid; ANSI name is NUL-terminated. Both the
+            // returned type and status are intentionally ignored, as in the original direct query.
+            unsafe {
+                RegQueryValueExA(
+                    handle.raw_handle(),
+                    c"OSVersion".as_ptr().cast(),
+                    null(),
+                    &mut kind,
+                    cache.as_mut_ptr(),
+                    &mut size,
+                )
+            };
+        }
+        *cache
     }
 
     fn write(&mut self, key: &str, mode: KeyMode, name: &str, value: &RegValue) -> Result<(), RegistryError> {
-        let access = match mode {
-            KeyMode::Open => KEY_WRITE,
-            KeyMode::CreateVolatile => KEY_READ | KEY_WRITE,
-        };
+        let access = if mode == KeyMode::Open { RegistryAccess::Write } else { RegistryAccess::ReadWrite };
         let handle = open_key(key, mode, access)?;
-        let raw = encode_value(value);
-        with_value_mutex(MUTEX_ATTEMPTS, key, name, || handle.set_raw_value(name, &raw))?
-            .map_err(|error| registry_error(&error))
+        let name_wide = wide(name);
+        let raw = value.to_raw();
+        let size = u32::try_from(raw.bytes.len()).map_err(|_| RegistryError::TooLarge)?;
+        guarded(RegistryGuard::Amy { retries: 5 }, key, name, || {
+            // SAFETY: key, terminated name and the initialized payload remain valid throughout the call.
+            status(unsafe {
+                RegSetValueExW(handle.raw_handle(), name_wide.as_ptr(), 0, raw.kind, raw.bytes.as_ptr(), size)
+            })
+        })
     }
-}
-
-fn utf16_units(bytes: &[u8]) -> Vec<u16> {
-    bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect()
-}
-
-/// Little-endian integer of at most `N` bytes (the original accepts shorter data); `None` when longer.
-fn le_integer<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
-    let mut out = [0_u8; N];
-    out.get_mut(..bytes.len())?.copy_from_slice(bytes);
-    Some(out)
-}
-
-fn decode_value(vtype: RegType, bytes: &[u8]) -> Result<RegValue, RegistryError> {
-    match vtype {
-        RegType::REG_DWORD => le_integer::<4>(bytes).map(|b| RegValue::Dword(u32::from_le_bytes(b))),
-        RegType::REG_QWORD => le_integer::<8>(bytes).map(|b| RegValue::Qword(u64::from_le_bytes(b))),
-        RegType::REG_SZ => {
-            let units = utf16_units(bytes);
-            let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
-            Some(RegValue::Text(String::from_utf16_lossy(&units[..end])))
-        }
-        RegType::REG_BINARY => Some(RegValue::Binary(bytes.to_vec())),
-        RegType::REG_MULTI_SZ => {
-            let units = utf16_units(bytes);
-            let strings = units
-                .split(|&unit| unit == 0)
-                .take_while(|part| !part.is_empty())
-                .map(String::from_utf16_lossy)
-                .collect();
-            Some(RegValue::MultiText(strings))
-        }
-        _ => None,
-    }
-    .ok_or(RegistryError::WrongType)
-}
-
-fn encode_value(value: &RegValue) -> winreg::RegValue<'static> {
-    let (bytes, vtype) = match value {
-        RegValue::Dword(v) => (v.to_le_bytes().to_vec(), RegType::REG_DWORD),
-        RegValue::Qword(v) => (v.to_le_bytes().to_vec(), RegType::REG_QWORD),
-        // `REG_SZ` data includes its terminating NUL (`core.md` B.4.1: size `2 * (len + 1)`).
-        RegValue::Text(text) => (units_to_bytes(&wide(text)), RegType::REG_SZ),
-        RegValue::Binary(bytes) => (bytes.clone(), RegType::REG_BINARY),
-        RegValue::MultiText(strings) => {
-            let mut units: Vec<u16> = strings.iter().flat_map(|text| wide(text)).collect();
-            units.push(0);
-            (units_to_bytes(&units), RegType::REG_MULTI_SZ)
-        }
-    };
-    winreg::RegValue { bytes: bytes.into(), vtype }
-}
-
-fn units_to_bytes(units: &[u16]) -> Vec<u8> {
-    units.iter().flat_map(|unit| unit.to_le_bytes()).collect()
 }

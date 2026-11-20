@@ -38,11 +38,11 @@ use crate::config::AllnetAuthConfig;
 use crate::nvram::GameId;
 use crate::result::{AmError, AmResult};
 
-use crate::clock::Clock;
 use crate::module::{Cx, ErrorCell, Lifecycle, StateWord};
 use crate::network::netdeliver::DeliverAuthParam;
 use crate::network::{AmNetwork, NetworkProperty, PropertyBuffer};
 use crate::platform::keychip::Link;
+use backend::Clock;
 use netinfo::{NetClass, NetInfo};
 
 pub use billing::AccountingHandle;
@@ -82,6 +82,9 @@ pub struct Allnet {
     pub billing: billing::Billing,
     /// The Wi-Fi units.
     pub wifi: wifi::Wifi,
+    /// Optional root service-file inputs are reloaded at initialization and accepted restart boundaries.
+    test_overrides: TestOverrides,
+    reload_test_overrides: bool,
 }
 
 impl fmt::Debug for Allnet {
@@ -122,6 +125,7 @@ impl Allnet {
         self.app_status = 3;
         self.billing.initialize(cx);
         self.wifi.initialize(cx);
+        self.load_test_overrides(cx);
         self.arm();
     }
 
@@ -160,25 +164,54 @@ impl Allnet {
                 return;
             }
             if !self.context {
+                if let Err(code) = self.wifi.open(cx) {
+                    tracing::error!(code, "allnet: Wi-Fi context initialization failed");
+                    self.life.error.set(4105, 0);
+                    self.life.state = StateWord::FAILED;
+                    self.setup_done = true;
+                    return;
+                }
                 self.setup_done = true;
+                self.auth.set_keychip_network(net.keychip_address());
                 self.context = true;
                 self.started = true;
             }
             self.pumping = true;
         }
-        if let Some(code) = self.auth.update(cx, link, network_ready, self.identity.as_ref()) {
-            self.life.error.set(u16::try_from(code).unwrap_or(u16::MAX), 0);
+        if self.reload_test_overrides {
+            self.load_test_overrides(cx);
+        }
+        // The native root checks its fatal latch once, not between callbacks in the failing frame.
+        let vendor_running = self.auth.fatal_error() == 0;
+        if vendor_running {
+            self.auth.apply(&billing::BillingToAuth {
+                recovery_eligible: Some(self.billing.recovery_eligible()),
+                ..billing::BillingToAuth::default()
+            });
+            if let Some(code) = self.auth.update(cx, link, net, network_ready, self.identity.as_ref()) {
+                self.life.error.set(u16::try_from(code).unwrap_or(u16::MAX), 0);
+            }
+        }
+        if vendor_running {
+            let operating_mode = if self.billing.mode() == 3 { 2 } else { 1 };
+            self.billing.queue_auth_messages(self.auth.drain_billing_messages());
+            let mut auth_link = self.auth.link(operating_mode);
+            auth_link.continuous_seconds = self.auth.continuous_seconds(cx.clock);
+            auth_link.rtc_synced = self.auth.date_synced(cx.clock);
+            match self.auth.accounting_clock(cx.clock) {
+                Ok(clock) => auth_link.accounting_clock = Some(clock),
+                Err(error) => auth_link.accounting_clock_error = error,
+            }
+            let back = self.billing.update(cx, &auth_link, link, self.auth.dns_tickets_mut());
+            self.auth.apply(&back);
+            if self.context {
+                self.wifi.update(cx);
+            }
         }
         self.stages.observe(&self.auth);
-        let operating_mode = if self.billing.mode() == 3 { 2 } else { 1 };
-        let link = self.auth.link(operating_mode);
-        let back = self.billing.update(cx, &link);
-        self.auth.apply(&back);
-        self.wifi.update(cx);
         self.life.finish_setup();
         if self.auth_config.enable && self.life.state.is_done() {
-            let title_router = self.auth.allnet_type() == 2;
-            self.netinfo.step(net, cx.backend, title_router);
+            self.netinfo.step(&self.auth);
             // Slot 4 of the NetDeliver parameters (`allnetMgr[+1208] == 0`), written every frame the module runs.
             self.deliver_wan = self.auth.is_good();
             // `0x14028FAB0`: the download-order poll, after the authentication and the stage words.
@@ -213,6 +246,7 @@ impl Allnet {
             let accounting = self.billing.mode() != 0;
             let restarted = self.auth.restart(auth::Restart::Network { test_mode: !game_mode }, accounting);
             if restarted.is_ok() {
+                self.reload_test_overrides = true;
                 // `0x1403CD010`: the accounting library starts over with its context.
                 if accounting {
                     self.billing.restart();
@@ -240,10 +274,20 @@ impl Allnet {
             self.reset_info();
         }
         if self.context && self.auth.restart(auth::Restart::Recheck, self.billing.mode() != 0).is_ok() {
+            self.reload_test_overrides = true;
             self.life.error.clear();
             self.reset_info();
             self.started = true;
         }
+    }
+
+    /// The native root clears prior inputs before each reload. Missing/unreadable files are optional,
+    /// not errors, and all file access goes through the cabinet's mapped filesystem boundary.
+    fn load_test_overrides(&mut self, cx: &Cx<'_>) {
+        self.test_overrides = TestOverrides::load(cx.backend.fs.as_ref());
+        self.reload_test_overrides = false;
+        self.billing.set_test_overrides(self.test_overrides.error, self.test_overrides.offline);
+        self.auth.set_test_error(self.test_overrides.error);
     }
 
     /// `state := 1` when `auth.enable`, else `3` (`0x14023C230`, `0x14023C620`).
@@ -270,6 +314,7 @@ impl Allnet {
     fn set_app_status(&mut self, status: u32) {
         self.app_status = status;
         self.billing.set_app_status(status);
+        self.auth.set_app_status(status);
     }
 
     /// The network test's view of the stage words (`ALLNET+1512`, network.md T.11.2): the IP, gateway and DNS-LAN
@@ -309,8 +354,7 @@ impl Allnet {
     pub fn refresh_idle(&mut self, idle: bool) {
         self.idle = idle;
         if self.auth_config.enable {
-            self.app_status = 4 - u32::from(idle);
-            self.billing.set_app_status(self.app_status);
+            self.set_app_status(4 - u32::from(idle));
         }
     }
 
@@ -397,9 +441,12 @@ impl Allnet {
         self.apm_version.as_deref()
     }
 
-    /// `cancel-credit` (`0x14023CD00`): `alwCancelPlay`; a failure is only logged by the original.
+    /// `cancel-credit` (`0x14023CD00`): skip an empty facade table; clear all slots only after successful
+    /// `alwCancelPlay`. A failure is ignored by the handover but must preserve the facade handles.
     pub fn cancel_credit(&mut self) {
-        let _ = self.billing.cancel_play();
+        if self.billing.has_credit_slots() && self.billing.cancel_play().is_ok() {
+            self.billing.clear_slots();
+        }
     }
 
     /// The auth result is good (network.md L.14).
@@ -486,6 +533,11 @@ impl Allnet {
         self.auth.server_time_synced(clock)
     }
 
+    /// RTC server calendar and location bias, independent of the cabinet-local report clock.
+    pub fn delivery_clock(&self, clock: &dyn Clock) -> Option<(i64, i32)> {
+        self.auth.delivery_clock(clock)
+    }
+
     /// `am::allnet::NetDeliverParam` (network.md D.5): the eight slots NetDeliver reads in non-local mode.
     pub fn deliver_auth_param(&self) -> DeliverAuthParam {
         let auth = &self.auth;
@@ -494,7 +546,7 @@ impl Allnet {
             String::from_utf8_lossy(&text[..end]).into_owned()
         });
         // Slot 8: the download-order key, once the context runs.
-        let uri = self.dl.key().map(str::to_owned);
+        let uri = self.dl.key().map(<[u8]>::to_vec);
         DeliverAuthParam {
             // Slot 1: `auth+36`, the "generation became 3" flag.
             auth_restarted: auth.restarted(),
@@ -510,5 +562,46 @@ impl Allnet {
             auth_data: text,
             uri,
         }
+    }
+}
+
+/// `alwInitializeTestError` is a cabinet-specific service input, not a general configuration parser:
+/// it searches each bounded `fgets` chunk for substrings and accepts a decimal prefix after `error=`.
+#[derive(Debug, Default)]
+struct TestOverrides {
+    error: u32,
+    offline: bool,
+}
+
+impl TestOverrides {
+    fn load(fs: &dyn backend::Fs) -> Self {
+        let mut result = Self::default();
+        let Ok(bytes) = fs.read(&fs.map(r"d:\alw_test.txt")) else { return result };
+        for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+            // Text-mode fopen translates CRLF before fgets counts its 1023-byte payload.
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            for chunk in line.chunks(1023) {
+                if let Some(at) = chunk.windows(6).position(|part| part == b"error=") {
+                    let value = &chunk[at + 6..];
+                    let start = value.iter().position(|byte| !byte.is_ascii_whitespace()).unwrap_or(value.len());
+                    let value = &value[start..];
+                    let sign = usize::from(matches!(value.first(), Some(b'+' | b'-')));
+                    let digits = value[sign..].iter().take_while(|byte| byte.is_ascii_digit()).count();
+                    if digits != 0 {
+                        let text = std::str::from_utf8(&value[..sign + digits]).unwrap_or_default();
+                        if let Ok(value) = text.parse::<i32>() {
+                            result.error = value as u32;
+                        }
+                    }
+                }
+                if let Some(at) = chunk.windows(7).position(|part| part == b"status=")
+                    && &chunk[at + 7..] == b"ALWE_STATUS_ACCOUNTING_AR_WAIT_OFFLINE"
+                {
+                    result.offline = true;
+                }
+            }
+        }
+        result
     }
 }

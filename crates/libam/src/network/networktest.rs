@@ -347,7 +347,7 @@ impl NetworkTest {
 
     /// `0x140248300`, last of the module updates.
     pub fn update(&mut self, cx: &mut Cx<'_>, game_mode: bool, modules_ready: bool, net: &Network, peers: &PeerView) {
-        self.now = tm_from_date_time(cx.clock.local_now());
+        self.now = tm_from_date_time(crate::time::DateTime::from(cx.clock.local_now()));
         let error = self.manager_error(net, peers);
         if !error.is_empty() && self.state == 2 {
             self.abort(error);

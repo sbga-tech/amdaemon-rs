@@ -12,5 +12,15 @@ publish = false
 [workspace.dependencies]
 libam = { path = "crates/libam" }
 backend = { path = "crates/backend" }
+amdaemon-server = { path = "crates/amdaemon-server" }
+amdaemon-bin = { path = "crates/amdaemon-bin" }
+amdaemon-proto = { path = "crates/amdaemon-proto" }
+amdaemon-client = { path = "crates/amdaemon-client" }
 # Diagnostics of libam and the daemon; the daemon binary installs the subscriber.
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+# ALL.Net TLS, X.509, OCSP and CMS: the original statically links OpenSSL (1.0.2h) and calls it directly, so the
+# recreation uses OpenSSL too, built from source (`vendored`) on every target. The Windows target is cross-checked
+# from macOS as x86_64-pc-windows-gnu (mingw-w64), which can build the vendored library.
+openssl = { version = "0.10", features = ["vendored"] }
+# Feature unification enables the original legacy protocol/cipher families in openssl-sys's source build.
+openssl-src = { version = "300", features = ["camellia", "seed", "idea", "weak-crypto", "ssl3", "legacy"] }

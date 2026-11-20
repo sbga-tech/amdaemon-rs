@@ -403,7 +403,7 @@ impl AimeLib {
 
     /// `startNFCFirmUpdater` (`list`: `\n`-separated paths, `None` = the three default `./firm/` files) or, with
     /// `led`, `startLedFirmUpdater` (`list` = the one path, default `./firm/837_15084_1_01.hex`). The files are read
-    /// through `paths`. Result 8 (refused) is `Err(StartError::Refused)`.
+    /// through `paths` open operations, including EWF interception. Result 8 (refused) is `Err(StartError::Refused)`.
     pub fn start_firmware(&mut self, paths: &dyn Fs, list: Option<&str>, force: bool, led: bool) -> StartResult {
         self.gate()?;
         if self.terminating {
@@ -412,7 +412,7 @@ impl AimeLib {
         let Some(reader) = self.reader.as_mut() else {
             return Err(StartError::Refused);
         };
-        let read = |path: &str| std::fs::read(paths.map(path)).ok();
+        let read = |path: &str| paths.read(&paths.map(path)).ok();
         if led {
             let path = list.unwrap_or(DEFAULT_LED_FIRMWARE);
             let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -430,15 +430,21 @@ impl AimeLib {
             None => DEFAULT_NFC_FIRMWARE.iter().map(|path| (*path).to_owned()).collect(),
         };
         for path in &owned {
-            let Some(bytes) = read(path) else { continue };
-            if path.ends_with(".hex") {
-                files.hex = Some(bytes);
+            let slot = if path.ends_with(".hex") {
+                0
             } else if path.contains("15396") {
-                files.bin_gen3 = Some(bytes);
+                2
             } else if path.contains("15286") || files.bin_gen2.is_none() {
-                files.bin_gen2 = Some(bytes);
+                1
             } else {
-                files.bin_gen3 = Some(bytes);
+                2
+            };
+            files.names[slot] = path.clone();
+            let Some(bytes) = read(path) else { continue };
+            match slot {
+                0 => files.hex = Some(bytes),
+                1 => files.bin_gen2 = Some(bytes),
+                _ => files.bin_gen3 = Some(bytes),
             }
         }
         reader.load_firmware(&files, force).map_err(|_| StartError::Refused)?;

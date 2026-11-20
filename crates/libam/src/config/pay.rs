@@ -4,10 +4,10 @@
 //! All four are enabled when their object exists without `enable`; `enable: false` stops the reading of every
 //! other key. Path strings are stored as the validators leave them: `/` turned into `\`, `resource_path` joined to
 //! the executable directory when it is relative. Lengths are counted in UTF-16 units, the unit of the original's
-//! fixed `wchar_t` buffers.
+//! fixed `wchar_t` buffers; after full-length validation those buffers store only the prefix before NUL.
 
 use super::json::{Json, Map};
-use super::reader::{Arr, Obj, Res, bad_value, utf16_len};
+use super::reader::{Arr, Obj, Res, bad_value, c_text, utf16_len};
 
 const TOO_LARGE: &str = "too large length.";
 
@@ -33,7 +33,7 @@ fn relative_path(object: &Obj<'_>, key: &str, limit: usize) -> Res<Option<String
     if is_absolute(&path) {
         return Err(object.bad(key, "path is absolute.", &Json::String(text.to_owned())));
     }
-    Ok(Some(path))
+    Ok(Some(c_text(&path).to_owned()))
 }
 
 /// `resource_path` of `aimepay` and `emoney`: a non-empty relative value is prefixed with `exe_dir`.
@@ -49,7 +49,7 @@ fn resource_path(object: &Obj<'_>, exe_dir: &str) -> Res<Option<String>> {
     if utf16_len(&path) >= 201 {
         return Err(object.bad("resource_path", TOO_LARGE, &Json::String(text.to_owned())));
     }
-    Ok(Some(path))
+    Ok(Some(c_text(&path).to_owned()))
 }
 
 /// `display_port`: `0..=256`.
@@ -142,7 +142,7 @@ impl Aime {
                 if utf16_len(&path) >= 261 {
                     return Err(element_error(&paths, i, TOO_LARGE, text));
                 }
-                out.firmware_path.push(path);
+                out.firmware_path.push(c_text(&path).to_owned());
             }
         }
         out.high_baudrate = section.bool("high_baudrate")?.unwrap_or(false);
@@ -194,7 +194,7 @@ impl AimePay {
                 if utf16_len(text) >= 14 {
                     return Err(element_error(&ids, i, TOO_LARGE, text));
                 }
-                out.coin_item_id.push(text.to_owned());
+                out.coin_item_id.push(c_text(text).to_owned());
             }
         }
         Ok(out)

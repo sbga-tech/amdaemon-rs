@@ -5,7 +5,7 @@
 use crate::config::CreditAs6db;
 
 use super::driver::{Driver, Faults};
-use crate::clock::Clock;
+use backend::Clock;
 use backend::SerialPorts;
 
 /// Credit error: the selector and the I/O board disagree, or the selector does not answer.

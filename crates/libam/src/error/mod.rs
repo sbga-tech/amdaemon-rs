@@ -19,7 +19,7 @@ use crate::interface::LibamEvent;
 use crate::master::Master;
 use crate::module::{Cx, ErrorCell, Lifecycle, StateWord};
 use crate::nvram::{GameId, NvramContext, RecordStatus};
-use crate::time::Tm;
+use crate::time::{DateTime, Tm};
 use crate::util::{tm_from_date_time, wide_to_string};
 use log::{AppLog, ErrorLog, from_filetime, to_filetime};
 use resource::{Filters, ResourceSet};
@@ -120,10 +120,11 @@ impl ErrorManager {
     }
 
     /// `0x140232BF0`, run by `CheckingCabinetTypeState::enter`: attaches the master handle (A.5), state 1,
-    /// stage 0, current item empty.
-    pub fn enter(&mut self, master: &mut Master) {
+    /// stage 0, current item empty but stamped with `local_now`, which the first listener notification (init
+    /// stage 4) publishes as the time of the empty item.
+    pub fn enter(&mut self, master: &mut Master, local_now: DateTime) {
         master.attach();
-        self.current = FatalError::default();
+        self.current = FatalError { time: tm_from_date_time(local_now), ..FatalError::default() };
         master.copy_fatal_error(0, "");
         self.life.state = StateWord::INITIALIZED;
         self.stage = 0;
@@ -169,7 +170,7 @@ impl ErrorManager {
         match self.stage {
             0 => {
                 if std::mem::take(&mut self.resource_failed) {
-                    let time = tm_from_date_time(cx.clock.local_now());
+                    let time = tm_from_date_time(DateTime::from(cx.clock.local_now()));
                     self.raise(cx, master, ERROR_BAD_CONFIG, 0, time);
                 }
                 if master.is_attached() {
@@ -507,7 +508,7 @@ impl ErrorManager {
         {
             self.latch(status);
         }
-        let time = tm_from_date_time(cx.clock.local_now());
+        let time = tm_from_date_time(DateTime::from(cx.clock.local_now()));
         self.current = FatalError { time, ..FatalError::default() };
         master.copy_fatal_error(0, "");
         self.notify(cx, master);

@@ -1,9 +1,11 @@
 //! The accounting report's HTTPS link over the backend's TLS client (`allnet.md` part 10, "HTTPS utility").
+//! Trust (-6) and certificate dates (-7) are definitive X.509 results, not handshake/setup/name (-12)
+//! failures. CA acquisition failures belong to the keychip path before an exchange is constructed.
 
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use backend::tls::{AllnetTls, TlsError};
+use backend::tls::{AllnetTls, TlsError, TlsOptions, TlsTrust};
 
 /// Connect and every send/receive wait (`0x1403FE050`).
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -18,10 +20,10 @@ pub struct Exchange {
     pub address: Ipv4Addr,
     /// TCP port; 8443 for the accounting server.
     pub port: u16,
-    /// `Host:` header and TLS server name (property `accounting-report.host`).
+    /// Host header and optional original CN pattern (not a SAN/SNI hostname).
     pub host: String,
-    /// The PEM trust anchor (`cacert.pem`, the keychip's own CA certificate).
-    pub ca_pem: Vec<u8>,
+    /// Reopened `cacert.pem` trust bytes; unavailable staging is a TLS setup failure, never an in-memory fallback.
+    pub ca_pem: Option<Vec<u8>>,
     /// Open a new session first (the previous one was closed or never existed).
     pub new_session: bool,
     /// The complete HTTP request, head and body.
@@ -35,7 +37,7 @@ pub enum LinkError {
     ConnectTimeout,
     /// The TCP connection was refused or broke while connecting.
     ConnectFailed,
-    /// The TLS handshake failed.
+    /// TLS setup/CA-file decoding, handshake or common-name failure; retryable rather than trust/date rejection.
     Tls,
     /// The server certificate does not verify against `cacert.pem` (X509 error other than a date error).
     CertificateRejected,
@@ -65,12 +67,23 @@ impl ReportLink {
         Self { session }
     }
 
+    /// Close before entering the frame-driven server wait; reopening is forbidden until the RTC timer expires.
+    pub fn close(&mut self) {
+        self.session.close();
+    }
+
     /// Performs one exchange and returns the raw HTTP response.
     pub fn exchange(&mut self, exchange: &Exchange) -> Result<Vec<u8>, LinkError> {
         if exchange.new_session {
             self.session.close();
+            let ca_pem = exchange.ca_pem.as_deref().ok_or(LinkError::Tls)?;
             self.session
-                .connect(exchange.address, exchange.port, &exchange.host, &exchange.ca_pem, TIMEOUT)
+                .connect(
+                    exchange.address,
+                    exchange.port,
+                    TlsOptions { server_name: &exchange.host, trust: TlsTrust::Pem(ca_pem), ocsp: false },
+                    TIMEOUT,
+                )
                 .map_err(map)?;
         }
         self.session.write(&exchange.request).map_err(map)?;
@@ -93,7 +106,7 @@ fn map(error: TlsError) -> LinkError {
     match error {
         TlsError::ConnectTimeout => LinkError::ConnectTimeout,
         TlsError::ConnectFailed => LinkError::ConnectFailed,
-        TlsError::Handshake => LinkError::Tls,
+        TlsError::Handshake | TlsError::Setup => LinkError::Tls,
         TlsError::CertificateRejected => LinkError::CertificateRejected,
         TlsError::CertificateDate => LinkError::CertificateDate,
         TlsError::Timeout => LinkError::Timeout,

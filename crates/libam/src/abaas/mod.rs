@@ -1,6 +1,6 @@
 //! The ABaaS log manager (`am::abaas::LogManager`, `spec/libam/storage.md` part 6): log roots, the set-up state
 //! machine, the operate step and the error-message path. The libabaas protocol (scheduler, sequencers, request
-//! cipher) lives in `engine.rs`; it talks to the server through `cx.backend.http`.
+//! cipher) lives in `engine.rs`; it starts/polls HTTP through `cx.backend.abaas_http` without waiting for network IO.
 //!
 //! # Cross-module methods
 //!
@@ -28,8 +28,8 @@ use crate::config::AbaasLogConfig;
 use crate::nvram::GameId;
 
 use self::engine::{Engine, Env, MAX_MESSAGE, SysConfig};
-use crate::clock::Clock;
 use crate::module::{Cx, ErrorCell, Lifecycle, StateWord};
+use backend::Clock;
 use backend::Fs;
 
 pub use port::{LogHandle, LogPort};
@@ -286,7 +286,7 @@ impl Abaas {
         }
         for _ in 0..UPDATES_PER_FRAME {
             let backend = &mut *cx.backend;
-            let mut env = Env { clock: cx.clock, http: backend.http.as_mut(), paths: backend.fs.as_ref() };
+            let mut env = Env { clock: cx.clock, http: backend.abaas_http.as_mut(), paths: backend.fs.as_ref() };
             self.engine.update(&mut env);
         }
         let ready = self.ready();

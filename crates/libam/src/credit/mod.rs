@@ -255,18 +255,6 @@ fn runtime_rule(rule: &Rule) -> CreditRule {
     }
 }
 
-/// The runtime rule block before the library has been started.
-const NO_RULE: CreditRule = CreditRule {
-    chute_share_type: 0,
-    service_share_type: 0,
-    operation: 0,
-    coin_chute_multiplier: [0; 2],
-    coin_to_credit: 0,
-    bonus_adder: 0,
-    game_cost: [0; 8],
-    coin_amount: 0,
-};
-
 /// `am::credit::Manager` (`ctx+129336`).
 #[derive(Debug)]
 pub struct Credit {
@@ -304,6 +292,7 @@ impl Default for Credit {
 
 impl Credit {
     /// The constructed manager.
+    /// The runtime rule initially exposes the library defaults (`credit.md` 2.2), before any records load.
     pub fn new() -> Self {
         Self {
             life: Lifecycle::default(),
@@ -314,7 +303,7 @@ impl Credit {
             records: Records::default(),
             library: None,
             mapped: Vec::new(),
-            rule: NO_RULE,
+            rule: runtime_rule(&Rule::DEFAULT),
             boxes: [PlayerCredit { credit: 0, remain: 0 }; COIN_BOXES],
             coins: [0; 8],
             totals: BookkeepingTotals::default(),
@@ -348,7 +337,7 @@ impl Credit {
         self.records.forget();
         self.library = None;
         self.mapped.clear();
-        self.rule = NO_RULE;
+        self.rule = runtime_rule(&Rule::DEFAULT);
         self.boxes = [PlayerCredit { credit: 0, remain: 0 }; COIN_BOXES];
         self.coins = [0; 8];
         self.totals = BookkeepingTotals::default();
@@ -728,6 +717,21 @@ impl Credit {
     /// The runtime rule block (`Credit+0x5B0`).
     pub fn rule_block(&self) -> &CreditRule {
         &self.rule
+    }
+
+    /// Fifteen validated amCredit rule bytes forwarded to the accounting initialization block.
+    /// The report uses the packed library form, including configured/NVRAM values, not runtime enums.
+    pub fn accounting_configuration(&self) -> Option<[u8; 15]> {
+        let rule = self.library.as_ref()?.rule();
+        let mut config = [0; 15];
+        config[0] = rule.chute_share;
+        config[1] = rule.service_share;
+        config[2] = rule.freeplay;
+        config[3..5].copy_from_slice(&rule.mult);
+        config[5] = rule.bonus_adder;
+        config[6] = rule.coin_to_credit;
+        config[7..15].copy_from_slice(&rule.cost);
+        Some(config)
     }
 
     /// `sequence.credit_rule` (the rule block's `operation`).

@@ -5,15 +5,15 @@
 //! `-6` corrupt, `-9` registry, `-14` too many records.
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use aes::Aes128;
-use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::NoPadding};
+use aes::cipher::{KeyIvInit, block_padding::NoPadding};
 
+use crate::network::deliver_icf::Icf;
 use crate::registry_keys::MOUNT_KEY;
-use backend::{Backend, Fs, KeyMode, RegValue};
-
-type Decryptor = cbc::Decryptor<Aes128>;
+use backend::fs::{FileAccess, FileDisposition, FileOpen, ShareMode};
+use backend::{Backend, Fs, KeyMode, RegistryOptions};
 
 const X: [u8; 32] = [
     0xf1, 0xdb, 0x35, 0x9d, 0x7a, 0x6e, 0x69, 0x5a, 0x52, 0x67, 0x6c, 0x3a, 0x07, 0x79, 0xba, 0x23, 0xe1, 0xca, 0x55,
@@ -30,8 +30,6 @@ const Z: [u8; 32] = [
 
 /// Records a catalogue read accepts (`amAppImageInit` passes capacity 511).
 const PROVIDER_CAPACITY: usize = 511;
-/// Records of one ICF (the node pool of the original).
-const MAX_RECORDS: u32 = 512;
 const BLOCK: usize = 64;
 
 /// AES key of the ICF (`0x140307D80`).
@@ -156,90 +154,107 @@ pub fn init(backend: &mut Backend) -> Result<Entries, i32> {
     Ok(entries)
 }
 
-/// The provider `0x1402F3FF0` + `amsIcfBackupLoad` in read-only mode: the 64-byte records in file order.
-fn load_records(backend: &mut Backend) -> Result<Vec<[u8; BLOCK]>, i32> {
+/// The selected normal or installer-backup triple (`useB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IcfSet {
+    /// ICF1, ICF2 and APPDATA ICF3.
+    Normal,
+    /// ICFB1, ICFB2 and APPDATA ICFB3.
+    Backup,
+}
+
+/// Access requested by the original loader; callers handle +1 busy differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadMode {
+    /// Catalogue provider and LAN beacon (mode 2).
+    ReadOnly,
+    /// Delivery initialization and commit preparation (mode 1).
+    ReadWrite,
+}
+
+/// Resolves the selected triple by pure concatenation, through the active VFS.
+pub fn paths(backend: &mut Backend, set: IcfSet) -> Result<[PathBuf; 3], i32> {
     let amfs = mount_value(backend, "AMFS")?;
     let appdata = mount_value(backend, "APPDATA")?;
-    let paths = [
-        backend.fs.map(&format!("{amfs}ICF1")),
-        backend.fs.map(&format!("{amfs}ICF2")),
-        backend.fs.map(&format!("{appdata}ICF3")),
-    ];
-    let have_third = paths[2].exists();
-    let mut result = load(backend.fs.as_ref(), &paths[0]);
+    let prefix = if set == IcfSet::Backup { "ICFB" } else { "ICF" };
+    Ok([
+        backend.fs.map(&format!("{amfs}{prefix}1")),
+        backend.fs.map(&format!("{amfs}{prefix}2")),
+        backend.fs.map(&format!("{appdata}{prefix}3")),
+    ])
+}
+
+/// Shared recovery loader. Only -5/-6 recover; +1 is returned untouched, never converted to an empty catalogue.
+pub fn load_triple(backend: &mut Backend, mode: LoadMode, set: IcfSet) -> Result<Icf, i32> {
+    let paths = paths(backend, set)?;
+    recover(backend.fs.as_ref(), &paths, mode)
+}
+
+/// Recovers a resolved triple in the original copy order, including the read-only APPDATA refresh.
+pub fn recover(fs: &dyn Fs, paths: &[PathBuf; 3], mode: LoadMode) -> Result<Icf, i32> {
+    let have_third = fs.metadata(&paths[2]).is_ok();
+    let mut result = load_file(fs, &paths[0], mode);
     if result.is_ok() && have_third {
-        let _ = std::fs::copy(&paths[0], &paths[2]);
+        let _ = fs.copy(&paths[0], &paths[2]);
     }
     if matches!(result, Err(-5 | -6)) {
-        let _ = std::fs::copy(&paths[1], &paths[0]);
-        result = load(backend.fs.as_ref(), &paths[0]);
+        let _ = fs.copy(&paths[1], &paths[0]);
+        result = load_file(fs, &paths[0], mode);
         if result.is_ok() && have_third {
-            let _ = std::fs::copy(&paths[0], &paths[2]);
+            let _ = fs.copy(&paths[0], &paths[2]);
         }
     }
     if matches!(result, Err(-5 | -6)) {
-        let _ = std::fs::copy(&paths[2], &paths[0]);
-        let _ = std::fs::copy(&paths[2], &paths[1]);
-        result = load(backend.fs.as_ref(), &paths[0]);
+        let _ = fs.copy(&paths[2], &paths[0]);
+        let _ = fs.copy(&paths[2], &paths[1]);
+        result = load_file(fs, &paths[0], mode);
     }
-    let records = result?;
-    if records.len() > PROVIDER_CAPACITY {
+    result
+}
+
+/// The appimage provider has a smaller output capacity than the ICF pool.
+fn load_records(backend: &mut Backend) -> Result<Vec<[u8; BLOCK]>, i32> {
+    let icf = load_triple(backend, LoadMode::ReadOnly, IcfSet::Normal)?;
+    if icf.records.len() > PROVIDER_CAPACITY {
         return Err(-14);
     }
-    Ok(records)
+    Ok(icf.records.into_iter().map(|record| record.0).collect())
 }
 
-/// `0x1402E3DA0` / `0x1402E3F10`: a `REG_SZ` of at most 15 characters.
+/// Raw 32-byte amy mount string bound is checked before normalization; AMFS uses retry 100, APPDATA retry 5.
 fn mount_value(backend: &mut Backend, name: &str) -> Result<String, i32> {
-    match backend.registry.read(MOUNT_KEY, KeyMode::CreateVolatile, name) {
-        Ok(RegValue::Text(text)) if text.encode_utf16().count() <= 15 => Ok(text),
-        _ => Err(-9),
-    }
+    backend
+        .registry
+        .read_text(MOUNT_KEY, RegistryOptions::read(MOUNT_KEY, KeyMode::CreateVolatile, name), name, 32)
+        .map_err(|_| -9)
 }
 
-/// `amsIcfLoad` (`0x140309C40`) of one file: open exclusively, decrypt the single CBC stream, check the size,
-/// the count, both CRCs.
-fn load(fs: &dyn Fs, path: &Path) -> Result<Vec<[u8; BLOCK]>, i32> {
-    let mut file = fs.open_exclusive(path).map_err(|error| match error.raw_os_error() {
+/// `amsIcfLoad` (`0x140309C40`): opens in the requested access mode without sharing, preserving raw error 2
+/// (absent file, -5) versus 3 (absent parent, generic -1); only an absent leaf can become an empty successful
+/// catalogue. Then validates only the declared complete records.
+pub fn load_file(fs: &dyn Fs, path: &Path, mode: LoadMode) -> Result<Icf, i32> {
+    let opened = fs.open(
+        path,
+        FileOpen {
+            access: if mode == LoadMode::ReadWrite { FileAccess::ReadWrite } else { FileAccess::Read },
+            share: ShareMode::NONE,
+            disposition: FileDisposition::OpenExisting,
+            write_through: false,
+        },
+    );
+    let mut file = opened.map_err(|error| match error.raw_os_error() {
         Some(32) => 1,
-        _ if error.kind() == std::io::ErrorKind::NotFound => -5,
+        Some(2) => -5,
         _ => -1,
     })?;
     let mut data = Vec::new();
     file.read_to_end(&mut data).map_err(|_| -1)?;
-    parse(data)
+    Icf::decode_owned(data).map_err(|_| -6)
 }
 
-/// Decrypts and validates the ICF image (4.10.5, 4.10.6).
-pub fn parse(mut data: Vec<u8>) -> Result<Vec<[u8; BLOCK]>, i32> {
-    if data.len() < BLOCK || !data.len().is_multiple_of(16) {
-        return Err(-6);
-    }
-    Decryptor::new(&key().into(), &iv().into()).decrypt_padded_mut::<NoPadding>(&mut data).map_err(|_| -1)?;
-    let word = |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
-    let (crc, size, count, fg_crc) = (word(0), word(4), word(0x10), word(0x20));
-    if usize::try_from(size) != Ok(data.len()) || (data.len() - BLOCK) / BLOCK != count as usize {
-        return Err(-6);
-    }
-    if !(data.len() - BLOCK).is_multiple_of(BLOCK) || count > MAX_RECORDS {
-        return Err(-6);
-    }
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(&data[4..BLOCK]);
-    let mut fg = 0u32;
-    let mut records = Vec::with_capacity(count as usize);
-    for chunk in data[BLOCK..].chunks_exact(BLOCK) {
-        let record: [u8; BLOCK] = chunk.try_into().map_err(|_| -6)?;
-        hasher.update(&record);
-        if record[0] == 2 && record[1] == 1 {
-            fg ^= crc32fast::hash(&record);
-        }
-        records.push(record);
-    }
-    if hasher.finalize() != crc || fg != fg_crc {
-        return Err(-6);
-    }
-    Ok(records)
+/// Decrypts the declared records; a short tail is ignored and an oversized valid-size count is terminal.
+pub fn parse(data: Vec<u8>) -> Result<Vec<[u8; BLOCK]>, i32> {
+    Icf::decode_owned(data).map(|icf| icf.records.into_iter().map(|record| record.0).collect()).map_err(|_| -6)
 }
 
 /// Encrypts a plain ICF image (a fixture writer: the installer's `0x140308B00` + `0x140308D50`): header and

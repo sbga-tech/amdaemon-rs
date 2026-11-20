@@ -1,101 +1,403 @@
-//! The TLS client of ALL.Net (`alssl`, `spec/libam/allnet.md` part 12): a blocking client session used by the
-//! authentication (alAuth, alAbEx) and by the accounting reporter.
+//! ALL.Net's blocking OpenSSL transport (`allnet.md` part 12).
 //!
-//! [`NativeTls`] is the default implementation: the platform TLS client (SChannel through `native-tls` on Windows,
-//! the system TLS library elsewhere).
+//! The vendored `openssl` binding owns TLS, X.509 paths and OCSP. The recovered 1.0.2h policy uses a
+//! version-flexible client capped at TLS 1.2, SSL_VERIFY_NONE followed by CN-only and verify-result checks,
+//! no SNI, and conditional status_request. Windows imports current-user ROOT; custom PEM is exclusive.
+//!
+//! OpenSSL 3 moved option bits and removed some 1.0.2h suites. We use the semantic equivalents of
+//! 0x81000BFF, enable the vendored legacy algorithms, and exclude EC/DSA suites and signature schemes.
+//! This does not reproduce the old ClientHello byte-for-byte: modern extension/order differences and
+//! removed SHA-0 support cannot be restored by the binding. See the specification's capability notes.
 
 use std::io::{Read, Write};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, TcpStream};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-/// Why a TLS (or plain TCP) session operation failed.
+use openssl::error::ErrorStack;
+use openssl::nid::Nid;
+use openssl::pkey::Id;
+use openssl::provider::Provider;
+use openssl::ssl::{
+    Ssl, SslContext, SslContextBuilder, SslMethod, SslOptions, SslRef, SslStream, SslVerifyMode, SslVersion, StatusType,
+};
+use openssl::stack::StackRef;
+use openssl::x509::store::{X509Store, X509StoreBuilder};
+use openssl::x509::verify::X509VerifyParam;
+use openssl::x509::{X509, X509Ref, X509StoreContextRef, X509VerifyResult};
+
+#[allow(unsafe_code)]
+mod ffi;
+mod observe;
+mod ocsp;
+
+#[cfg(test)]
+mod tests;
+
+/// Why a TLS (or plain TCP) operation failed. Trust (-6), dates (-7) and handshake/name/setup (-12) stay distinct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TlsError {
-    /// The TCP connect did not finish in time (WSA 10060).
+    /// TCP connect timeout (WSA 10060).
     #[error("connect timed out")]
     ConnectTimeout,
-    /// The TCP connect failed.
+    /// TCP connection failure.
     #[error("connect failed")]
     ConnectFailed,
-    /// The TLS handshake failed.
+    /// TLS protocol, handshake, common-name or supplied-staple failure (-12).
     #[error("handshake failed")]
     Handshake,
-    /// The server chain is not trusted or its common name does not match (`-10`).
+    /// TLS configuration or CA-file decoding failure (retryable, not a trust rejection).
+    #[error("TLS setup failed")]
+    Setup,
+    /// The X.509 chain is not trusted (-6).
     #[error("certificate rejected")]
     CertificateRejected,
-    /// The server certificate is expired or not yet valid (`-11`).
+    /// An X.509 chain certificate is expired or not yet valid (-7).
     #[error("certificate date invalid")]
     CertificateDate,
-    /// A send or receive timed out (WSA 10060).
+    /// Send, receive or handshake timeout (WSA 10060).
     #[error("timed out")]
     Timeout,
     /// The session is not open.
     #[error("closed")]
     Closed,
-    /// Any other socket error.
+    /// Other socket error.
     #[error("i/o error")]
     Io,
 }
 
 impl TlsError {
-    /// Whether this is the socket timeout (`WSA 10060`) the error maps single out.
+    /// Whether the socket timeout maps single this error out.
     pub fn is_timeout(self) -> bool {
         matches!(self, Self::ConnectTimeout | Self::Timeout)
     }
 }
 
-/// One blocking client session. `trust_pem` is the CA bundle to trust; empty means the platform root store.
+/// A TLS session's exclusive trust source; empty/invalid PEM is a setup failure, never a fallback to ROOT.
+#[derive(Debug, Clone, Copy)]
+pub enum TlsTrust<'a> {
+    /// Windows current-user ROOT (native roots on non-Windows development hosts).
+    WindowsRoot,
+    /// Only the supplied CA bundle, for billing and title activation.
+    Pem(&'a [u8]),
+}
+
+/// Per-session certificate policy. The name is a CN pattern, not a DNS/SNI name.
+#[derive(Debug, Clone, Copy)]
+pub struct TlsOptions<'a> {
+    /// Empty skips name checking; nonempty uses the original CN-only comparison.
+    pub server_name: &'a str,
+    /// Trust source; custom PEM never adds platform roots.
+    pub trust: TlsTrust<'a>,
+    /// Validate an optional supplied OCSP staple (Auth 2.0 and AuthData mode).
+    pub ocsp: bool,
+}
+
+/// One blocking TLS or plain TCP session.
 pub trait AllnetTls: Send {
-    /// Connects with TLS to `addr:port`, checking the server certificate against `server_name`
-    /// (a `*.domain` pattern is accepted) and `trust_pem`.
+    /// Connects with the explicit trust/name/staple policy, without SNI.
     fn connect(
         &mut self,
         addr: Ipv4Addr,
         port: u16,
-        server_name: &str,
-        trust_pem: &[u8],
+        options: TlsOptions<'_>,
         timeout: Duration,
     ) -> Result<(), TlsError>;
+    /// Bounds subsequent blocking reads/writes by the caller's remaining stage deadline.
+    fn set_io_timeout(&mut self, timeout: Duration) -> Result<(), TlsError>;
     /// Connects a plain TCP session.
     fn connect_plain(&mut self, addr: Ipv4Addr, port: u16, timeout: Duration) -> Result<(), TlsError>;
-    /// Sends all of `data`.
+    /// Sends all bytes.
     fn write(&mut self, data: &[u8]) -> Result<(), TlsError>;
-    /// Reads at most `buf.len()` bytes; `Ok(0)` is the peer closing.
+    /// Reads bytes; zero is peer closure.
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, TlsError>;
-    /// The certificate chain the server presented (DER, leaf first); empty for a plain session.
+    /// Verified TLS peer chain, DER, leaf first, including every server-supplied intermediate.
     fn peer_chain(&self) -> Vec<Vec<u8>>;
-    /// Closes the session (idempotent).
+    /// Exact DER trust anchors used by this successful session; never its leaf certificate.
+    fn trust_anchors(&self) -> Vec<Vec<u8>>;
+    /// The exact OpenSSL context trust store, retained independently for CMS signer-chain validation.
+    fn trust_store(&self) -> Option<Arc<X509Store>>;
+    /// Closes and forgets all certificate material.
     fn close(&mut self);
 }
 
-/// Creates sessions; the `tls` field of [`crate::Backend`].
+/// Creates sessions; the TLS field of [`crate::Backend`].
 pub trait TlsProvider: Send {
-    /// A fresh, unconnected session.
+    /// A fresh unconnected session.
     fn open(&self) -> Box<dyn AllnetTls>;
-    /// The DER trust anchors the `auth_data` signer chain must end in. `None` means the transport validated the
-    /// server chain against the platform store itself, so the presented chain is the anchor set.
-    fn trust_anchors(&self) -> Option<Vec<Vec<u8>>> {
-        None
+    /// Imported platform DER roots. None means unavailable, never permission to anchor a CMS signer at the leaf.
+    fn trust_anchors(&self) -> Option<Vec<Vec<u8>>>;
+    /// Independent FILETIME-derived verification clock, shared by certificate and OCSP checks.
+    fn verification_time(&self) -> Arc<dyn VerificationTime>;
+    /// Changes the clock captured by newly opened sessions; existing sessions retain their source.
+    fn set_verification_time(&mut self, source: Arc<dyn VerificationTime>);
+}
+
+/// FILETIME-derived UTC seconds used for certificate/OCSP validation, independently from calendar reads.
+pub trait VerificationTime: Send + Sync + std::fmt::Debug {
+    /// Seconds since 1970-01-01 UTC.
+    fn unix_seconds(&self) -> u64;
+    /// Subsecond source precision before FILETIME hooks. Integral injected clocks may use the default.
+    fn unix_duration(&self) -> Duration {
+        Duration::from_secs(self.unix_seconds())
     }
 }
 
-/// The platform TLS client (SChannel through `native-tls`).
-pub struct NativeTls;
+/// The host's FILETIME/system-clock source.
+#[derive(Debug)]
+pub struct SystemVerificationTime;
+
+impl VerificationTime for SystemVerificationTime {
+    fn unix_seconds(&self) -> u64 {
+        self.unix_duration().as_secs()
+    }
+    fn unix_duration(&self) -> Duration {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+    }
+}
+
+/// Vendored OpenSSL transport with native ROOT and an independently injectable verification clock.
+pub struct NativeTls {
+    time: Arc<dyn VerificationTime>,
+}
+
+impl Default for NativeTls {
+    fn default() -> Self {
+        Self { time: Arc::new(SystemVerificationTime) }
+    }
+}
 
 impl TlsProvider for NativeTls {
     fn open(&self) -> Box<dyn AllnetTls> {
-        Box::new(NativeSession { stream: None, chain: Vec::new() })
+        Box::new(NativeSession { stream: None, chain: Vec::new(), store: None, time: Arc::clone(&self.time) })
+    }
+    fn trust_anchors(&self) -> Option<Vec<Vec<u8>>> {
+        let store = trust_store(TlsTrust::WindowsRoot, self.time.unix_seconds()).ok()?;
+        store.all_certificates().iter().map(|cert| cert.to_der().ok()).collect()
+    }
+    fn verification_time(&self) -> Arc<dyn VerificationTime> {
+        Arc::clone(&self.time)
+    }
+    fn set_verification_time(&mut self, source: Arc<dyn VerificationTime>) {
+        self.time = source;
+    }
+}
+
+/// Loads the default and legacy OpenSSL providers once, retaining them for all TLS/CMS operations.
+/// Legacy algorithms are built statically by openssl-src; no dynamic provider or network lookup is needed.
+pub fn initialize_crypto() -> Result<(), TlsError> {
+    static PROVIDERS: LazyLock<Result<(Provider, Provider), ErrorStack>> =
+        LazyLock::new(|| Ok((Provider::load(None, "default")?, Provider::load(None, "legacy")?)));
+    PROVIDERS.as_ref().map(|_| ()).map_err(|_| TlsError::Setup)
+}
+
+/// Builds a real OpenSSL store, with legacy authentication strength and the independent verification time.
+/// ROOT import intentionally stops, successfully, on the first certificate decode/store-add failure.
+pub fn store_from_der(roots: &[Vec<u8>], now: u64) -> Result<X509Store, TlsError> {
+    initialize_crypto()?;
+    let mut builder = X509StoreBuilder::new().map_err(|_| TlsError::Setup)?;
+    set_store_time(&mut builder, now)?;
+    for der in roots {
+        let Ok(cert) = X509::from_der(der) else { break };
+        if builder.add_cert(cert).is_err() {
+            break;
+        }
+    }
+    Ok(builder.build())
+}
+
+fn set_store_time(builder: &mut X509StoreBuilder, now: u64) -> Result<(), TlsError> {
+    let mut param = X509VerifyParam::new().map_err(|_| TlsError::Setup)?;
+    param.set_time(now.try_into().map_err(|_| TlsError::Setup)?);
+    param.set_auth_level(0);
+    builder.set_param(&param).map_err(|_| TlsError::Setup)
+}
+
+pub(crate) fn trust_store(trust: TlsTrust<'_>, now: u64) -> Result<X509Store, TlsError> {
+    initialize_crypto()?;
+    let mut builder = X509StoreBuilder::new().map_err(|_| TlsError::Setup)?;
+    set_store_time(&mut builder, now)?;
+    match trust {
+        TlsTrust::Pem(pem) => {
+            let certificates = X509::stack_from_pem(pem).map_err(|_| TlsError::Setup)?;
+            if certificates.is_empty() {
+                return Err(TlsError::Setup);
+            }
+            for certificate in certificates {
+                builder.add_cert(certificate).map_err(|_| TlsError::Setup)?;
+            }
+        }
+        TlsTrust::WindowsRoot => import_roots(&mut builder)?,
+    }
+    Ok(builder.build())
+}
+
+#[cfg(windows)]
+use crate::windows::tls::import_roots;
+
+#[cfg(target_os = "macos")]
+use crate::macos::tls::import_roots;
+
+/// OpenSSL's own default certificate locations, where the platform has no folder of its own.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn import_roots(builder: &mut X509StoreBuilder) -> Result<(), TlsError> {
+    builder.set_default_paths().map_err(|_| TlsError::Setup)
+}
+
+/// Sets a manual CMS/X.509 context's time from the provider seam, not the host wall clock.
+pub fn set_verification_time(context: &mut X509StoreContextRef, now: u64) -> Result<(), TlsError> {
+    ffi::set_verification_time(context, now)
+}
+
+/// Matches the vendor's first-subject-CN rule, never SAN; empty patterns disable the check.
+/// The original raw ASN1 string is truncated to 255 bytes, and strcmp stops at the first NUL.
+pub fn common_name_matches(der: &[u8], pattern: &str) -> bool {
+    if pattern.is_empty() {
+        return true;
+    }
+    X509::from_der(der).is_ok_and(|cert| certificate_name_matches(&cert, pattern))
+}
+
+fn certificate_name_matches(cert: &X509Ref, pattern: &str) -> bool {
+    if pattern.is_empty() {
+        return true;
+    }
+    let Some(cn) = cert.subject_name().entries_by_nid(Nid::COMMONNAME).next() else { return false };
+    let raw = cn.data().as_slice();
+    let raw = &raw[..raw.len().min(255)];
+    let name = &raw[..raw.iter().position(|&c| c == 0).unwrap_or(raw.len())];
+    let pattern = pattern.as_bytes();
+    !name.is_empty()
+        && (name == pattern
+            || (pattern.starts_with(b"*.")
+                && name.len() >= 2
+                && name.iter().position(|&c| c == b'.').is_some_and(|dot| name[dot..] == pattern[1..])))
+}
+
+/// Validates an OCSP staple against peer leaf/index-1 issuer and the exact trust anchors at provider time.
+pub fn verify_ocsp(
+    response: &[u8],
+    peer_chain: &[Vec<u8>],
+    roots: &[Vec<u8>],
+    unix_seconds: u64,
+) -> Result<(), TlsError> {
+    let store = store_from_der(roots, unix_seconds)?;
+    let chain = peer_chain
+        .iter()
+        .map(|cert| X509::from_der(cert))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| TlsError::Handshake)?;
+    ocsp::verify(response, &chain, &store, unix_seconds, true).map_err(|_| TlsError::Handshake)
+}
+
+#[cfg(feature = "http")]
+pub(crate) fn verify_ocsp_with_store(
+    response: &[u8],
+    chain: &[X509],
+    store: &openssl::x509::store::X509StoreRef,
+    now: u64,
+) -> Result<(), TlsError> {
+    ocsp::verify(response, chain, store, now, false).map_err(|_| TlsError::Handshake)
+}
+
+/// The original EVP build has no EC/DSA methods. Apply that capability restriction to verified paths.
+pub fn supported_chain(chain: &StackRef<X509>) -> bool {
+    chain.iter().enumerate().all(|(index, cert)| {
+        if !cert.public_key().is_ok_and(|key| matches!(key.id(), Id::RSA | Id::RSA_PSS)) {
+            return false;
+        }
+        // Default verification skips a trusted self-issued root's self-signature, not its key or dates.
+        if index + 1 == chain.len() && cert.subject_name().try_cmp(cert.issuer_name()).is_ok_and(|order| order.is_eq())
+        {
+            return true;
+        }
+        supported_signature_nid(cert.signature_algorithm().object().nid())
+    })
+}
+
+fn supported_signature_nid(nid: Nid) -> bool {
+    matches!(
+        nid,
+        Nid::MD4WITHRSAENCRYPTION
+            | Nid::MD5WITHRSAENCRYPTION
+            | Nid::MD5WITHRSA
+            | Nid::SHA1WITHRSAENCRYPTION
+            | Nid::SHA1WITHRSA
+            | Nid::SHA224WITHRSAENCRYPTION
+            | Nid::SHA256WITHRSAENCRYPTION
+            | Nid::SHA384WITHRSAENCRYPTION
+            | Nid::SHA512WITHRSAENCRYPTION
+            | Nid::RIPEMD160WITHRSA
+            | Nid::RSASSAPSS
+    )
+}
+
+pub(crate) fn peer_chain(ssl: &SslRef) -> Result<Vec<X509>, TlsError> {
+    let leaf = ssl.peer_certificate().ok_or(TlsError::Handshake)?;
+    let mut chain = vec![leaf];
+    if let Some(peers) = ssl.peer_cert_chain() {
+        for (index, cert) in peers.iter().enumerate() {
+            // OpenSSL's client-side peer stack normally already includes the leaf.
+            if index == 0 && cert == chain[0].as_ref() {
+                continue;
+            }
+            chain.push(cert.to_owned());
+        }
+    }
+    Ok(chain)
+}
+
+fn context(time: Arc<dyn VerificationTime>, ocsp_requested: bool, store: X509Store) -> Result<SslContext, TlsError> {
+    initialize_crypto()?;
+    let mut builder = SslContextBuilder::new(SslMethod::tls_client()).map_err(|_| TlsError::Setup)?;
+    // OpenSSL 3 repurposed the old numeric bits; do not apply 0x81000BFF literally to this ABI.
+    builder
+        .clear_options(SslOptions::NO_SSLV3 | SslOptions::NO_TLSV1 | SslOptions::NO_TLSV1_1 | SslOptions::NO_TLSV1_2);
+    builder.set_options(
+        SslOptions::ALL
+            | SslOptions::NO_SSLV2
+            | SslOptions::from_bits_retain(openssl_sys::SSL_OP_LEGACY_SERVER_CONNECT as _),
+    );
+    builder.set_min_proto_version(Some(SslVersion::SSL3)).map_err(|_| TlsError::Setup)?;
+    builder.set_max_proto_version(Some(SslVersion::TLS1_2)).map_err(|_| TlsError::Setup)?;
+    builder.set_security_level(0);
+    builder.set_cipher_list("ALL:!ADH:!LOW:!EXP:!DH:!MD5:!ECDH:!ECDSA:!DSS:@STRENGTH").map_err(|_| TlsError::Setup)?;
+    builder.set_sigalgs_list("RSA+SHA512:RSA+SHA384:RSA+SHA256:RSA+SHA224:RSA+SHA1").map_err(|_| TlsError::Setup)?;
+    builder.set_verify(SslVerifyMode::NONE);
+    let now = time.unix_seconds();
+    builder.verify_param_mut().set_time(now.try_into().map_err(|_| TlsError::Setup)?);
+    builder.verify_param_mut().set_auth_level(0);
+    builder.set_cert_store(store);
+    if ocsp_requested {
+        builder
+            .set_status_callback(move |ssl| {
+                let Some(response) = ssl.ocsp_status() else { return Ok(true) };
+                let Ok(chain) = peer_chain(ssl) else { return Ok(false) };
+                Ok(ocsp::verify(response, &chain, ssl.ssl_context().cert_store(), time.unix_seconds(), true).is_ok())
+            })
+            .map_err(|_| TlsError::Setup)?;
+    }
+    Ok(builder.build())
+}
+
+fn verify_result(result: X509VerifyResult) -> Result<(), TlsError> {
+    match result.as_raw() {
+        0 => Ok(()),
+        9 | 10 => Err(TlsError::CertificateDate),
+        _ => Err(TlsError::CertificateRejected),
     }
 }
 
 enum Stream {
-    Plain(std::net::TcpStream),
-    Tls(Box<native_tls::TlsStream<std::net::TcpStream>>),
+    Plain(TcpStream),
+    Tls(SslStream<observe::ObservedTcp>),
 }
 
 struct NativeSession {
     stream: Option<Stream>,
     chain: Vec<Vec<u8>>,
+    store: Option<Arc<X509Store>>,
+    time: Arc<dyn VerificationTime>,
 }
 
 fn io_error(error: &std::io::Error) -> TlsError {
@@ -105,12 +407,14 @@ fn io_error(error: &std::io::Error) -> TlsError {
     }
 }
 
-fn tcp(addr: Ipv4Addr, port: u16, timeout: Duration) -> Result<std::net::TcpStream, TlsError> {
-    let socket = std::net::SocketAddr::from((addr, port));
-    let stream = std::net::TcpStream::connect_timeout(&socket, timeout).map_err(|e| match e.kind() {
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => TlsError::ConnectTimeout,
-        _ => TlsError::ConnectFailed,
-    })?;
+fn tcp(addr: Ipv4Addr, port: u16, timeout: Duration) -> Result<TcpStream, TlsError> {
+    let stream =
+        TcpStream::connect_timeout(&std::net::SocketAddr::from((addr, port)), timeout).map_err(|error| match error
+            .kind()
+        {
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => TlsError::ConnectTimeout,
+            _ => TlsError::ConnectFailed,
+        })?;
     stream.set_read_timeout(Some(timeout)).map_err(|_| TlsError::Io)?;
     stream.set_write_timeout(Some(timeout)).map_err(|_| TlsError::Io)?;
     Ok(stream)
@@ -121,50 +425,90 @@ impl AllnetTls for NativeSession {
         &mut self,
         addr: Ipv4Addr,
         port: u16,
-        server_name: &str,
-        trust_pem: &[u8],
+        options: TlsOptions<'_>,
         timeout: Duration,
     ) -> Result<(), TlsError> {
-        let tcp = tcp(addr, port, timeout)?;
-        let mut builder = native_tls::TlsConnector::builder();
-        if !trust_pem.is_empty() {
-            let root = native_tls::Certificate::from_pem(trust_pem).map_err(|_| TlsError::CertificateRejected)?;
-            builder.add_root_certificate(root).disable_built_in_roots(true);
+        self.close();
+        let store = trust_store(options.trust, self.time.unix_seconds())?;
+        let ctx = context(Arc::clone(&self.time), options.ocsp, store)?;
+        // Share the context's exact store with later CMS validation, never substitute the TLS leaf.
+        let shared_store = Arc::new(ffi::retain_store(ctx.cert_store())?);
+        let mut ssl = Ssl::new(&ctx).map_err(|_| TlsError::Setup)?;
+        if options.ocsp {
+            ssl.set_status_type(StatusType::OCSP).map_err(|_| TlsError::Setup)?;
         }
-        let connector = builder.build().map_err(|_| TlsError::Handshake)?;
-        let domain = server_name.strip_prefix("*.").map_or_else(|| server_name.to_owned(), |rest| format!("at.{rest}"));
-        let stream = connector.connect(&domain, tcp).map_err(|_| TlsError::CertificateRejected)?;
-        self.chain = stream.peer_certificate().ok().flatten().and_then(|c| c.to_der().ok()).into_iter().collect();
-        self.stream = Some(Stream::Tls(Box::new(stream)));
+        let mut stream = SslStream::new(ssl, observe::ObservedTcp::new(tcp(addr, port, timeout)?, timeout))
+            .map_err(|_| TlsError::Setup)?;
+        stream.connect().map_err(|error| {
+            error.io_error().map(io_error).filter(|error| *error == TlsError::Timeout).unwrap_or(TlsError::Handshake)
+        })?;
+        stream.get_mut().finish_handshake(timeout).map_err(|error| io_error(&error))?;
+        // A declined extension is allowed, an acknowledged-but-missing response is not.
+        if options.ocsp
+            && stream.get_ref().status_ack
+            && (!stream.get_ref().status_seen || stream.ssl().ocsp_status().is_none_or(|response| response.is_empty()))
+        {
+            return Err(TlsError::Handshake);
+        }
+        let chain = peer_chain(stream.ssl())?;
+        if !certificate_name_matches(&chain[0], options.server_name) {
+            return Err(TlsError::Handshake);
+        }
+        verify_result(stream.ssl().verify_result())?;
+        if !stream.ssl().verified_chain().is_some_and(supported_chain) {
+            return Err(TlsError::CertificateRejected);
+        }
+        self.chain =
+            chain.iter().map(|cert| cert.to_der().map_err(|_| TlsError::Handshake)).collect::<Result<_, _>>()?;
+        self.store = Some(shared_store);
+        self.stream = Some(Stream::Tls(stream));
         Ok(())
     }
-
     fn connect_plain(&mut self, addr: Ipv4Addr, port: u16, timeout: Duration) -> Result<(), TlsError> {
+        self.close();
         self.stream = Some(Stream::Plain(tcp(addr, port, timeout)?));
         Ok(())
     }
-
+    fn set_io_timeout(&mut self, timeout: Duration) -> Result<(), TlsError> {
+        if timeout.is_zero() {
+            return Err(TlsError::Timeout);
+        }
+        let socket = match self.stream.as_ref().ok_or(TlsError::Closed)? {
+            Stream::Plain(socket) => socket,
+            Stream::Tls(stream) => &stream.get_ref().socket,
+        };
+        socket.set_read_timeout(Some(timeout)).map_err(|error| io_error(&error))?;
+        socket.set_write_timeout(Some(timeout)).map_err(|error| io_error(&error))
+    }
     fn write(&mut self, data: &[u8]) -> Result<(), TlsError> {
-        let result = match self.stream.as_mut().ok_or(TlsError::Closed)? {
-            Stream::Plain(s) => s.write_all(data),
-            Stream::Tls(s) => s.write_all(data),
-        };
-        result.map_err(|e| io_error(&e))
+        match self.stream.as_mut().ok_or(TlsError::Closed)? {
+            Stream::Plain(stream) => stream.write_all(data),
+            Stream::Tls(stream) => stream.write_all(data),
+        }
+        .map_err(|error| io_error(&error))
     }
-
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
-        let result = match self.stream.as_mut().ok_or(TlsError::Closed)? {
-            Stream::Plain(s) => s.read(buf),
-            Stream::Tls(s) => s.read(buf),
-        };
-        result.map_err(|e| io_error(&e))
+        match self.stream.as_mut().ok_or(TlsError::Closed)? {
+            Stream::Plain(stream) => stream.read(buf),
+            Stream::Tls(stream) => stream.read(buf),
+        }
+        .map_err(|error| io_error(&error))
     }
-
     fn peer_chain(&self) -> Vec<Vec<u8>> {
         self.chain.clone()
     }
-
+    fn trust_anchors(&self) -> Vec<Vec<u8>> {
+        self.store
+            .as_ref()
+            .map(|store| store.all_certificates().iter().filter_map(|cert| cert.to_der().ok()).collect())
+            .unwrap_or_default()
+    }
+    fn trust_store(&self) -> Option<Arc<X509Store>> {
+        self.store.clone()
+    }
     fn close(&mut self) {
         self.stream = None;
+        self.chain.clear();
+        self.store = None;
     }
 }

@@ -81,8 +81,8 @@ pub struct Sequence {
     slots: [Slot; SLOTS],
     work: Work,
     published: Published,
-    /// `totalTimer` and `playTimer` (ms), `None` until first needed.
-    total_timer: Option<u64>,
+    /// `totalTimer` and `playTimer` (ms); enter captures the clock before bookkeeping starts.
+    total_timer: u64,
     play_timer: u64,
     /// The latest clock reading the manager saw; used by the paths that have no clock at hand.
     now_ms: u64,
@@ -140,12 +140,13 @@ impl Sequence {
     }
 
     /// `0x1402355B0`: `configured` cleared, state 1; when the process state is not 1 the slots are cleared,
-    /// `ChangeState(1)` is raised first and then the process state stored.
-    pub fn enter(&mut self, events: &mut EventQueue) {
+    /// `ChangeState(1)` is raised first and then the process state stored. Captures the total timer only when
+    /// the process state changes.
+    pub fn enter(&mut self, now_ms: u64, events: &mut EventQueue) {
         self.configured = false;
         self.life.begin();
         if self.process_state != 1 {
-            self.total_timer = None;
+            self.total_timer = now_ms;
             self.slots = [Slot::default(); SLOTS];
             events.push(LibamEvent::ChangeState(ProcessState(1)));
             self.process_state = 1;
@@ -178,7 +179,7 @@ impl Sequence {
             StateWord::INITIALIZED => self.staged_init(cx, deps_ready, region, game_id),
             state if state.is_done() => {
                 let now = self.now_ms;
-                let seconds = elapsed(self.total_timer.unwrap_or(now), now);
+                let seconds = elapsed(self.total_timer, now);
                 let in_flush_state = matches!(self.process_state, 1 | 3 | 4);
                 let saving = self.process_state != 4 || self.config.save_total_time_on_playing;
                 if in_flush_state && saving && seconds >= FLUSH_INTERVAL_SECONDS {
@@ -349,9 +350,7 @@ impl Sequence {
         if play.is_some() {
             self.play_timer = now;
         }
-        let mut total = self.total_timer.unwrap_or(now);
-        book::flush(&mut self.work, &mut self.published, &mut total, now, play);
-        self.total_timer = Some(total);
+        book::flush(&mut self.work, &mut self.published, &mut self.total_timer, now, play);
     }
 
     /// `0x140235A80` (sequence.md 3.5): ignored when `new` equals the current state or is 0, and, once set up,
@@ -366,7 +365,7 @@ impl Sequence {
             return false;
         }
         match new {
-            1 => self.total_timer = Some(self.now_ms),
+            1 => self.total_timer = self.now_ms,
             2 => self.flush(None),
             _ => {}
         }

@@ -1,0 +1,50 @@
+[package]
+name = "amdaemon-server"
+description = "The amdaemon 2024 daemon as a library: the App, its 27 controllers and the daemon end of the protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The protocol shared with the game side: schemas, framing, session crypto and streams.
+amdaemon-proto.workspace = true
+# External process, service and device interfaces shared with libam, and the IPC objects.
+backend = { workspace = true, features = ["ipc"] }
+# libam: the facades the controllers, the interface and the configuration loader are built against, and their
+# default implementation.
+libam.workspace = true
+# Zeroed storage of the input controller's configuration blocks.
+zerocopy = { version = "0.8", features = ["derive", "alloc"] }
+# Schema buffers of the input controller's configuration blocks. Not on crates.io yet; Cargo.lock pins the commit.
+zero-schema = { git = "https://github.com/oshinop/zero-schema", features = ["alloc"] }
+# Fixed UTF-16 protocol strings.
+widestring = { version = "1.2", default-features = false, features = ["alloc"] }
+# Bounded protocol buffers without heap allocation.
+arrayvec = { version = "0.7", default-features = false }
+# Typed lifecycle errors.
+thiserror = "2"
+# Structured diagnostics emitted by controllers and the daemon.
+tracing.workspace = true
+# The daemon's log: file and console output of every `tracing` event, timestamps in local time through chrono.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "chrono", "env-filter"] }
+
+[dev-dependencies]
+# Temporary cabinet and executable directories of the daemon-through-libam test.
+tempfile = "3"
+# Checksums of the published ServerIO packets the server test verifies.
+crc32fast = "1"
+# The in-process IPC hub and doubles of external interfaces, compiled for tests only.
+backend = { workspace = true, features = ["mock"] }
+# libam protocol emulators and healthy-cabinet assembly for the daemon-through-libam test.
+libam = { workspace = true, features = ["mock"] }
+
+
+[lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

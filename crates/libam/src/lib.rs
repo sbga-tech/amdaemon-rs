@@ -37,19 +37,19 @@
 //! # Another implementation
 //!
 //! A custom libam layer is ordinary code in any crate: implement the facade traits and hand the boxed handles to the
-//! daemon (`amdaemon::daemon::registry::ControllerPorts` and `AppServices::with_ports`), keeping or wrapping any
-//! handle [`Libam`] gives out.
+//! daemon as a [`Ports`] (`amdaemon_server::daemon::app::AppServices::with_ports`), keeping or wrapping any handle
+//! [`Libam::ports`] gives out.
 //!
 //! # Architecture of the default implementation
 //!
 //! * [`Libam`] is the one shared library state. It owns a single-threaded [`core::Core`] behind an
 //!   `Rc<RefCell<..>>` and hands out boxed handles that implement the facade traits ([`Libam::interface`],
 //!   [`Libam::process`], ...). Every handle shares the state.
-//! * [`backend::Backend`] comes from the backend crate and carries the external interfaces: OS services,
-//!   network transports, attached devices and vendor DLLs. That crate owns their platform implementations.
-//! * [`clock`] is libam's internal time seam, implemented cross-platform by [`clock::SystemClock`].
-//! * With the `mock` feature, `libam::mock` holds device and server emulators that reuse libam's protocol code,
-//!   the clock double and the healthy-cabinet assembly. Generic external-interface doubles live in
+//! * [`backend::Backend`] comes from the backend crate and carries the external interfaces: the clocks, OS
+//!   services, network transports, attached devices and vendor DLLs. That crate owns their platform
+//!   implementations; libam reads all of time through the backend's clock.
+//! * With the `mock` feature, `libam::mock` holds device and server emulators that reuse libam's protocol code and
+//!   the healthy-cabinet assembly. Generic external-interface doubles, the clock double among them, live in
 //!   `backend::mock`.
 //! * One directory per subsystem (`error`, `sequence`, `platform`, `usbio`, `jvs`, `can`, `display`, `credit`,
 //!   `nvram`, `appimage`, `apm`, `abaas`, `allnet`, `network`, `aime`, `emoney`, `aimepay`) holds the module
@@ -71,7 +71,6 @@ pub mod allnet;
 pub mod apm;
 pub mod appimage;
 pub mod can;
-pub mod clock;
 pub mod config;
 pub mod core;
 pub mod credit;
@@ -88,6 +87,7 @@ pub mod module;
 pub mod network;
 pub mod nvram;
 pub mod platform;
+pub mod ports;
 pub mod registry_keys;
 pub mod result;
 pub mod sequence;
@@ -96,4 +96,5 @@ pub mod time;
 pub mod usbio;
 pub mod util;
 
+pub use ports::Ports;
 pub use shared::Libam;

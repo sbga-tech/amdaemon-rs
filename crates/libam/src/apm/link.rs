@@ -2,9 +2,9 @@
 //! link to the sub-application's log folder, so the game writes into `<main>\<GAMEID>\` and the data lands in the
 //! sub-application's own ABaaS log folder.
 //!
-//! The link itself is the file-system interface's ([`Fs::create_dir_link`]): on Windows an NTFS junction (the
-//! mount-point reparse point that the original writes by hand, pointing at the cabinet-text target), elsewhere a
-//! symbolic link, which has the same observable effect (the link path resolves to the sub-application folder).
+//! Windows links preserve the exact NT-prefixed target spelling, with an empty print name and
+//! `ReparseDataLength = SubstituteNameLength + 12`. Shared directory preconditions apply CP932 capacity to
+//! the cabinet link spelling before creation; other hosts replace the empty directory with a symbolic link.
 
 use std::fs;
 use std::io;
@@ -42,7 +42,7 @@ pub struct LinkPaths<'a> {
     pub target: &'a Path,
 }
 
-/// Creates the link, replacing an existing directory (or link) at its path.
+/// Replace a prior link, then create its directory through the shared UTF-16/CP932 boundary and set its target.
 pub fn link_log_folder(host_fs: &dyn Fs, paths: LinkPaths<'_>) -> Result<(), LinkError> {
     if paths.link_cabinet.encode_utf16().count() >= 260 || paths.target_cabinet.encode_utf16().count() >= 260 {
         return Err(LinkError::PathLength);
@@ -51,8 +51,8 @@ pub fn link_log_folder(host_fs: &dyn Fs, paths: LinkPaths<'_>) -> Result<(), Lin
         return Err(LinkError::NoTarget);
     }
     remove_existing(host_fs, paths.link).map_err(LinkError::Remove)?;
-    if let Some(parent) = paths.link.parent() {
-        fs::create_dir_all(parent).map_err(LinkError::Create)?;
+    if crate::platform::storage::create_folder(host_fs, paths.link_cabinet) != 0 {
+        return Err(LinkError::Create(io::Error::other("link directory creation failed")));
     }
     host_fs.create_dir_link(paths.target, paths.link).map_err(|error| {
         // A failure after the creation removes the new directory again.

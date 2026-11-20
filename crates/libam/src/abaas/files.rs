@@ -1,21 +1,28 @@
 //! The file-system suites of the ABaaS manager: the log-folder search, the segment reader and the delete step
 //! (`spec/libam/storage.md` 6.9.9-6.9.11).
+//!
+//! FileSearch validates the CP932 narrow bytes before descending or listing: the original's signed-char
+//! comparison rejects both ASCII controls and high-bit bytes. Accepted wire paths are therefore narrow ASCII,
+//! not arbitrary Unicode filenames; capacities count bytes, including the cabinet root and separators.
+//! Open and CRT stat use Fs interception; traversal and deletion remain plain mapped host operations. Upload
+//! handles allow only concurrent readers and remain open across segments, denying writes/deletion on Windows.
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use backend::fs::{FileAccess, FileDisposition, FileOpen, ShareMode};
+use backend::{Clock, Fs};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use chrono::{DateTime, Datelike, Local, Timelike};
 use md5::{Digest, Md5};
 
 /// Most files a polling request lists.
 pub const MAX_FILES: usize = 250;
-/// Longest relative path of a listed file, in characters.
+/// Longest relative path of a listed file, in narrow bytes.
 const MAX_REL_PATH: usize = 200;
-/// A full path of 258 characters or more is rejected.
+/// A full path of 258 narrow bytes or more is rejected.
 const MAX_FULL_PATH: usize = 258;
 /// Upload segment size.
 pub const SEGMENT_SIZE: u64 = 65_536;
@@ -31,22 +38,12 @@ pub struct FileEntry {
     pub mtime: String,
 }
 
-/// `YYYYMMDDhhmmss` of a local calendar time.
-pub fn stamp<T: Datelike + Timelike>(time: &T) -> String {
-    format!(
-        "{:04}{:02}{:02}{:02}{:02}{:02}",
-        time.year(),
-        time.month(),
-        time.day(),
-        time.hour(),
-        time.minute(),
-        time.second()
-    )
-}
-
-/// The local last-write time of a file as `YYYYMMDDhhmmss`.
-pub fn file_stamp(time: SystemTime) -> String {
-    stamp(&DateTime::<Local>::from(time))
+/// The local last-write time of a file as `YYYYMMDDhhmmss` (`FileTimeToLocalFileTime` + `FileTimeToSystemTime` in
+/// the original, here [`Clock::local_time_of`]); empty when it has no civil form.
+pub fn file_stamp(time: SystemTime, clock: &dyn Clock) -> String {
+    clock.local_time_of(time).map_or_else(String::new, |time| {
+        format!("{:04}{:02}{:02}{:02}{:02}{:02}", time.year, time.month, time.day, time.hour, time.minute, time.second)
+    })
 }
 
 /// `CryptBinaryToStringA(CRYPT_STRING_BASE64)`: 64-character lines, each ended by CRLF, the last one too.
@@ -65,8 +62,6 @@ struct Level {
     host: PathBuf,
     /// Cabinet text of the folder, ending in a backslash.
     cabinet: String,
-    /// Path of the folder relative to the root, ending in a backslash (empty for the root).
-    relative: String,
     /// Remaining entries, next one last: `(name, is_directory)`.
     entries: Vec<(String, bool)>,
 }
@@ -94,19 +89,21 @@ pub struct Search {
     stack: Vec<Level>,
     found: Vec<FileEntry>,
     done: bool,
+    /// CP932 byte length of the root prefix, including its trailing separator.
+    root_bytes: usize,
 }
 
 impl Search {
     /// Opens the root. `Err` carries the lib message of the failure (`cannot open <root>\*`).
     pub fn start(root_cabinet: &str, root_host: &Path) -> Result<Self, String> {
         let entries = list_folder(root_host).map_err(|_| format!("cannot open {root_cabinet}*"))?;
-        let root =
-            Level { host: root_host.to_path_buf(), cabinet: root_cabinet.to_owned(), relative: String::new(), entries };
-        Ok(Self { stack: vec![root], found: Vec::new(), done: false })
+        let root = Level { host: root_host.to_path_buf(), cabinet: root_cabinet.to_owned(), entries };
+        let root_bytes = encoding_rs::SHIFT_JIS.encode(root_cabinet).0.len();
+        Ok(Self { stack: vec![root], found: Vec::new(), done: false, root_bytes })
     }
 
     /// Handles one directory entry; lib messages go to `messages`. Returns `true` once the walk is finished.
-    pub fn step(&mut self, messages: &mut Vec<String>) -> bool {
+    pub fn step(&mut self, paths: &dyn Fs, clock: &dyn Clock, messages: &mut Vec<String>) -> bool {
         if self.done {
             return true;
         }
@@ -120,34 +117,36 @@ impl Search {
             return self.done;
         };
         let full = format!("{}{name}", level.cabinet);
-        if name.is_empty() || full.chars().any(|c| c < ' ') {
+        let (narrow, _, failed) = encoding_rs::SHIFT_JIS.encode(&full);
+        if name.is_empty() || failed || narrow.iter().any(|&byte| (byte as i8) < 0x20) {
             messages.push(format!("{full} includes invalid character."));
             return false;
         }
-        if full.chars().count() >= MAX_FULL_PATH {
+        if narrow.len() >= MAX_FULL_PATH {
             messages.push(format!("{full} is too long."));
             return false;
         }
         let host = level.host.join(&name);
-        let relative = format!("{}{name}", level.relative);
+        let relative = &narrow[self.root_bytes..];
         if is_dir {
             match list_folder(&host) {
                 Ok(entries) => {
-                    let level =
-                        Level { host, cabinet: format!("{full}\\"), relative: format!("{relative}\\"), entries };
+                    let level = Level { host, cabinet: format!("{full}\\"), entries };
                     self.stack.push(level);
                 }
                 Err(_) => messages.push(format!("{full} is unavailable.")),
             }
             return false;
         }
-        if relative.chars().count() > MAX_REL_PATH {
+        if relative.len() > MAX_REL_PATH {
             messages.push(format!("{full} is too long."));
             return false;
         }
-        if let Ok(meta) = fs::metadata(&host) {
-            let mtime = meta.modified().map(file_stamp).unwrap_or_default();
-            self.found.push(FileEntry { path: relative, size: meta.len(), mtime });
+        if let Ok(meta) = paths.metadata(&host) {
+            let mtime = meta.modified().map(|time| file_stamp(time, clock)).unwrap_or_default();
+            // Full-path validation already proved these are ASCII, so no lossy Unicode filename reaches JSON.
+            let path = String::from_utf8_lossy(relative).into_owned();
+            self.found.push(FileEntry { path, size: meta.len(), mtime });
         }
         if self.found.len() >= MAX_FILES {
             messages.push(format!("{MAX_FILES} files were detected."));
@@ -162,7 +161,8 @@ impl Search {
     }
 }
 
-/// An upload file that passed the property and hash checks (`FileDataSuite` first segment, 6.9.10).
+/// An upload file that passed the property and hash checks (`FileDataSuite` first segment, 6.9.10). Its retained
+/// read/share-read handle preserves the checked contents across segments and rejects competing writers.
 #[derive(Debug)]
 pub struct UploadFile {
     /// Path relative to the log folder, as the server named it.
@@ -188,21 +188,37 @@ pub enum UploadFail {
 }
 
 impl UploadFile {
-    /// Opens `host`, checks size, segment number and hashes it. `max_bytes` is `max_datasize << 20`.
+    /// Opens an existing candidate read/share-read with `OPEN_ALWAYS`, then checks properties and hashes it.
+    /// `max_bytes` is `max_datasize << 20`; a missing candidate stays queued without creating a file.
     pub fn open(
+        paths: &dyn Fs,
+        clock: &dyn Clock,
         host: &Path,
         cabinet: &str,
         relative: &str,
         max_bytes: u64,
         next_segment: u32,
     ) -> Result<Self, UploadFail> {
-        let mut file = File::open(host).map_err(|_| {
-            if host.exists() {
-                UploadFail::Keep(format!("cannot open {cabinet}"))
-            } else {
-                UploadFail::Keep(format!("cannot find {cabinet}"))
-            }
-        })?;
+        if paths.metadata(host).is_err() {
+            return Err(UploadFail::Keep(format!("cannot find {cabinet}")));
+        }
+        let mut file = paths
+            .open(
+                host,
+                FileOpen {
+                    access: FileAccess::Read,
+                    share: ShareMode::READ,
+                    disposition: FileDisposition::OpenAlways,
+                    write_through: false,
+                },
+            )
+            .map_err(|_| {
+                if paths.metadata(host).is_ok() {
+                    UploadFail::Keep(format!("cannot open {cabinet}"))
+                } else {
+                    UploadFail::Keep(format!("cannot find {cabinet}"))
+                }
+            })?;
         let property = || UploadFail::Drop(format!("cannot get property from {cabinet}"));
         let meta = file.metadata().map_err(|_| property())?;
         let size = meta.len();
@@ -213,7 +229,7 @@ impl UploadFile {
         if total_segments < next_segment {
             return Err(property());
         }
-        let mtime = meta.modified().map(file_stamp).map_err(|_| property())?;
+        let mtime = meta.modified().map(|time| file_stamp(time, clock)).map_err(|_| property())?;
         let mut hasher = Md5::new();
         let mut buffer = vec![0u8; SEGMENT_SIZE as usize];
         loop {
@@ -237,10 +253,28 @@ impl UploadFile {
     }
 }
 
-/// `FileDeleteSuite` (6.9.11): the file goes only when its local last-write time equals `mtime`. The lib message
-/// of a failed delete is returned.
-pub fn delete_if_unchanged(host: &Path, cabinet: &str, mtime: &str) -> Option<String> {
-    let current = fs::metadata(host).ok()?.modified().map(file_stamp).ok()?;
+/// `FileDeleteSuite` (6.9.11): eligibility requires a data-read/share-read open, then an exact handle last-write
+/// time match. Open/property failure silently skips deletion; only an actual failed delete returns a message.
+pub fn delete_if_unchanged(
+    paths: &dyn Fs,
+    clock: &dyn Clock,
+    host: &Path,
+    cabinet: &str,
+    mtime: &str,
+) -> Option<String> {
+    let file = paths
+        .open(
+            host,
+            FileOpen {
+                access: FileAccess::Read,
+                share: ShareMode::READ,
+                disposition: FileDisposition::OpenExisting,
+                write_through: false,
+            },
+        )
+        .ok()?;
+    let current = file.metadata().ok()?.modified().map(|time| file_stamp(time, clock)).ok()?;
+    drop(file);
     if current != mtime {
         return None;
     }
@@ -252,6 +286,7 @@ pub fn delete_if_unchanged(host: &Path, cabinet: &str, mtime: &str) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use backend::clock::NativeClock;
 
     #[test]
     fn base64_uses_64_column_crlf_lines() {
@@ -275,7 +310,7 @@ mod tests {
         let mut search = Search::start(r"Y:\G\abaas\", dir.path()).unwrap();
         let mut messages = Vec::new();
         let mut steps = 0;
-        while !search.step(&mut messages) {
+        while !search.step(&backend::fs::NativeFs, &NativeClock, &mut messages) {
             steps += 1;
         }
         assert!(steps >= 6);
@@ -290,9 +325,43 @@ mod tests {
             fs::write(dir.path().join(format!("f{index:03}")), b"x").unwrap();
         }
         let mut search = Search::start(r"Y:\G\abaas\", dir.path()).unwrap();
-        while !search.step(&mut messages) {}
+        while !search.step(&backend::fs::NativeFs, &NativeClock, &mut messages) {}
         assert_eq!(search.into_files().len(), MAX_FILES);
         assert_eq!(messages, ["250 files were detected."]);
+    }
+
+    #[test]
+    fn search_applies_signed_ansi_bytes_before_descent_and_byte_capacities() {
+        let dir = tempfile::tempdir().unwrap();
+        let accepted = "a".repeat(200);
+        fs::write(dir.path().join(&accepted), b"x").unwrap();
+        fs::write(dir.path().join("b".repeat(201)), b"x").unwrap();
+        fs::write(dir.path().join("ｱ.log"), b"x").unwrap();
+        fs::create_dir(dir.path().join("日本語")).unwrap();
+        fs::write(dir.path().join("日本語/hidden.log"), b"x").unwrap();
+        let mut search = Search::start(r"Y:\G\abaas\", dir.path()).unwrap();
+        let mut messages = Vec::new();
+        while !search.step(&backend::fs::NativeFs, &NativeClock, &mut messages) {}
+        let files = search.into_files();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, accepted);
+        assert_eq!(messages.len(), 3);
+        assert!(messages.iter().any(|message| message.contains("日本語 includes invalid character.")));
+        assert!(messages.iter().any(|message| message.contains("ｱ.log includes invalid character.")));
+        assert!(!messages.iter().any(|message| message.contains("hidden.log")));
+
+        // The root is part of the full-byte capacity: 57 + 200 is accepted, 58 + 200 is not.
+        let root = format!("Y:\\{}\\", "r".repeat(53));
+        let mut search = Search::start(&root, dir.path()).unwrap();
+        messages.clear();
+        while !search.step(&backend::fs::NativeFs, &NativeClock, &mut messages) {}
+        assert_eq!(search.into_files().len(), 1);
+        let root = format!("Y:\\{}\\", "r".repeat(54));
+        let mut search = Search::start(&root, dir.path()).unwrap();
+        messages.clear();
+        while !search.step(&backend::fs::NativeFs, &NativeClock, &mut messages) {}
+        assert!(search.into_files().is_empty());
+        assert!(messages.contains(&format!("{root}{accepted} is too long.")));
     }
 
     #[test]
@@ -300,13 +369,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.bin");
         fs::write(&path, vec![7u8; 70_000]).unwrap();
-        let mut file = UploadFile::open(&path, r"Y:\G\big.bin", "big.bin", 20 << 20, 2).ok().unwrap();
+        let mut file =
+            UploadFile::open(&backend::fs::NativeFs, &NativeClock, &path, r"Y:\G\big.bin", "big.bin", 20 << 20, 2)
+                .ok()
+                .unwrap();
         assert_eq!(file.total_segments, 2);
         assert_eq!(file.md5.len(), 32);
         assert_eq!(file.read_segment(2).unwrap().len(), 70_000 - 65_536);
-        assert!(matches!(UploadFile::open(&path, "c", "big.bin", 20 << 20, 3), Err(UploadFail::Drop(_))));
-        assert!(matches!(UploadFile::open(&path, "c", "big.bin", 1000, 1), Err(UploadFail::Drop(_))));
-        assert!(matches!(UploadFile::open(&dir.path().join("none"), "c", "none", 1000, 1), Err(UploadFail::Keep(_))));
+        assert!(matches!(
+            UploadFile::open(&backend::fs::NativeFs, &NativeClock, &path, "c", "big.bin", 20 << 20, 3),
+            Err(UploadFail::Drop(_))
+        ));
+        assert!(matches!(
+            UploadFile::open(&backend::fs::NativeFs, &NativeClock, &path, "c", "big.bin", 1000, 1),
+            Err(UploadFail::Drop(_))
+        ));
+        assert!(matches!(
+            UploadFile::open(&backend::fs::NativeFs, &NativeClock, &dir.path().join("none"), "c", "none", 1000, 1),
+            Err(UploadFail::Keep(_))
+        ));
+        assert!(!dir.path().join("none").exists(), "the existence gate precedes OPEN_ALWAYS");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn upload_blocks_existing_and_new_writers_until_the_file_is_closed() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("active.log");
+        fs::write(&path, b"log contents").unwrap();
+        let writer = fs::OpenOptions::new().write(true).share_mode(7).open(&path).unwrap();
+        assert!(matches!(
+            UploadFile::open(&backend::fs::NativeFs, &NativeClock, &path, "c", "active.log", 1024, 1),
+            Err(UploadFail::Keep(_))
+        ));
+        drop(writer);
+        let file =
+            UploadFile::open(&backend::fs::NativeFs, &NativeClock, &path, "c", "active.log", 1024, 1).ok().unwrap();
+        assert!(fs::OpenOptions::new().write(true).share_mode(7).open(&path).is_err());
+        assert!(fs::remove_file(&path).is_err());
+        drop(file);
+        assert!(fs::OpenOptions::new().write(true).share_mode(7).open(&path).is_ok());
     }
 
     #[test]
@@ -314,10 +418,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.log");
         fs::write(&path, b"x").unwrap();
-        let stamp = file_stamp(fs::metadata(&path).unwrap().modified().unwrap());
-        assert_eq!(delete_if_unchanged(&path, "c", "19990101000000"), None);
+        let stamp = file_stamp(fs::metadata(&path).unwrap().modified().unwrap(), &NativeClock);
+        assert_eq!(delete_if_unchanged(&backend::fs::NativeFs, &NativeClock, &path, "c", "19990101000000"), None);
+        let mut restricted = backend::mock::fs::SimFs::new(dir.path());
+        restricted.set_open_error(path.clone(), 5);
+        assert!(restricted.metadata(&path).is_ok());
+        assert_eq!(delete_if_unchanged(&restricted, &NativeClock, &path, "c", &stamp), None);
+        assert!(path.exists(), "metadata access is insufficient without data-read eligibility");
         assert!(path.exists());
-        assert_eq!(delete_if_unchanged(&path, "c", &stamp), None);
+        assert_eq!(delete_if_unchanged(&backend::fs::NativeFs, &NativeClock, &path, "c", &stamp), None);
         assert!(!path.exists());
     }
 }

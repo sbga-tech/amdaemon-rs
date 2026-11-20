@@ -1,0 +1,52 @@
+[package]
+name = "amdaemon-bin"
+description = "The amdaemon executable: the daemon library on the platform's process services and backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+# `amdaemon.exe`, the name the launcher and segatools' injector start.
+name = "amdaemon"
+path = "src/main.rs"
+
+[dependencies]
+# The daemon this executable runs.
+amdaemon-server.workspace = true
+# The exchange with the game: the original's `amdipc`.
+amdaemon-proto.workspace = true
+# The platform's external interfaces and IPC objects.
+backend = { workspace = true, features = ["full"] }
+# The daemon's libam.
+libam.workspace = true
+# The log subscriber is installed here, the only place that owns the process.
+tracing.workspace = true
+
+[target.'cfg(not(windows))'.dependencies]
+# The single-instance lock of host-side process models (`launch.rs`); Windows needs the unprefixed mutex.
+named-lock = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+# Win32 APIs of the daemon's hidden window, console, session-local launch mutex and fatal breakpoint.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_Security",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# Owned UTF-16 strings of the console title.
+widestring = { version = "1.2", default-features = false, features = ["alloc"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

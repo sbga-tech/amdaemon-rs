@@ -9,6 +9,8 @@
 //! 3. the tree is validated into the typed [`Config`] and the cross-section rules are checked ([`mixed`]);
 //! 4. [`LoadedConfig`] is derived from it. The full [`Config`] stays inside the loader for the later conversion
 //!    into libam's `AppConfig`.
+//!
+//! File opens use the cabinet Fs owned by the loader; path mapping does not apply EWF to directories.
 
 pub mod allnet;
 pub mod basic;
@@ -31,7 +33,6 @@ mod reader;
 mod relation;
 
 use std::fmt;
-use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Instant;
 
@@ -82,6 +83,8 @@ pub enum LoadError {
     /// A merge exception (`Config merge error (<file>) at "<path>". <what>`), fatal in the original and never
     /// converted into a result code. The `-m` dump is not written for it.
     Merge(String),
+    /// A picojson number converted to a nonfinite double; fatal before key selection and dump.
+    NumberOverflow(String),
 }
 
 impl fmt::Display for LoadError {
@@ -89,13 +92,20 @@ impl fmt::Display for LoadError {
         match self {
             Self::CannotOpen(file) => write!(f, "Cannot open \"{file}\"."),
             Self::InvalidFormat(text) => write!(f, "Cannot parse {text}"),
-            Self::InvalidValue(text) | Self::Merge(text) => f.write_str(text),
+            Self::InvalidValue(text) | Self::Merge(text) | Self::NumberOverflow(text) => f.write_str(text),
             Self::InvalidModel(model) => write!(f, "invalid model type. ({model})"),
         }
     }
 }
 
 impl std::error::Error for LoadError {}
+
+impl LoadError {
+    /// Whether the original unwinds out of the cabinet callback instead of returning code 2/3/4.
+    pub fn is_fatal(&self) -> bool {
+        matches!(self, Self::InvalidModel(_) | Self::Merge(_) | Self::NumberOverflow(_))
+    }
+}
 
 impl From<reader::ConfigError> for LoadError {
     fn from(error: reader::ConfigError) -> Self {
@@ -146,7 +156,13 @@ fn tag_key() -> String {
 impl Config {
     /// Validates the merged tree: `common`, then the other sections in the original's fixed order, then the
     /// prelude and the cross-section rules.
-    fn from_tree(tree: &Map, exe_dir: &str, region: u32, tag_key: &str) -> Result<Self, LoadError> {
+    fn from_tree(
+        tree: &Map,
+        exe_dir: &str,
+        region: u32,
+        tag_key: &str,
+        files: &dyn backend::Fs,
+    ) -> Result<Self, LoadError> {
         let common = Common::parse(tree)?;
         let max_player = common.max_player;
         let mut cfg = Self { common, ..Self::default() };
@@ -187,7 +203,7 @@ impl Config {
         }
         cfg.credit.fill_coin_box_assign(max_player);
 
-        mixed::validate(&mut cfg).map_err(LoadError::InvalidValue)?;
+        mixed::validate(&mut cfg, files).map_err(LoadError::InvalidValue)?;
         Ok(cfg)
     }
 
@@ -239,11 +255,20 @@ impl Config {
 }
 
 /// Reads, parses and merges the selected files into `tree`.
-fn merge_files(paths: &[String], board: &Board, tag_key: &str, tree: &mut Map) -> Result<(), LoadError> {
+fn merge_files(
+    files: &dyn backend::Fs,
+    paths: &[String],
+    board: &Board,
+    tag_key: &str,
+    tree: &mut Map,
+) -> Result<(), LoadError> {
     let mut matched = false;
     for file in paths {
-        let text = std::fs::read(Path::new(file)).map_err(|_| LoadError::CannotOpen(file.clone()))?;
-        let root = Json::parse(&text).map_err(|error| LoadError::InvalidFormat(format!("\"{file}\": {error}")))?;
+        let text = files.read(&files.map(file)).map_err(|_| LoadError::CannotOpen(file.clone()))?;
+        let root = Json::parse(&text).map_err(|error| match error {
+            json::ParseError::Syntax => LoadError::InvalidFormat(format!("\"{file}\": {error}")),
+            json::ParseError::Overflow => LoadError::NumberOverflow(format!("\"{file}\": {error}")),
+        })?;
         let condition = Condition::parse(&root)?;
         if !condition.matches(board) {
             continue;
@@ -260,14 +285,14 @@ fn merge_files(paths: &[String], board: &Board, tag_key: &str, tree: &mut Map) -
 }
 
 /// `-m`: the merged tree, pretty-printed. A path that cannot be written is silently skipped.
-fn write_dump(path: &str, tree: &Map) {
+fn write_dump(files: &dyn backend::Fs, path: &str, tree: &Map) {
     if !path.is_empty() {
-        let _ = std::fs::write(path, json::dump_pretty(tree));
+        let _ = files.write(&files.map(path), &json::dump_pretty(tree));
     }
 }
 
 /// The whole load: files, merge, dump, validation.
-fn load_config(request: &ConfigLoadRequest<'_>) -> Result<Config, LoadError> {
+fn load_config(files: &dyn backend::Fs, request: &ConfigLoadRequest<'_>) -> Result<Config, LoadError> {
     if !(1..=MAX_MODEL).contains(&request.model) {
         return Err(LoadError::InvalidModel(request.model));
     }
@@ -282,11 +307,11 @@ fn load_config(request: &ConfigLoadRequest<'_>) -> Result<Config, LoadError> {
 
     let tag_key = tag_key();
     let mut tree = Map::new();
-    let merged = merge_files(paths, &board, &tag_key, &mut tree);
-    // The dump follows the file loop whatever its result, but not a merge exception.
-    if !matches!(merged, Err(LoadError::Merge(_))) {
-        write_dump(request.merged_dump_path, &tree);
+    let merged = merge_files(files, paths, &board, &tag_key, &mut tree);
+    // Result-code failures still dump the partial tree; fatal exceptions unwind before the dump.
+    if !merged.as_ref().is_err_and(|error| error.is_fatal()) {
+        write_dump(files, request.merged_dump_path, &tree);
     }
     merged?;
-    Config::from_tree(&tree, request.exe_dir, request.region, &tag_key)
+    Config::from_tree(&tree, request.exe_dir, request.region, &tag_key, files)
 }

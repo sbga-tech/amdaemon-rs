@@ -1,6 +1,8 @@
 //! NetDeliver (`am::netdeliver::Manager`, `spec/libam/network.md` part D): the manager that starts and stops the
 //! download engine ([`Fetcher`]) and publishes its records.
+use std::cell::RefCell;
 
+use crate::appimage::icf::{self, IcfSet};
 use crate::appimage::{AppImageProperty, PropertyKind};
 use crate::config::NetDeliverConfig;
 use crate::network::{DELIVERY_SOURCE_CAPACITY, DownloadProgress, ImageInfo, ImageKind, TimeInfo};
@@ -11,11 +13,10 @@ use super::deliver_fetcher::{APP, AuthParams, DownloadUi, DownloadUiParams, Fetc
 use crate::master::Master;
 use crate::module::{Cx, ErrorCell, Lifecycle, StateWord};
 use crate::registry_keys::MOUNT_KEY;
-use backend::{KeyMode, RegValue, Registry};
+use backend::{KeyMode, RegValue, Registry, RegistryOptions};
 
-/// Registry key of the DownloadUi mailbox (`amsDownloadUi*`). [INFERENCE] The binary's storage medium is not
-/// recovered (`network.md` L.9.7); a volatile key next to the other system properties is used.
-const DOWNLOAD_UI_KEY: &str = r"System\SEGA\SystemProperty\DownloadUi";
+/// Native DownloadUi mailbox key; its literal case also determines the case-sensitive amy mutex name.
+const DOWNLOAD_UI_KEY: &str = r"System\SEGA\SystemProperty\downloadui";
 /// The stopwatch of the publish step (`elapsed > 1` whole seconds).
 const PUBLISH_MS: u64 = 2_000;
 /// The idle time-out before the fetcher is started without parameters (D.4.3).
@@ -27,14 +28,12 @@ const AUTH_DATA_MAX: usize = 1535;
 /// What the manager reads from other modules each frame.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeliverInputs {
-    /// Keychip serial text (HTTP user agent, report `serial`).
-    pub serial: String,
-    /// The system game id.
-    pub game_id: String,
-    /// The system platform id (three characters).
-    pub platform_id: String,
     /// The RTC server-time flag (`amRtcIsServerSync`).
     pub server_time_synced: bool,
+    /// RTC server-notation seconds since1970 for the bandwidth schedule.
+    pub server_time: i64,
+    /// RTC location bias, independent of the host's active local zone.
+    pub location_bias: i32,
     /// `isLanAvailable` of the active network manager (local mode only).
     pub lan_available: bool,
 }
@@ -54,8 +53,8 @@ pub struct DeliverAuthParam {
     pub line_code: u32,
     /// Slot 7: the `auth_data` blob.
     pub auth_data: String,
-    /// Slot 8: the `app|option` instruction URIs.
-    pub uri: Option<String>,
+    /// Slot 8: raw native `app|option` instruction-key bytes.
+    pub uri: Option<Vec<u8>>,
 }
 
 /// `am::netdeliver::LocalParam` (D.5.2).
@@ -77,28 +76,43 @@ impl LocalParam {
             auth_time: self.network_ready.then_some(self.start),
             line_code: 2,
             auth_data: String::new(),
-            uri: Some(self.key.clone()),
+            uri: Some(self.key.as_bytes().to_vec()),
         }
     }
 }
 
 /// The DownloadUi registry mailbox.
 struct RegistryDownloadUi<'a> {
-    registry: &'a mut dyn Registry,
+    registry: &'a RefCell<&'a mut (dyn Registry + 'static)>,
 }
 
 impl DownloadUi for RegistryDownloadUi<'_> {
     fn write(&mut self, params: &DownloadUiParams) -> bool {
         let values = [
-            ("InitialState", params.initial_state),
             ("DownloadVersion", params.download_version),
             ("UpdateVersion", params.update_version),
-            ("IsServer", params.is_server),
-            ("ShowWarning", params.show_warning),
+            ("IsServer", u32::from(params.is_server != 0)),
+            ("ShowWarning", u32::from(params.show_warning != 0)),
+            ("InitialState", params.initial_state),
         ];
-        values.iter().all(|(name, value)| {
-            self.registry.write(DOWNLOAD_UI_KEY, KeyMode::CreateVolatile, name, &RegValue::Dword(*value)).is_ok()
-        })
+        let mut success = true;
+        for (name, value) in values {
+            success &= self
+                .registry
+                .borrow_mut()
+                .write(DOWNLOAD_UI_KEY, KeyMode::CreateVolatile, name, &RegValue::Dword(value))
+                .is_ok();
+        }
+        success &= self
+            .registry
+            .borrow_mut()
+            .write(DOWNLOAD_UI_KEY, KeyMode::CreateVolatile, "AuthParam", &RegValue::Binary(params.auth_param.to_vec()))
+            .is_ok();
+        success
+    }
+
+    fn app_loader_count(&mut self) -> Result<u32, backend::RegistryError> {
+        Master::try_app_loader_count(&mut **self.registry.borrow_mut())
     }
 }
 
@@ -120,6 +134,9 @@ pub struct NetDeliver {
     idle_armed: bool,
     idle_since_ms: u64,
     publish_since_ms: u64,
+    /// Construction-time native AMFS root and validated keychip identity, independent of later registry changes.
+    base: String,
+    serial: String,
     /// "reason 2" (`N+352`): the engine asked for the download UI.
     reason2: bool,
     /// `N+348`: 0 unknown, 1 nothing to do, 2 exit required.
@@ -196,6 +213,8 @@ impl NetDeliver {
             life: Lifecycle::default(),
             config: NetDeliverConfig::default(),
             fetcher: None,
+            base: String::new(),
+            serial: String::new(),
             param_valid: false,
             running: false,
             phase: 0,
@@ -221,7 +240,7 @@ impl NetDeliver {
             self.life.finish_setup();
             return;
         }
-        let civil = cx.clock.local_now().civil();
+        let civil = crate::time::DateTime::from(cx.clock.local_now()).civil();
         self.local.start = Tm {
             sec: civil.second as i32,
             min: civil.minute as i32,
@@ -245,7 +264,34 @@ impl NetDeliver {
                 Ok(RegValue::Dword(value)) => value,
                 _ => 0,
             };
-            self.fetcher = Some(Fetcher::new(is_done));
+            let options = RegistryOptions::read(MOUNT_KEY, KeyMode::CreateVolatile, "AMFS");
+            self.base =
+                cx.backend.registry.read_text(MOUNT_KEY, options, "AMFS", 8).unwrap_or_else(|_| r"D:\".to_owned());
+            match Fetcher::new(is_done, cx.backend) {
+                Ok(fetcher) => {
+                    const KEY: &str = r"System\Sega\SystemProperty\keychip";
+                    let options = RegistryOptions::read(KEY, KeyMode::Open, "keychipId");
+                    let serial = cx
+                        .backend
+                        .registry
+                        .query_raw(KEY, options, "keychipId", Some(3), 17)
+                        .ok()
+                        .filter(|raw| raw.bytes.len() == 16)
+                        .and_then(|raw| crate::platform::serial::short_serial(&raw.bytes));
+                    let Some(serial) = serial else {
+                        self.life.error.set(4105, 0);
+                        self.life.finish_setup();
+                        return;
+                    };
+                    self.serial = serial;
+                    self.fetcher = Some(fetcher);
+                }
+                Err(_) => {
+                    self.life.error.set(4105, 0);
+                    self.life.finish_setup();
+                    return;
+                }
+            }
             self.publish_since_ms = now_ms;
             self.life.finish_setup();
         }
@@ -320,7 +366,7 @@ impl NetDeliver {
         self.auth = AuthParams {
             auth_time,
             line_type,
-            uri: param.uri.as_deref().unwrap_or_default().chars().take(URI_MAX).collect(),
+            uri: param.uri.as_deref().unwrap_or_default().iter().copied().take(URI_MAX).collect(),
             auth_data: param.auth_data.chars().take(AUTH_DATA_MAX).collect(),
             aws: self.config.use_aws_signature,
         };
@@ -385,26 +431,28 @@ impl NetDeliver {
     fn run_fetcher(&mut self, cx: &mut Cx<'_>, inputs: &DeliverInputs, now_ms: u64) {
         let Some(fetcher) = self.fetcher.as_mut() else { return };
         let backend = &mut *cx.backend;
-        let Ok(RegValue::Text(mut base)) = backend.registry.read(MOUNT_KEY, KeyMode::CreateVolatile, "AMFS") else {
-            return;
+        let base = &self.base;
+        let icf_paths = match (icf::paths(backend, IcfSet::Normal), icf::paths(backend, IcfSet::Backup)) {
+            (Ok(normal), Ok(backup)) => Some([normal, backup]),
+            _ => None,
         };
-        if !base.ends_with('\\') {
-            base.push('\\');
-        }
-        let app_loader_count = Master::app_loader_count(&mut *backend.registry);
-        let now = cx.clock.local_now();
-        let mut ui = RegistryDownloadUi { registry: &mut *backend.registry };
+
+        let now = crate::time::DateTime::from(cx.clock.local_now());
+        let registry = RefCell::new(&mut *backend.registry);
+        let mut ui = RegistryDownloadUi { registry: &registry };
         let mut io = Io {
             http: &mut *backend.http,
             paths: &*backend.fs,
-            base: &base,
+            base,
+            icf_paths: icf_paths.as_ref(),
             now_ms,
             now,
-            serial: &inputs.serial,
-            game_id: &inputs.game_id,
-            platform_id: &inputs.platform_id,
+            serial: &self.serial,
+            registry: &registry,
             server_time_synced: inputs.server_time_synced,
-            app_loader_count,
+            utc_now: crate::time::DateTime::from(cx.clock.utc_now()),
+            location_bias: inputs.location_bias,
+            server_now: crate::time::DateTime(719_162 * 86_400_000_000 + inputs.server_time * 1_000_000),
             download_ui: &mut ui,
         };
         fetcher.step(&mut io);

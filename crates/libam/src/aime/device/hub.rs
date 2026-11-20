@@ -1,5 +1,6 @@
 //! The reader manager core (`spec/libam/aime.md` E.2, D.6): per-port command queue with one outstanding command,
-//! response routing by `dst`, command timeouts and the unit state every stepper works on.
+//! response routing, timeouts and lazy exclusive COM ownership. Contexts survive contention; acquisition happens
+//! at send time and the receive cycle releases idle ownership after the reader/LED hold interval.
 
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -13,6 +14,10 @@ use backend::{SerialPort, SerialPorts, SerialSettings};
 const QUEUE_MAX: usize = 30;
 /// A sent head command that did not complete within this time clears the queue (D.6.2 slot deadline).
 const SLOT_TIMEOUT_MS: u64 = 1950;
+/// Failed send attempts before the port's queue is failed ("Data Send Retry Error", D.6 send retry).
+const SEND_ATTEMPTS: u8 = 4;
+/// Least time between two send attempts.
+const SEND_RETRY_MS: u64 = 16;
 
 /// A frame waiting for or in flight on a port.
 struct Queued {
@@ -28,11 +33,17 @@ struct Queued {
 /// One COM port (`0x41E0` byte port context).
 struct Port {
     com: u16,
-    open: bool,
+    /// Physical ownership is independent of the persistent port context.
     line: Option<Box<dyn SerialPort>>,
     asm: Assembler,
     seq: u8,
     queue: VecDeque<Queued>,
+    last_activity: u64,
+    hold_ms: u64,
+    /// Failed attempts at sending the head so far.
+    failed_sends: u8,
+    /// No send attempt before this time.
+    retry_at: u64,
 }
 
 /// The state of one reader unit (`cAiMeNFCRW`, E.3.1).
@@ -111,6 +122,7 @@ pub(super) struct Unit {
     pub file_hw: String,
     pub file_fw: String,
     pub images: [Option<Vec<u8>>; 2],
+    pub file_names: [String; 3],
     /// File version bytes `[41300 + generation]`: LED/gen 1 at 1, gen 2 at 2, gen 3 at 3.
     pub file_version: [u8; 4],
     pub fw_index: u32,
@@ -173,6 +185,7 @@ impl Unit {
             file_hw: String::new(),
             file_fw: String::new(),
             images: [None, None],
+            file_names: Default::default(),
             file_version: [0xFF; 4],
             fw_index: 0,
             fw_restarted: false,
@@ -227,42 +240,39 @@ impl Hub {
         }
     }
 
-    /// 8N1, no flow control, DTR asserted, a one-second write timeout (`spec/libam/aime.md` D.2).
+    /// 8N1, no flow control, DTR asserted, no native write timeout (`spec/libam/aime.md` D.2).
     fn settings(&self) -> SerialSettings {
-        SerialSettings {
-            baud: self.baud,
-            dtr: true,
-            write_timeout: Duration::from_millis(1000),
-            ..SerialSettings::default()
-        }
+        SerialSettings { baud: self.baud, dtr: true, ..SerialSettings::default() }
     }
 
-    /// Opens the distinct ports; returns `(opened, failed)`.
-    pub fn open(&mut self, ids: &[u32]) -> (Vec<u16>, Vec<u16>) {
-        let mut opened = Vec::new();
-        let mut failed = Vec::new();
-        let settings = self.settings();
+    /// Creates unopened contexts for the distinct COM numbers; binding never depends on physical acquisition.
+    pub fn open(&mut self, ids: &[u32]) -> Vec<u16> {
+        let mut created = Vec::new();
         for id in ids {
             let com = (id % 1000) as u16;
             if self.ports.iter().any(|port| port.com == com) {
                 continue;
             }
-            let line = self.serial.open(com, &settings).ok();
-            let open = line.is_some();
-            self.ports.push(Port { com, open, line, asm: Assembler::default(), seq: 0, queue: VecDeque::new() });
-            if open {
-                opened.push(com);
-            } else {
-                failed.push(com);
-            }
+            self.ports.push(Port {
+                com,
+                line: None,
+                asm: Assembler::default(),
+                seq: 0,
+                queue: VecDeque::new(),
+                last_activity: 0,
+                hold_ms: 0,
+                failed_sends: 0,
+                retry_at: 0,
+            });
+            created.push(com);
         }
-        (opened, failed)
+        created
     }
 
-    /// Binds (or rebinds) the unit of `id`; `None` when its port is not open.
+    /// Binds (or rebinds) the unit of `id`; `None` only when no context exists for its COM number.
     pub fn bind(&mut self, id: u32, mut config: ReaderConfig) -> Option<usize> {
         let com = (id % 1000) as u16;
-        let port = self.ports.iter().position(|port| port.com == com && port.open)?;
+        let port = self.ports.iter().position(|port| port.com == com)?;
         config.command_timeout_ms = config.command_timeout_ms.clamp(1000, 1900);
         config.board_timeout_ms = config.board_timeout_ms.max(2000);
         let seed = u64::from(id).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -359,12 +369,17 @@ impl Hub {
         unit.rw = false;
     }
 
-    /// One manager cycle for every open port: send the queue head, drain the line, dispatch, time out.
+    /// Every sequencer step refreshes the activity latch, even if its rw flag was already set.
+    pub(super) fn touch_reader(&mut self, u: usize, now: u64) {
+        let unit = &mut self.units[u];
+        unit.rw = true;
+        self.ports[unit.port].last_activity = now;
+    }
+
+    /// One manager cycle for every context, including those waiting to acquire the physical port.
     pub fn pump(&mut self, now: u64) {
         for index in 0..self.ports.len() {
-            if self.ports[index].open {
-                self.pump_port(index, now);
-            }
+            self.pump_port(index, now);
         }
     }
 
@@ -376,34 +391,64 @@ impl Hub {
         self.send_head(index, now);
         self.receive(index, now);
         self.time_out(index, now);
+        self.release_idle(index, now);
     }
 
+    /// Sends the head (`dataSend`): at most 4 failed attempts 16 ms apart, then the queue fails. The original makes
+    /// them on its COM-port thread, so the frame never waits; here each pump makes at most one attempt.
     fn send_head(&mut self, index: usize, now: u64) {
-        if self.ports[index].queue.front().is_none_or(|head| head.sent_at.is_some()) {
+        if self.ports[index].queue.front().is_none_or(|head| head.sent_at.is_some()) || now < self.ports[index].retry_at
+        {
             return;
         }
-        let frame = self.ports[index].queue.front().expect("queue head").frame.clone();
-        let mut line = self.ports[index].line.take();
-        let result = match line.as_mut() {
-            Some(port) => write_frame(port.as_mut(), &frame),
-            None => Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "COM port not open")),
-        };
-        self.ports[index].line = line;
-        match result {
-            Ok(()) => {
-                let head = self.ports[index].queue.front_mut().expect("queue head");
-                head.sent_at = Some(now);
-                if let Some(owner) = head.owner {
-                    let unit = &mut self.units[owner];
-                    unit.deadline = now + u64::from(unit.timer_ms);
-                    unit.timer_armed = true;
-                }
-            }
-            Err(_) => self.fail_port(index),
+        let settings = self.settings();
+        let port = &mut self.ports[index];
+        if port.line.is_none() {
+            port.line = self.serial.open(port.com, &settings).ok();
         }
+        let sent = match (port.line.as_mut(), port.queue.front()) {
+            (Some(line), Some(head)) => write_frame(line.as_mut(), &head.frame).is_ok(),
+            _ => false,
+        };
+        if !sent {
+            port.failed_sends += 1;
+            port.retry_at = now + SEND_RETRY_MS;
+            if port.failed_sends >= SEND_ATTEMPTS {
+                self.fail_port(index);
+            }
+            return;
+        }
+        port.failed_sends = 0;
+        if let Some(head) = port.queue.front_mut() {
+            head.sent_at = Some(now);
+            port.last_activity = now;
+            port.hold_ms = if matches!(head.cmd, 0x80 | 0x81) { 350 } else { 2100 };
+            if let Some(owner) = head.owner {
+                let unit = &mut self.units[owner];
+                unit.deadline = now + u64::from(unit.timer_ms);
+                unit.timer_armed = true;
+            }
+        }
+    }
+
+    /// An idle receive cycle clears stale rw flags before releasing the exclusive handle. Queued work and
+    /// outstanding commands keep ownership; an rw transition or received bytes restarts the hold interval.
+    fn release_idle(&mut self, index: usize, now: u64) {
+        let port = &mut self.ports[index];
+        if port.line.is_none() || !port.queue.is_empty() || now <= port.last_activity + port.hold_ms {
+            return;
+        }
+        for unit in self.units.iter_mut().filter(|unit| unit.port == index) {
+            unit.rw = false;
+        }
+        port.line = None;
+        port.asm = Assembler::default();
     }
 
     fn receive(&mut self, index: usize, now: u64) {
+        if self.ports[index].queue.front().is_none_or(|head| head.owner.is_none() || head.sent_at.is_none()) {
+            return;
+        }
         let mut line = self.ports[index].line.take();
         let mut responses = Vec::new();
         let mut failed = false;
@@ -422,7 +467,10 @@ impl Hub {
                 let mut buf = vec![0u8; waiting.min(512)];
                 match port.read(&mut buf) {
                     Ok(0) => break,
-                    Ok(count) => responses.extend(self.ports[index].asm.push(&buf[..count])),
+                    Ok(count) => {
+                        self.ports[index].last_activity = now;
+                        responses.extend(self.ports[index].asm.push(&buf[..count]));
+                    }
                     Err(_) => {
                         failed = true;
                         break;
@@ -450,26 +498,22 @@ impl Hub {
         }
         let Some(owner) = head.owner else { return };
         port.queue.pop_front();
-        if response.status == 3 && response.cmd != 0x70 && response.cmd != 0x71 {
-            self.reset_port(index, now);
+        if response.status == 3 {
+            self.reset_port(index, owner, now);
         }
         let unit = &mut self.units[owner];
         unit.pending = false;
         unit.response = Some(response);
     }
 
-    /// Status 3 ("COMPORT INITIALIZE"): recreate the port and clear the initialised flag of its units.
-    fn reset_port(&mut self, index: usize, _now: u64) {
-        self.ports[index].line = None;
-        let com = self.ports[index].com;
-        let settings = self.settings();
-        let line = self.serial.open(com, &settings).ok();
-        self.ports[index].open = line.is_some();
-        self.ports[index].line = line;
-        self.ports[index].asm = Assembler::default();
-        for unit in self.units.iter_mut().filter(|unit| unit.port == index) {
-            unit.initialised = false;
-        }
+    /// Status 3 recreates an unopened transport before command-specific handling. Only the responding reader's
+    /// initialised flag is cleared; other units sharing its persistent queue remain bound.
+    fn reset_port(&mut self, index: usize, owner: usize, now: u64) {
+        let port = &mut self.ports[index];
+        port.line = None;
+        port.asm = Assembler::default();
+        port.last_activity = now;
+        self.units[owner].initialised = false;
     }
 
     /// The sent head did not complete within the slot deadline: every waiting unit gets the error flag and the queue
@@ -486,10 +530,13 @@ impl Hub {
     /// Clears the queue of a port and flags all waiting units.
     fn fail_port(&mut self, index: usize) {
         let port = &mut self.ports[index];
+        port.failed_sends = 0;
+        port.retry_at = 0;
         for entry in port.queue.drain(..) {
             if let Some(owner) = entry.owner {
                 let unit = &mut self.units[owner];
                 unit.unit_error = true;
+                unit.forced_expiry = true;
                 unit.pending = false;
                 unit.rw = false;
             }
@@ -508,12 +555,10 @@ pub(super) fn printable(bytes: &[u8]) -> [u8; 4] {
     name
 }
 
-/// Writes a frame and waits up to a second for the port to accept it.
+/// Waits for native write completion without adding a separate one-second drain deadline. The command response
+/// timer is independent and is armed only after this completes.
 fn write_frame(port: &mut dyn SerialPort, frame: &[u8]) -> std::io::Result<()> {
     port.write(frame)?;
-    match port.drain(Duration::from_millis(1000)) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "serial write timed out")),
-        Err(error) => Err(error),
-    }
+    while !port.drain(Duration::MAX)? {}
+    Ok(())
 }

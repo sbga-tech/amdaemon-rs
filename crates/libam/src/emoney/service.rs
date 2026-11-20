@@ -1,6 +1,6 @@
-//! The alive checks and the reports to the sales-management site (`spec/libam/payment.md` PayEmSvc 8, 9 and 10).
-//! The original runs them as sequencers on the Manager's runner; here every step runs to completion inside the frame
-//! that starts it, which the blocking backend HTTP client allows. The timers are the stopwatches of the alive object.
+//! Alive checks and reports to the sales-management site (`spec/libam/payment.md` PayEmSvc 8, 9 and 10).
+//! CheckBrands owns the SDK callbacks until final completion; only then may CheckSetting and reports run.
+//! HTTP steps remain synchronous at the existing backend boundary, while SDK waits never block a frame.
 
 use super::deal_log::{FLAG_REPORTED, FLAG_UNKNOWN};
 use super::sms::{self, Check, SaleRecord, Service};
@@ -45,6 +45,11 @@ pub(super) struct Alive {
     counter_retry: bool,
     /// SendCounter `+76 == 1`.
     counter_notification: bool,
+    /// An accepted CheckBrands request owns the listener until final completion.
+    pub(super) check_pending: bool,
+    check_ok: bool,
+    check_all: bool,
+    pub(super) check_done: Option<bool>,
 }
 
 impl Alive {
@@ -91,21 +96,40 @@ impl EMoney {
         self.info.as_ref().is_some_and(|info| !info.is_registered() && !info.url().is_empty())
     }
 
-    /// `0x14027D840` (`start_all` false) and `0x14027D900` (`start_all` true): `[C, T]` run to completion. The result
-    /// is the status of the sequence: the service check, CheckSetting and, with `start_all`, the three reports.
-    pub(super) fn start_alive(&mut self, cx: &mut Cx<'_>, start_all: bool) -> bool {
+    /// Starts `[C, T]`; acceptance is not service availability. Consumers wait for `check_done`.
+    pub(super) fn start_alive(&mut self, cx: &mut Cx<'_>, start_all: bool) {
+        if self.alive_run.check_pending {
+            return;
+        }
         let registered = self.info.as_ref().is_some_and(super::deal_log::EmoneyInfo::is_registered);
         if self.alive_run.mode == 0 || !registered {
             self.alive_run.mode = 1;
         }
         self.alive_run.start_at = self.tick_ms;
+        self.alive_run.check_at = self.tick_ms;
+        self.alive_run.check_done = None;
+        self.alive_run.check_ok = false;
+        self.alive_run.check_all = start_all;
         self.restore_service();
-        self.service_check(cx);
+        if self.hub.abort {
+            self.alive_run.service_ok = false;
+            self.finish_alive(cx);
+            return;
+        }
+        cx.backend.thinca.prelude();
+        self.alive_run.check_pending = cx.backend.thinca.check_brands() == 0;
+        if !self.alive_run.check_pending {
+            self.alive_run.service_ok = false;
+            self.finish_alive(cx);
+        }
+    }
+
+    fn finish_alive(&mut self, cx: &mut Cx<'_>) {
         let mut ok = self.alive_run.service_ok;
         if ok {
             ok = self.setting_check(cx);
         }
-        if ok && start_all {
+        if ok && self.alive_run.check_all {
             ok = self.report_all(cx);
         }
         self.stamp_upkeep();
@@ -114,8 +138,8 @@ impl EMoney {
             self.alive_run = Alive::default();
             self.restore_report_block();
         }
+        self.alive_run.check_done = Some(ok);
         self.sync_site();
-        ok
     }
 
     /// 4.4: a registered terminal that just booted widens the stored URL into the service.
@@ -132,12 +156,24 @@ impl EMoney {
         self.service.report.rw_adapter_version = "1.0.3.0".to_owned();
     }
 
-    /// `SC` (9.3): the SDK's `checkBrands`; `A+528` takes its outcome.
-    fn service_check(&mut self, cx: &mut Cx<'_>) {
-        cx.backend.thinca.prelude();
-        let code = cx.backend.thinca.check_brands();
-        self.alive_run.service_ok = code == 0 && !self.hub.abort;
-        self.alive_run.check_at = self.tick_ms;
+    /// Preliminary code and mask determine availability; final releases ownership before HTTP continuation.
+    pub(super) fn service_record(&mut self, cx: &mut Cx<'_>, record: &super::thinca::ResultRecord, last: bool) {
+        if last {
+            self.alive_run.check_pending = false;
+            self.alive_run.service_ok = self.alive_run.check_ok && !self.hub.abort;
+            self.finish_alive(cx);
+        } else if !self.hub.abort {
+            match record.code {
+                0 | 300..=399 => self.alive_run.check_ok = true,
+                203 | 204 => self.alive_run.check_ok = false,
+                _ => {}
+            }
+            for entry in 0..9 {
+                let present = super::deal_log::sdk_brand_of_entry(entry)
+                    .is_some_and(|brand| record.brand_mask & (1 << brand) != 0);
+                self.brands.set_flag(entry, super::FLAG_USABLE, present);
+            }
+        }
     }
 
     /// `TC` (8.4): CheckSetting; `true` when it is not applicable (no terminals URL) or succeeded.
@@ -379,7 +415,7 @@ impl EMoney {
             self.alive_run.mode = 0;
             return;
         }
-        if !self.inputs.online || self.alive_run.mode == 0 || self.flow.is_some() {
+        if !self.inputs.online || self.alive_run.mode == 0 || self.flow.is_some() || self.alive_run.check_pending {
             return;
         }
         let registered = info.is_registered();
@@ -420,11 +456,7 @@ impl EMoney {
             && settings.product_code.is_some()
             && elapsed(self.alive_run.counter_at) >= REPORT_INTERVAL_MS;
         if service_due {
-            self.service_check(cx);
-            if self.alive_run.service_ok {
-                self.setting_check(cx);
-            }
-            self.stamp_upkeep();
+            self.start_alive(cx, false);
         } else if setting_due {
             self.setting_check(cx);
             self.stamp_upkeep();

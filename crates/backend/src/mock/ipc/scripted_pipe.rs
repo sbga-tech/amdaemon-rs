@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use crate::pipe::{PipeEndpoint, WaitResult};
+use crate::ipc::pipe::{PipeEndpoint, WaitResult};
 
 /// Shared record of write payloads, in call order.
 pub type Written = Rc<RefCell<Vec<Vec<u8>>>>;

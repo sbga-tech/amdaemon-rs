@@ -1,18 +1,19 @@
 //! The simulated COM ports of a cabinet.
 //!
-//! [`SimSerial`] is a map from COM number to a device. [`SerialPorts::open`] uses the device attached to that
-//! number. A number nothing has claimed yet opens the healthy device the settings describe (a reader, the coin
-//! selector or the panel), which is what the old per-device simulations did: every COM answered. [`SimSerial::detach`]
-//! removes that device. A device's own `fail_open`, `set_port(None)` or `set_open_fails` still refuses the open.
+//! [`SimSerial`] maps COM numbers to devices and enforces exclusive ownership for the lifetime of each port.
+//! Unopened Aime contexts do not claim the device. Dropping a port makes it available for a later send or another
+//! COM user. Unclaimed numbers attach the healthy device described by the line settings; device-specific open
+//! failures still refuse acquisition.
 //!
 //! [`SimSerial::aime_reader`], [`SimSerial::as6db`] and [`SimSerial::vfd`] return the device on that COM, attaching
 //! a fresh one when the number is free, so a test can script the device before the first open and inspect it after.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::io;
 use std::rc::Rc;
+use std::time::Duration;
 
 use backend::serial::{FlowControl, SerialPort, SerialPorts, SerialSettings};
 
@@ -30,6 +31,7 @@ pub trait SerialDevice: Debug + Any {
 #[derive(Debug, Default)]
 struct Map {
     devices: HashMap<u16, Rc<dyn SerialDevice>>,
+    owned: HashSet<u16>,
 }
 
 /// The simulated serial ports. Clones share the map.
@@ -111,6 +113,46 @@ impl SimSerial {
 
 impl SerialPorts for SimSerial {
     fn open(&self, com: u16, settings: &SerialSettings) -> io::Result<Box<dyn SerialPort>> {
-        self.device_for(com, settings).open(settings)
+        if self.0.borrow().owned.contains(&com) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "COM port already owned"));
+        }
+        let line = self.device_for(com, settings).open(settings)?;
+        self.0.borrow_mut().owned.insert(com);
+        Ok(Box::new(Lease { line, map: Rc::clone(&self.0), com }))
+    }
+}
+
+/// Keeps exclusive physical ownership separate from device state, which survives closing/reopening the line.
+#[derive(Debug)]
+struct Lease {
+    line: Box<dyn SerialPort>,
+    map: Rc<std::cell::RefCell<Map>>,
+    com: u16,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.map.borrow_mut().owned.remove(&self.com);
+    }
+}
+
+impl SerialPort for Lease {
+    fn bytes_to_read(&mut self) -> io::Result<usize> {
+        self.line.bytes_to_read()
+    }
+    fn bytes_to_write(&mut self) -> io::Result<usize> {
+        self.line.bytes_to_write()
+    }
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.line.read(buf)
+    }
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.line.write(data)
+    }
+    fn drain(&mut self, timeout: Duration) -> io::Result<bool> {
+        self.line.drain(timeout)
+    }
+    fn purge(&mut self) -> io::Result<()> {
+        self.line.purge()
     }
 }

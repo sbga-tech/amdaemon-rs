@@ -1,10 +1,13 @@
 //! The alpbEx state manager (`allnet.md` part 8): the foreground exec status machine, the credit list and the
 //! play-count and trace-log checks that decide whether play continues, goes offline or stops.
+//! Counted start and end operations increment once, retain the returned counter, and only then append.
+//! Newly built records leave persistent `rn` bytes zero until read-all postprocessing.
 
 use std::net::Ipv4Addr;
 
 use super::driver::{Counters, DriverDongle};
-use super::records::{Identity, RECORD_CAPACITY, Record, Stamp, message_record, play_record};
+use super::records::{Identity, Record, Stamp, message_record, play_record};
+use crate::platform::keychip::KeychipError;
 
 /// Largest kind code (`0x28E`).
 pub const MAX_KIND: u32 = 654;
@@ -37,46 +40,20 @@ pub mod status {
     pub const OFFLINE: i32 = 10;
 }
 
-/// Writes records into the keychip trace log and numbers them (`rn`, bytes 56..60).
-#[derive(Debug, Default)]
-pub struct TraceWriter {
-    next: u32,
-}
-
-impl TraceWriter {
-    /// Continues numbering after the records already in the log.
-    pub fn resume(&mut self, dongle: &mut DriverDongle) {
-        self.next = dongle
-            .trace_records()
-            .last()
-            .map_or(0, |record| u32::from_le_bytes([record[56], record[57], record[58], record[59]]).wrapping_add(1));
-    }
-
-    /// Appends `record`; `false` when the log is full.
-    pub fn put(&mut self, dongle: &mut DriverDongle, mut record: Record) -> bool {
-        record[56..60].copy_from_slice(&self.next.to_le_bytes());
-        let stored = dongle.put_trace(record);
-        if stored {
-            self.next = self.next.wrapping_add(1);
-        }
-        stored
-    }
-}
-
 /// Everything the state manager reads or writes outside itself in one tick.
 pub struct Env<'a> {
     /// The keychip.
     pub dongle: &'a mut DriverDongle,
-    /// The trace-log record numbering.
-    pub trace: &'a mut TraceWriter,
     /// Keychip, board and game identity.
     pub identity: &'a Identity,
     /// The tenpo address.
     pub tenpo: Option<Ipv4Addr>,
-    /// The local time of this frame.
+    /// RTC UTC trace timestamp of this frame.
     pub stamp: Stamp,
     /// The server clock is synchronised.
     pub synced: bool,
+    /// Trace-time read or conversion failed (84/801); consumed only where RTC data is needed.
+    pub clock_error: u32,
     /// Accounting reporter status (`AR+576`).
     pub ar_status: i32,
     /// The first accounting report finished since boot.
@@ -90,7 +67,7 @@ pub struct Env<'a> {
 }
 
 impl Env<'_> {
-    fn counters(&mut self) -> Option<Counters> {
+    fn counters(&self) -> Option<Counters> {
         self.dongle.counters()
     }
 
@@ -100,7 +77,7 @@ impl Env<'_> {
 
     /// Play-count manager `GetStatus` (`0x1403E6690`).
     fn play_status(&mut self) -> i32 {
-        let Some(counters) = self.counters() else { return 1 };
+        let Some(counters) = self.counters() else { return if self.dongle.failed() { -1 } else { 1 } };
         if !self.first_auth_done {
             return 0;
         }
@@ -122,11 +99,15 @@ impl Env<'_> {
     fn trace_status(&mut self) -> i32 {
         let Some(counters) = self.counters() else { return -1 };
         let strict = self.strict(counters);
-        let free = RECORD_CAPACITY.saturating_sub(self.dongle.trace_records().len());
+        let free = match self.dongle.free_log_num() {
+            Ok(free) => free,
+            Err(KeychipError::Busy) => return 1,
+            Err(_) => return -1,
+        };
         if free == 0 {
             return if strict { 6 } else { 7 };
         }
-        if free < usize::from(counters.near_full) {
+        if free < u32::from(counters.near_full) {
             return if strict { 4 } else { 5 };
         }
         0
@@ -136,8 +117,8 @@ impl Env<'_> {
         self.tenpo.map_or([255; 4], |ip| ip.octets())
     }
 
-    fn put_play(&mut self, code: u16, count: u8, player: u8) -> Option<Record> {
-        let counters = self.counters()?;
+    fn put_play(&mut self, code: u16, count: u8, player: u8) -> Result<Record, KeychipError> {
+        let counters = self.counters().ok_or(KeychipError::NotReady)?;
         let record = play_record(
             self.identity,
             self.stamp,
@@ -149,7 +130,7 @@ impl Env<'_> {
             count,
             player,
         );
-        self.trace.put(self.dongle, record).then_some(record)
+        self.dongle.put_trace(record).map(|()| record)
     }
 }
 
@@ -157,6 +138,13 @@ impl Env<'_> {
 enum Stage {
     PlayCounter,
     TraceLog,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PlayStep {
+    #[default]
+    Increment,
+    Append,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -186,7 +174,11 @@ pub struct PlayBook {
     no_server_time: bool,
     tenpo_invalid: bool,
     check: Option<Stage>,
+    background_state: i32,
+    background_check: Option<Stage>,
+    background_play_full: bool,
     game_test_log: u8,
+    play_step: PlayStep,
 }
 
 impl Default for PlayBook {
@@ -208,7 +200,11 @@ impl Default for PlayBook {
             no_server_time: false,
             tenpo_invalid: false,
             check: None,
+            background_state: 1,
+            background_check: None,
+            background_play_full: false,
             game_test_log: 0,
+            play_step: PlayStep::Increment,
         }
     }
 }
@@ -283,6 +279,7 @@ impl PlayBook {
         let handle = self.next_handle;
         self.credits.push((handle, code));
         self.end_code = code;
+        self.play_step = PlayStep::Increment;
         self.state = status::START_PLAY;
         handle
     }
@@ -306,6 +303,7 @@ impl PlayBook {
         }
         self.credits.retain(|&(existing, _)| existing != handle);
         self.end_code = code;
+        self.play_step = PlayStep::Increment;
         self.state = status::END_PLAY;
         0
     }
@@ -378,7 +376,7 @@ impl PlayBook {
                 }
                 message.truncate(32);
                 let record = message_record(env.identity, env.stamp, env.synced, &message);
-                env.trace.put(env.dongle, record);
+                let _ = env.dongle.put_trace(record);
                 self.credits.clear();
                 self.state = status::END_PLAY;
                 self.check = Some(Stage::TraceLog);
@@ -388,10 +386,12 @@ impl PlayBook {
         }
     }
 
-    fn fail(&mut self, err_no: u32) {
+    pub(super) fn fail(&mut self, err_no: u32) {
         self.err_no = err_no;
         self.check = None;
         self.state = status::NG;
+        self.background_state = -1;
+        self.background_check = None;
     }
 
     fn run_check(&mut self) {
@@ -410,6 +410,82 @@ impl PlayBook {
             Some(Stage::PlayCounter) => self.play_check(env),
             None => self.dispatch(env),
         }
+    }
+
+    /// Background wait/ready/busy transitions and completion checks share the foreground fatal/offline state.
+    pub fn tick_background(&mut self, env: &mut Env<'_>, ar: i32, enabled: bool) -> bool {
+        if !self.initialised || self.state == status::NG {
+            return false;
+        }
+        if let Some(stage) = self.background_check {
+            match stage {
+                Stage::PlayCounter => match env.play_status() {
+                    -2 => self.fail(8111),
+                    -1 => self.fail(949),
+                    0 | 4 | 5 => self.background_check = Some(Stage::TraceLog),
+                    1 => {}
+                    6 => self.fail(8103),
+                    7 => {
+                        self.background_play_full = true;
+                        self.background_check = Some(Stage::TraceLog);
+                    }
+                    _ => self.fail(800),
+                },
+                Stage::TraceLog => match env.trace_status() {
+                    -1 => self.fail(949),
+                    1 => {}
+                    6 => self.fail(8103),
+                    value @ (0 | 4 | 5 | 7) => {
+                        if value == 7 || self.background_play_full {
+                            self.play_full = true;
+                            self.state = status::OFFLINE;
+                        }
+                        self.background_state = 1;
+                        self.background_check = None;
+                    }
+                    _ => self.fail(800),
+                },
+            }
+            return false;
+        }
+        match self.background_state {
+            1 => match ar {
+                1 => self.background_state = 2,
+                3..=6 => {}
+                -2 => self.fail(949),
+                -803 => self.fail(803),
+                -801 => self.fail(801),
+                -9 => self.fail(84),
+                -7 => self.fail(8113),
+                _ => self.fail(800),
+            },
+            2 => match ar {
+                1 => return enabled,
+                2 => self.background_state = 3,
+                3 | 4 => self.background_state = 1,
+                6 => {}
+                _ => self.fail(800),
+            },
+            3 => match ar {
+                1 => self.background_state = 2,
+                2 => {}
+                3 => {
+                    self.background_check = Some(Stage::PlayCounter);
+                    self.background_play_full = false;
+                }
+                4 => self.background_state = 1,
+                -11 => self.fail(8114),
+                -802 => self.fail(802),
+                -801 => self.fail(801),
+                -10 => self.fail(8111),
+                -9 => self.fail(84),
+                -7 => self.fail(8113),
+                -2 => self.fail(949),
+                _ => self.fail(800),
+            },
+            _ => {}
+        }
+        false
     }
 
     fn play_check(&mut self, env: &mut Env<'_>) {
@@ -470,6 +546,10 @@ impl PlayBook {
     fn proceed(&mut self, env: &mut Env<'_>) {
         self.check = None;
         self.no_server_time = false;
+        if env.clock_error != 0 {
+            self.fail(env.clock_error);
+            return;
+        }
         if !self.test_mode {
             if !env.synced {
                 self.no_server_time = true;
@@ -557,6 +637,10 @@ impl PlayBook {
                 1 => self.state = ready,
                 2 | 3 => {}
                 4 | 5 => {
+                    if env.clock_error != 0 {
+                        self.fail(env.clock_error);
+                        return;
+                    }
                     if !env.conn_failed && !self.play_full && !self.tenpo_invalid && !env.synced {
                         self.no_server_time = true;
                     }
@@ -571,21 +655,24 @@ impl PlayBook {
     }
 
     fn start_play(&mut self, env: &mut Env<'_>) {
+        if self.play_step == PlayStep::Append {
+            self.counted_play(env);
+            return;
+        }
         match env.play_status() {
             6 => self.fail(8103),
             -1 => self.fail(949),
             7 => self.run_check(),
             1 => {}
-            _ => {
-                let code = self.end_code;
-                if env.put_play(code as u16, (code >> 16) as u8, (code >> 24) as u8).is_some() {
-                    self.run_check();
-                }
-            }
+            _ => self.counted_play(env),
         }
     }
 
     fn end_play(&mut self, env: &mut Env<'_>) {
+        if self.play_step == PlayStep::Append {
+            self.counted_play(env);
+            return;
+        }
         let count = (self.end_code >> 16) as u8;
         match env.play_status() {
             6 => self.fail(8103),
@@ -598,32 +685,64 @@ impl PlayBook {
                     self.no_server_time = false;
                 }
             }
-            _ => {
-                let code = self.end_code;
-                if env.put_play(code as u16, count, (code >> 24) as u8).is_some() {
-                    if count != 0 {
-                        env.dongle.add_play_count(1);
-                    }
-                    self.run_check();
+            _ => self.counted_play(env),
+        }
+    }
+
+    /// Both credit edges use one increment/append state, so append retries never increment twice.
+    fn counted_play(&mut self, env: &mut Env<'_>) {
+        let code = self.end_code;
+        let count = (code >> 16) as u8;
+        if self.play_step == PlayStep::Increment {
+            if count != 0 {
+                match env.dongle.add_play_count() {
+                    Ok(_) => self.play_step = PlayStep::Append,
+                    Err(KeychipError::Busy) => {}
+                    Err(_) => self.fail(949),
                 }
+                return;
             }
+            self.play_step = PlayStep::Append;
+        }
+        if env.clock_error != 0 {
+            self.fail(env.clock_error);
+            return;
+        }
+        match env.put_play(code as u16, count, (code >> 24) as u8) {
+            Ok(_) | Err(KeychipError::TraceWrite) => {
+                self.play_step = PlayStep::Increment;
+                self.run_check();
+            }
+            Err(KeychipError::Busy) => {}
+            Err(_) => self.fail(949),
         }
     }
 
     fn item(&mut self, env: &mut Env<'_>) {
+        if env.clock_error != 0 {
+            self.fail(env.clock_error);
+            return;
+        }
         match self.item_mode {
             ItemMode::Item => {
                 let code = self.item_code;
-                // A full trace log answers -2: the check runs anyway and decides about offline play.
-                env.put_play(code as u16, (code >> 16) as u8, (code >> 24) as u8);
-                self.run_check();
+                match env.put_play(code as u16, (code >> 16) as u8, (code >> 24) as u8) {
+                    Ok(_) | Err(KeychipError::TraceWrite) => self.run_check(),
+                    Err(KeychipError::Busy) => {}
+                    Err(_) => self.fail(949),
+                }
             }
             ItemMode::GeneralId => {
                 let word = self.words.get(self.word_index).copied().unwrap_or(0);
                 let code = self.item_code;
                 let status_code = (code as u16).wrapping_add(u16::from(self.word_index > 0));
-                if let Some(mut record) = env.put_play_record(status_code, self.remaining, (code >> 24) as u8, word) {
-                    record[51..55].copy_from_slice(&word.to_le_bytes());
+                match env.put_play_record(status_code, self.remaining, (code >> 24) as u8, word) {
+                    Ok(_) | Err(KeychipError::TraceWrite) => {}
+                    Err(KeychipError::Busy) => return,
+                    Err(_) => {
+                        self.fail(949);
+                        return;
+                    }
                 }
                 if self.remaining == 0 {
                     self.run_check();
@@ -638,8 +757,8 @@ impl PlayBook {
 
 impl Env<'_> {
     /// A general-ID record: a play record whose bytes 51..55 carry the 8-digit word.
-    fn put_play_record(&mut self, code: u16, count: u8, player: u8, word: u32) -> Option<Record> {
-        let counters = self.counters()?;
+    fn put_play_record(&mut self, code: u16, count: u8, player: u8, word: u32) -> Result<Record, KeychipError> {
+        let counters = self.counters().ok_or(KeychipError::NotReady)?;
         let mut record = play_record(
             self.identity,
             self.stamp,
@@ -652,7 +771,7 @@ impl Env<'_> {
             player,
         );
         record[51..55].copy_from_slice(&word.to_le_bytes());
-        self.trace.put(self.dongle, record).then_some(record)
+        self.dongle.put_trace(record).map(|()| record)
     }
 }
 
@@ -661,25 +780,54 @@ mod tests {
     use super::*;
     use crate::mock::keychip::SimKeychip;
 
-    fn ready_dongle() -> (SimKeychip, DriverDongle) {
-        let sim = SimKeychip::new();
+    fn ready_dongle() -> (SimKeychip, DriverDongle, crate::platform::keychip::Link) {
+        let mut sim = SimKeychip::new();
+        let mut link = crate::platform::keychip::Link::default();
+        link.init(&mut sim).expect("platform open");
+        while link.setup_keychip(&mut sim, 0).expect("setup") != crate::platform::keychip::SetupPoll::Done {}
         let mut dongle = DriverDongle::default();
-        dongle.attach(&sim);
-        let start = std::time::Instant::now();
-        while dongle.counters().is_none() {
-            assert!(start.elapsed() < std::time::Duration::from_secs(2), "keychip setup");
+        for _ in 0..100 {
+            link.update(&mut sim, 0).expect("platform frame");
+            dongle.update(&mut link, &mut sim);
+            if dongle.initialize_counters() {
+                return (sim, dongle, link);
+            }
         }
-        (sim, dongle)
+        panic!("counter initialization");
     }
 
-    fn env<'a>(dongle: &'a mut DriverDongle, trace: &'a mut TraceWriter, identity: &'a Identity, ar: i32) -> Env<'a> {
+    fn tick(
+        book: &mut PlayBook,
+        dongle: &mut DriverDongle,
+        sim: &mut SimKeychip,
+        link: &mut crate::platform::keychip::Link,
+        identity: &Identity,
+        ar: i32,
+    ) {
+        link.update(sim, 0).expect("platform frame");
+        dongle.update(link, sim);
+        book.tick(&mut env(dongle, identity, ar));
+    }
+
+    fn refresh(dongle: &mut DriverDongle, sim: &mut SimKeychip, link: &mut crate::platform::keychip::Link) {
+        for _ in 0..100 {
+            link.update(sim, 0).expect("platform frame");
+            dongle.update(link, sim);
+            if dongle.initialize_counters() {
+                return;
+            }
+        }
+        panic!("counter refresh");
+    }
+
+    fn env<'a>(dongle: &'a mut DriverDongle, identity: &'a Identity, ar: i32) -> Env<'a> {
         Env {
             dongle,
-            trace,
             identity,
             tenpo: None,
             stamp: Stamp::default(),
             synced: true,
+            clock_error: 0,
             ar_status: ar,
             first_auth_done: true,
             operating_mode: 1,
@@ -690,33 +838,39 @@ mod tests {
 
     #[test]
     fn initialising_waits_for_the_reporter_then_becomes_ready() {
-        let (_sim, mut dongle) = ready_dongle();
-        let (mut trace, identity) = (TraceWriter::default(), Identity::default());
+        let (_sim, mut dongle, _link) = ready_dongle();
+        let identity = Identity::default();
         let mut book = PlayBook::default();
         book.initialize(false);
-        book.tick(&mut env(&mut dongle, &mut trace, &identity, 5));
+        book.tick(&mut env(&mut dongle, &identity, 5));
         assert_eq!(book.exec_status(), status::INITIALIZING);
-        book.tick(&mut env(&mut dongle, &mut trace, &identity, 1));
+        book.tick(&mut env(&mut dongle, &identity, 1));
         assert_eq!(book.exec_status(), status::AR_READY);
     }
 
     #[test]
     fn credit_goes_start_play_then_playing_and_end_increments_the_play_count() {
-        let (sim, mut dongle) = ready_dongle();
-        let (mut trace, identity) = (TraceWriter::default(), Identity::default());
+        let (mut sim, mut dongle, mut link) = ready_dongle();
+        let identity = Identity::default();
         let mut book = PlayBook::default();
         book.initialize(false);
         book.state = status::AR_WAIT;
         let handle = book.start_credit(true, pack_code(1001, 0, 1));
         assert_ne!(handle, 0);
         assert_eq!(book.exec_status(), status::START_PLAY);
-        for _ in 0..3 {
-            book.tick(&mut env(&mut dongle, &mut trace, &identity, 1));
+        for _ in 0..20 {
+            tick(&mut book, &mut dongle, &mut sim, &mut link, &identity, 1);
+            if book.exec_status() == status::PLAYING {
+                break;
+            }
         }
         assert_eq!(book.exec_status(), status::PLAYING);
         assert_eq!(book.end_credit(handle, pack_code(1001, 1, 1)), 0);
-        for _ in 0..3 {
-            book.tick(&mut env(&mut dongle, &mut trace, &identity, 1));
+        for _ in 0..20 {
+            tick(&mut book, &mut dongle, &mut sim, &mut link, &identity, 1);
+            if book.exec_status() == status::AR_WAIT {
+                break;
+            }
         }
         assert_eq!(book.exec_status(), status::AR_WAIT);
         assert_eq!(sim.play_count(), 1);
@@ -735,14 +889,16 @@ mod tests {
 
     #[test]
     fn full_play_limit_in_the_lenient_mode_goes_offline() {
-        let (sim, mut dongle) = ready_dongle();
+        let (mut sim, mut dongle, mut link) = ready_dongle();
         sim.set_play_count(1000);
-        let (mut trace, identity) = (TraceWriter::default(), Identity::default());
+        dongle.reset_counters();
+        refresh(&mut dongle, &mut sim, &mut link);
+        let identity = Identity::default();
         let mut book = PlayBook::default();
         book.initialize(false);
         book.state = status::AR_BUSY;
-        for _ in 0..4 {
-            book.tick(&mut env(&mut dongle, &mut trace, &identity, 3));
+        for _ in 0..20 {
+            tick(&mut book, &mut dongle, &mut sim, &mut link, &identity, 3);
         }
         assert_eq!(book.exec_status(), status::OFFLINE);
         assert_eq!(book.offline_cause(false), 8103);
@@ -750,17 +906,41 @@ mod tests {
 
     #[test]
     fn full_play_limit_in_the_strict_mode_stops_with_8103() {
-        let (sim, mut dongle) = ready_dongle();
+        let (mut sim, mut dongle, mut link) = ready_dongle();
         sim.set_play_count(1000);
         sim.set_billing_mode(true);
-        let (mut trace, identity) = (TraceWriter::default(), Identity::default());
+        dongle.reset_counters();
+        refresh(&mut dongle, &mut sim, &mut link);
+        let identity = Identity::default();
         let mut book = PlayBook::default();
         book.initialize(false);
         book.state = status::AR_BUSY;
-        book.tick(&mut env(&mut dongle, &mut trace, &identity, 3));
-        book.tick(&mut env(&mut dongle, &mut trace, &identity, 3));
+        book.tick(&mut env(&mut dongle, &identity, 3));
+        book.tick(&mut env(&mut dongle, &identity, 3));
         assert_eq!(book.exec_status(), status::NG);
         assert_eq!(book.display_error(), 8103);
+    }
+
+    #[test]
+    fn trace_status_uses_free_count_faults_not_record_read_faults() {
+        use crate::platform::keychip::ioctl;
+        for failed in [ioctl::TD_GET_FREE_LOG_NUM, ioctl::TD_GET_LOG_NUM, ioctl::GET_TRACE_DATA] {
+            let (mut sim, mut dongle, mut link) = ready_dongle();
+            sim.fail_ioctl(failed, 5);
+            let identity = Identity::default();
+            let mut book = PlayBook::default();
+            book.initialize(false);
+            book.state = status::AR_BUSY;
+            for _ in 0..20 {
+                tick(&mut book, &mut dongle, &mut sim, &mut link, &identity, 3);
+            }
+            if failed == ioctl::TD_GET_FREE_LOG_NUM {
+                assert_eq!(book.display_error(), 949);
+                assert_eq!(book.exec_status(), status::NG);
+            } else {
+                assert_eq!(book.exec_status(), status::AR_WAIT);
+            }
+        }
     }
 
     #[test]

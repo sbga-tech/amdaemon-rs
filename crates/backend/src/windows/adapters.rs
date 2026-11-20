@@ -1,10 +1,9 @@
 //! Adapter enumeration, read-back and `netsh` for amNetwork (`spec/libam/network.md` P.4, P.8).
 //!
-//! `netdev` supplies ifIndex, the GUID name, MAC, type, operational state, IPv4 address and prefix, and the DHCP
-//! flag. It is built without the `gateway` feature, which would ARP-resolve every gateway during an enumeration
-//! (the choice runs on the frame thread). Gateways and DNS servers come from `ipconfig`. Neither reports the
-//! duplicate-address state of an IPv4 address (`DadState`, result -17 of P.8), so `is_duplicate` asks for it
-//! with one `GetUnicastIpAddressEntry` call, the only `unsafe` of this module.
+//! Enumeration is the shared `netdev` mapping of `crate::adapters`. `netdev` is built without the `gateway`
+//! feature here, which would ARP-resolve every gateway during an enumeration (the choice runs on the frame
+//! thread). Gateways and DNS servers come from `ipconfig`. Neither reports the duplicate-address state of an IPv4
+//! address (`DadState`, result -17 of P.8), so `is_duplicate` asks for it with one `GetUnicastIpAddressEntry` call.
 //!
 //! Writes are `netsh` (`0x1402F7020`): a hidden window and a 100 s limit. The process is not killed on timeout.
 
@@ -15,32 +14,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use netdev::interface::state::OperState;
-use netdev::interface::types::InterfaceType;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-use windows_sys::Win32::NetworkManagement::IpHelper::{GetUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW};
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetBestRoute, GetUnicastIpAddressEntry, MIB_IPFORWARDROW, MIB_UNICASTIPADDRESS_ROW,
+};
 use windows_sys::Win32::Networking::WinSock::{AF_INET, IpDadStateDuplicate, SOCKADDR_IN};
 
-use crate::{AdapterConfig, AdapterError, AdapterId, Adapters, DhcpApply, InterfaceKind, Nic};
+use crate::adapters::{default_route_address, netdev_nics};
+use crate::{AdapterConfig, AdapterError, AdapterId, Adapters, DhcpApply, Nic};
 
 /// `WaitForSingleObject(netsh, 100000)`.
 const NETSH_TIMEOUT: Duration = Duration::from_secs(100);
 /// `CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS`.
 const NETSH_FLAGS: u32 = 0x0800_0020;
 
-/// `netdev`'s enumeration, one [`Nic`] per interface. Ordering and the Sega-OUI cap are the engine's.
+/// `netdev`'s enumeration, `ipconfig`'s gateways and DNS servers, and `netsh`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WindowsAdapters;
-
-impl WindowsAdapters {
-    fn kind(kind: InterfaceType) -> InterfaceKind {
-        match kind {
-            InterfaceType::Unknown => InterfaceKind::Unknown,
-            InterfaceType::Loopback => InterfaceKind::Loopback,
-            InterfaceType::Wireless80211 => InterfaceKind::Wireless,
-            _ => InterfaceKind::Other,
-        }
-    }
-}
 
 /// Whether `address` of the adapter `index` is in the duplicate-address state (`DadState`).
 fn is_duplicate(index: u32, address: Ipv4Addr) -> bool {
@@ -53,8 +43,8 @@ fn is_duplicate(index: u32, address: Ipv4Addr) -> bool {
     unsafe { GetUnicastIpAddressEntry(&mut row) == ERROR_SUCCESS && row.DadState == IpDadStateDuplicate }
 }
 
-/// `netsh <args>` (`0x1402F7020`): hidden window, 100 s limit (the process is not killed on timeout). With
-/// `check`, a non-zero exit code is a failure.
+/// `netsh <args>` (`0x1402F7020`): hidden window, 100 s limit (the process is not killed on timeout).
+/// Execution failures always fail; `check` controls only a completed process's non-zero exit code.
 fn netsh(args: &[&str], check: bool) -> bool {
     let child = Command::new("netsh")
         .args(args)
@@ -86,24 +76,7 @@ fn v4(addresses: &[IpAddr]) -> Vec<Ipv4Addr> {
 
 impl Adapters for WindowsAdapters {
     fn list(&self) -> Vec<Nic> {
-        netdev::get_interfaces()
-            .into_iter()
-            .map(|interface| {
-                let (ip, mask) = interface
-                    .ipv4
-                    .first()
-                    .map_or((Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED), |net| (net.addr(), net.netmask()));
-                Nic {
-                    index: interface.index,
-                    name: interface.name,
-                    mac: interface.mac_addr.map(|mac| mac.octets()),
-                    kind: Self::kind(interface.if_type),
-                    ip,
-                    mask,
-                    up: interface.oper_state == OperState::Up,
-                }
-            })
-            .collect()
+        netdev_nics()
     }
 
     fn read(&self, id: &AdapterId) -> Result<AdapterConfig, AdapterError> {
@@ -159,9 +132,8 @@ impl Adapters for WindowsAdapters {
         };
         if set_address {
             let args = ["interface", "ipv4", "set", "address", index.as_str(), "dhcp"];
-            // When the link is down `strict` is false and the exit code is ignored.
-            let ok = netsh(&args, strict);
-            if strict && !ok {
+            // Only a completed non-zero exit is ignored on a disconnected adapter, not launch/wait failure.
+            if !netsh(&args, strict) {
                 return Err(AdapterError::Failed);
             }
         }
@@ -204,15 +176,12 @@ impl Adapters for WindowsAdapters {
     }
 
     fn local_address(&self) -> Option<Ipv4Addr> {
-        // Connecting a UDP socket to the documentation range selects the default-route interface and sends
-        // nothing (port 9 is discard).
-        let probe = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|socket| {
-            socket.connect("192.0.2.1:9")?;
-            socket.local_addr()
-        });
-        match probe.map(|addr| addr.ip()) {
-            Ok(IpAddr::V4(address)) => Some(address),
-            _ => None,
-        }
+        default_route_address()
+    }
+
+    fn route_ready(&self, source: Ipv4Addr) -> bool {
+        let mut route = MIB_IPFORWARDROW::default();
+        // SAFETY: the output row is writable and the source is in the IPv4 byte order the API expects.
+        unsafe { GetBestRoute(0, u32::from_ne_bytes(source.octets()), &mut route) == ERROR_SUCCESS }
     }
 }

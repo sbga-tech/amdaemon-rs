@@ -1,8 +1,8 @@
 //! The Windows system actions, all raw `windows-sys`: `SeShutdownPrivilege` + `ExitWindowsEx(EWX_REBOOT |
 //! EWX_FORCE, 0)` (`core.md` C.7; `system_shutdown::force_reboot` adds `EWX_FORCEIFHUNG` and a shutdown reason code
-//! and leaks the token, so it is not the same call), `SetSystemTime` / `SetLocalTime` (each called twice, both must
-//! succeed, `platform.md` 5.6), `SeTimeZonePrivilege` + `SetTimeZoneInformation` (no maintained crate sets the
-//! clock or the zone), and `GetComputerNameA`: the NetBIOS name limited to 16 bytes, from which the board serial is
+//! and leaks the token, so it is not the same call), single-call `SetSystemTime` (the RTC owns the repeat),
+//! repeated `SetLocalTime` (`platform.md` 5.6), `SeTimeZonePrivilege` + `SetTimeZoneInformation` (no maintained
+//! crate sets the clock or zone), and raw `GetComputerNameA`: the NetBIOS name limited to 16 bytes, from which the board serial is
 //! derived (`gethostname` / `hostname` return the DNS host name, a different string). The environment is
 //! `std::env`.
 
@@ -20,8 +20,9 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 use windows_sys::Win32::System::Time::{SetTimeZoneInformation, TIME_ZONE_INFORMATION};
 use windows_sys::Win32::System::WindowsProgramming::GetComputerNameA;
 
-use crate::system::TransitionRule;
-use crate::{SystemActions, SystemError, TimeZoneInformation, WallTime};
+use crate::clock::WallTime;
+use crate::system::{ComputerName, PrivilegeError, PrivilegeStage, TransitionRule};
+use crate::{SystemActions, SystemError, TimeZoneInformation};
 
 /// The calling thread's last Win32 error, read straight after a failed call.
 fn last_error() -> u32 {
@@ -37,26 +38,26 @@ struct Privilege {
 impl Privilege {
     /// `OpenProcessToken(0x28)` + `LookupPrivilegeValueW` + `AdjustTokenPrivileges(enable)`. As in the original,
     /// only the return value of the adjust call is judged (`ERROR_NOT_ALL_ASSIGNED` still counts as success).
-    fn enable(name: *const u16) -> Result<Self, SystemError> {
+    fn enable(name: *const u16) -> Result<Self, PrivilegeError> {
         let mut raw: HANDLE = null_mut();
         // SAFETY: `GetCurrentProcess` returns a pseudo handle; `raw` is a live, writable handle slot.
         let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut raw) };
         if opened == 0 {
-            return Err(SystemError::Failed(last_error()));
+            return Err(PrivilegeError { stage: PrivilegeStage::OpenProcessToken, error: last_error() });
         }
         // SAFETY: `OpenProcessToken` succeeded, so `raw` is an open token handle that nothing else owns.
         let token = unsafe { OwnedHandle::from_raw_handle(raw) };
         let mut luid = LUID::default();
         // SAFETY: `name` is one of the static NUL-terminated privilege names; `luid` is a live, writable local.
         if unsafe { LookupPrivilegeValueW(null(), name, &mut luid) } == 0 {
-            return Err(SystemError::Failed(last_error()));
+            return Err(PrivilegeError { stage: PrivilegeStage::LookupPrivilegeValue, error: last_error() });
         }
         let privilege = Self { token, luid };
-        privilege.set(true)?;
+        privilege.set(true).map_err(|error| PrivilegeError { stage: PrivilegeStage::AdjustTokenPrivileges, error })?;
         Ok(privilege)
     }
 
-    fn set(&self, enabled: bool) -> Result<(), SystemError> {
+    fn set(&self, enabled: bool) -> Result<(), u32> {
         let state = TOKEN_PRIVILEGES {
             PrivilegeCount: 1,
             Privileges: [LUID_AND_ATTRIBUTES {
@@ -68,7 +69,7 @@ impl Privilege {
         // `TOKEN_PRIVILEGES`; the previous-state outputs are null with a zero length.
         let adjusted =
             unsafe { AdjustTokenPrivileges(self.token.as_raw_handle(), 0, &state, 0, null_mut(), null_mut()) };
-        if adjusted == 0 { Err(SystemError::Failed(last_error())) } else { Ok(()) }
+        if adjusted == 0 { Err(last_error()) } else { Ok(()) }
     }
 }
 
@@ -100,12 +101,17 @@ fn transition(rule: &TransitionRule) -> SYSTEMTIME {
 }
 
 /// Reboot, clock, time zone and computer name of the machine.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct WindowsSystem;
+#[derive(Default)]
+pub struct WindowsSystem {
+    time_zone_privilege: Option<Privilege>,
+}
 
 impl SystemActions for WindowsSystem {
-    fn reboot(&mut self) -> Result<(), SystemError> {
-        let _privilege = Privilege::enable(SE_SHUTDOWN_NAME)?;
+    fn prepare_reboot(&mut self) -> Result<(), PrivilegeError> {
+        Privilege::enable(SE_SHUTDOWN_NAME).map(|_| ())
+    }
+
+    fn request_reboot(&mut self) -> Result<(), SystemError> {
         // SAFETY: `ExitWindowsEx` takes plain flags; the shutdown privilege is enabled on this process.
         if unsafe { ExitWindowsEx(EWX_REBOOT | EWX_FORCE, 0) } == 0 {
             return Err(SystemError::Failed(last_error()));
@@ -115,13 +121,9 @@ impl SystemActions for WindowsSystem {
 
     fn set_system_time(&mut self, time: &WallTime) -> Result<(), SystemError> {
         let st = system_time(time);
-        // The original's worker calls `SetSystemTime` twice and both calls must succeed: the second one guards
-        // against a daylight-saving bias change taking effect between the zone change and the clock set.
-        for _ in 0..2 {
-            // SAFETY: `st` is a live, fully initialised `SYSTEMTIME`.
-            if unsafe { SetSystemTime(&st) } == 0 {
-                return Err(SystemError::Failed(last_error()));
-            }
+        // SAFETY: `st` is a live, fully initialised `SYSTEMTIME`; the RTC handles the second write.
+        if unsafe { SetSystemTime(&st) } == 0 {
+            return Err(SystemError::Failed(last_error()));
         }
         Ok(())
     }
@@ -137,8 +139,12 @@ impl SystemActions for WindowsSystem {
         Ok(())
     }
 
-    fn set_time_zone(&mut self, zone: &TimeZoneInformation) -> Result<(), SystemError> {
-        let privilege = Privilege::enable(SE_TIME_ZONE_NAME)?;
+    fn prepare_time_zone(&mut self) -> Result<(), PrivilegeError> {
+        self.time_zone_privilege = Some(Privilege::enable(SE_TIME_ZONE_NAME)?);
+        Ok(())
+    }
+
+    fn apply_time_zone(&mut self, zone: &TimeZoneInformation) -> Result<(), SystemError> {
         let info = TIME_ZONE_INFORMATION {
             Bias: zone.bias,
             StandardName: [0; 32],
@@ -149,13 +155,16 @@ impl SystemActions for WindowsSystem {
             DaylightBias: zone.daylight_bias,
         };
         // SAFETY: `info` is a live, fully initialised `TIME_ZONE_INFORMATION`; the time-zone privilege is enabled.
-        let applied =
-            if unsafe { SetTimeZoneInformation(&info) } == 0 { Err(SystemError::Failed(last_error())) } else { Ok(()) };
-        // The original disables the privilege again; any failing step fails the call.
-        applied.and(privilege.set(false))
+        if unsafe { SetTimeZoneInformation(&info) } == 0 { Err(SystemError::Failed(last_error())) } else { Ok(()) }
     }
 
-    fn computer_name(&mut self) -> Option<String> {
+    fn finish_time_zone(&mut self) {
+        if let Some(privilege) = self.time_zone_privilege.take() {
+            let _ = privilege.set(false);
+        }
+    }
+
+    fn computer_name(&mut self) -> Option<ComputerName> {
         // 16 bytes like the original: a name of 16 or more characters does not fit and fails the call.
         let mut buffer = [0_u8; 16];
         let mut size = 16_u32;
@@ -163,8 +172,7 @@ impl SystemActions for WindowsSystem {
         if unsafe { GetComputerNameA(buffer.as_mut_ptr(), &mut size) } == 0 {
             return None;
         }
-        let name = buffer.get(..usize::try_from(size).ok()?)?;
-        Some(String::from_utf8_lossy(name).into_owned())
+        Some(ComputerName { bytes: buffer, len: size })
     }
 
     fn env_var(&self, name: &str) -> Option<String> {

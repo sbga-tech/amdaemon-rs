@@ -2,8 +2,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::ipc::mutex::NamedMutex;
 use crate::mock::ipc::hub::locked;
-use crate::mutex::NamedMutex;
 
 #[derive(Debug, Default)]
 pub(super) struct MutexState {

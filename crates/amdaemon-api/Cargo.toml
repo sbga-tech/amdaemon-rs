@@ -1,0 +1,34 @@
+[package]
+name = "amdaemon-api"
+description = "amdaemon_api.dll: the flat C interface AMDaemon.NET binds (amdaemonApi Ver.a8720a20 exports), on the Rust client library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "amdaemon_api"
+crate-type = ["cdylib"]
+
+[dependencies]
+# The client library every export forwards to.
+amdaemon-client.workspace = true
+# Compiler-derived diagnostic field layouts for the versioned dump format.
+amdaemon-proto.workspace = true
+zero-schema = { git = "https://github.com/oshinop/zero-schema", features = ["alloc"] }
+# UTF-16 strings across the interface.
+widestring = { version = "1.2", default-features = false, features = ["alloc"] }
+# Diagnostics; the host process may install a subscriber.
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# `DebugBreak` after a fatal error reached the managed exception hook, as the original's `__debugbreak`.
+windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_Debug"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,6 +1,6 @@
 [package]
 name = "backend"
-description = "The external interfaces of amdaemon and libam: the game process, OS services, network, devices and vendor DLLs"
+description = "The external interfaces of amdaemon, libam and the game-side library: the game process, OS services, network, devices and vendor DLLs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,71 +8,135 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# Test doubles of every interface (`mock`): never enabled in a release build, only by dev-dependencies.
-mock = []
+# One feature per interface file, named after it: the interface, its platform implementations, its double and the
+# dependencies only it needs. A crate enables the interfaces it uses; nothing is on by default.
+adapters = ["dep:netdev", "dep:ipconfig", "windows-sys/Win32_NetworkManagement_IpHelper", "windows-sys/Win32_NetworkManagement_Ndis", "windows-sys/Win32_Networking_WinSock"]
+aime_db = []
+clock = ["dep:chrono", "dep:quanta", "dep:jiff", "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_SystemInformation", "windows-sys/Win32_System_Time"]
+dns = ["dep:hickory-resolver", "dep:tokio", "windows-sys/Win32_NetworkManagement_Dns"]
+fs = ["dep:symlink", "dep:fs2", "dep:libc", "windows-sys/Win32_Security", "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_IO"]
+hid = ["dep:hidapi", "windows-sys/Win32_Devices_DeviceAndDriverInstallation", "windows-sys/Win32_Devices_HumanInterfaceDevice", "windows-sys/Win32_Security", "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_IO", "windows-sys/Win32_System_Threading"]
+http = ["tls", "dep:ureq", "dep:reqwest", "dep:bytes", "dep:futures-util", "dep:async-speed-limit", "dep:tokio"]
+hwm = ["windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_IO"]
+icmp = ["dep:surge-ping", "dep:socket2", "dep:tokio", "windows-sys/Win32_NetworkManagement_IpHelper", "windows-sys/Win32_Networking_WinSock", "windows-sys/Win32_System_Threading"]
+ipc = ["windows-sys/Win32_Security", "windows-sys/Win32_Security_Cryptography", "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_IO", "windows-sys/Win32_System_Memory", "windows-sys/Win32_System_Pipes", "windows-sys/Win32_System_Threading", "windows-sys/Win32_System_WindowsProgramming"]
+keychip = ["registry", "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_IO"]
+lan = ["dep:socket2"]
+preload = ["dep:proc-maps", "dep:rustix", "windows-sys/Win32_System_Diagnostics_Debug", "windows-sys/Win32_System_SystemInformation", "windows-sys/Win32_System_Threading"]
+registry = ["dep:winreg", "windows-sys/Win32_System_Registry", "windows-sys/Win32_System_Threading"]
+serial = ["dep:serialport", "windows-sys/Win32_Devices_Communication", "windows-sys/Win32_System_IO"]
+services = ["dep:windows-service"]
+system = ["clock", "dep:rustix", "windows-sys/Win32_Security", "windows-sys/Win32_System_Shutdown", "windows-sys/Win32_System_SystemInformation", "windows-sys/Win32_System_Threading", "windows-sys/Win32_System_Time", "windows-sys/Win32_System_WindowsProgramming"]
+thinca = ["clock", "dep:chrono"]
+tls = ["dep:openssl", "dep:openssl-src", "dep:openssl-sys", "dep:foreign-types", "dep:libc", "dep:security-framework", "dep:schannel"]
+video = ["dep:libloading"]
+wlan = []
+# Every interface.
+full = ["adapters", "aime_db", "clock", "dns", "fs", "hid", "http", "hwm", "icmp", "ipc", "keychip", "lan", "preload", "registry", "serial", "services", "system", "thinca", "tls", "video", "wlan"]
+# Test doubles of the enabled interfaces (`mock`): never enabled in a release build, only by dev-dependencies.
+mock = ["dep:encoding_rs"]
 
 [dependencies]
 thiserror = "2"
 # Default HTTP(S) client on worker threads (`http.rs`). HTTPS goes through the system's TLS library
 # (`native-tls`, SChannel on Windows) with the system root store, like the original's WinHTTP.
-ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
-# ALL.Net TLS client (`tls.rs`): the system's TLS library directly, on every target.
-native-tls = "0.2.18"
-# Directory links of the default file system (`fs.rs`); the Windows junction is `junction` below.
-symlink = "0.1"
+# Exact pin: `http/delivery_tls.rs` uses `ureq::unversioned::transport`, which is exempt from semver
+# (3.5 changed `NextTimeout` and `TransportAdapter`).
+ureq = { version = "=3.4.2", default-features = false, features = ["native-tls"], optional = true }
+# ABaaS HTTP-only curl semantics: async streaming/cancellation and HTTP/SOCKS proxies, no TLS or C build scripts.
+reqwest = { version = "0.12", default-features = false, features = ["stream", "socks"], optional = true }
+bytes = { version = "1", optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+async-speed-limit = { version = "0.4", optional = true }
+# ALL.Net TLS, X.509 and OCSP share the vendored OpenSSL implementation and provider clock.
+openssl = { workspace = true, optional = true }
+openssl-src = { workspace = true, optional = true }
+# Narrow ownership/time adapters for APIs not exposed by openssl's safe binding.
+openssl-sys = { version = "0.9", optional = true }
+foreign-types = { version = "0.3", optional = true }
+# The TLS adapters (`tls/ffi.rs`) and std OpenOptions' safe O_CREAT override, which supports read-only OPEN_ALWAYS
+# without extra write access (`unix/fs.rs`).
+libc = { version = "0.2", optional = true }
+# Default directory links (`fs.rs`); Windows writes the cabinet-specific empty-print-name payload directly.
+symlink = { version = "0.1", optional = true }
+# GetDiskFreeSpaceEx/statvfs through a mature pure-Rust wrapper; no MSVC C build script.
+fs2 = { version = "0.4", optional = true }
 # amDns and alDns (`dns.rs`): an A lookup with the system DNS configuration. One resolver per lookup, so
 # nothing is cached; the hosts file is honoured. The current-thread runtime drives that lookup and its time limit.
-hickory-resolver = "0.26"
-tokio = { version = "1", default-features = false, features = ["rt", "time"] }
+hickory-resolver = { version = "0.26", optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "time", "sync", "macros"], optional = true }
+# The portable traceroute probe (`icmp.rs`): one ICMP echo with a TTL over a raw or unprivileged ICMP socket.
+surge-ping = { version = "0.9", optional = true }
 # COM ports (`serial.rs`): the `serialport` crate, no `libudev` (port enumeration is not used). `\\.\COM<n>`
 # on Windows. A zero write timeout is the crate's "no timeout".
-serialport = { version = "4.10", default-features = false }
+serialport = { version = "4.10", default-features = false, optional = true }
+# LAN sockets need options before bind and an explicit TCP backlog; socket2 is pure Rust on MSVC.
+socket2 = { version = "0.6", optional = true }
+# Code page 932 of the simulated registry's ANSI reads (`mock/registry.rs`).
+encoding_rs = { version = "0.8", optional = true }
+# Calendar arithmetic and the wall clock off Windows (`clock.rs`; Windows reads the original's
+# `GetLocalTime`/`GetSystemTime` and models its CRT conversions, `clock/crt.rs`), and the Thinca callback time
+# (`windows/thinca.rs`).
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"], optional = true }
+# The machine-wide counter behind libam's boot clock and the AS-6DB seed (`clock.rs`).
+quanta = { version = "0.13", default-features = false, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Development-host trust roots (`macos/tls.rs`); Windows imports exactly current-user ROOT via schannel.
+security-framework = { version = "3", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# The host name behind the computer name (`unix/system.rs`) and the page size of the preloader (`linux/preload.rs`).
+rustix = { version = "1", features = ["system", "param"], optional = true }
+
+[target.'cfg(not(windows))'.dependencies]
+# Adapter enumeration (`adapters.rs`) and read-back (`unix/adapters.rs`), with the `gateway` feature: gateways from
+# the routing table and DNS servers from the resolver configuration.
+netdev = { version = "0.46", optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# USB I/O boards (`unix/hid.rs`): hidraw through the pure-Rust backend on Linux (no libudev), IOKit on macOS.
+hidapi = { version = "2.6", default-features = false, features = ["linux-native-basic-udev"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Module mappings of the process the preloader pages in (`linux/preload.rs`), from `/proc/<pid>/maps`.
+proc-maps = { version = "0.5", default-features = false, optional = true }
 
 [target.'cfg(windows)'.dependencies]
-# Windows implementation (`windows/`, the only place with `unsafe`): the registry goes through `winreg` (volatile key
-# creation, access masks, raw typed values); the IPC pipes, sections, mutexes and memory protection, the named value
-# mutexes, shutdown, privileges, the HID report calls, the driver `DeviceIoControl`s and the duplicate-address check
-# go through `windows-sys` because no maintained crate covers them.
-windows-sys = { version = "0.61", features = [
-    "Win32_Devices_HumanInterfaceDevice",
-    "Win32_Foundation",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_NetworkManagement_Ndis",
-    "Win32_Networking_WinSock",
-    "Win32_Security",
-    "Win32_Security_Cryptography",
-    "Win32_Storage_FileSystem",
-    "Win32_System_IO",
-    "Win32_System_Memory",
-    "Win32_System_Pipes",
-    "Win32_System_Shutdown",
-    "Win32_System_SystemInformation",
-    "Win32_System_Threading",
-    "Win32_System_Time",
-    "Win32_System_WindowsProgramming",
-] }
-winreg = "0.56"
+# Read exactly the Windows current-user ROOT store, without SSL_CERT_FILE overrides (`windows/tls.rs`).
+schannel = { version = "0.1", optional = true }
+# Windows implementation (`windows/`, the only place with `unsafe`): the named value mutexes, shutdown, privileges,
+# the clocks, the HID report calls, the driver `DeviceIoControl`s, the IPC objects and the duplicate-address check go
+# through `windows-sys` because no maintained crate covers them. Each interface feature enables its Win32 modules.
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+# The registry (`windows/registry.rs`): volatile key creation, access masks, raw typed values.
+winreg = { version = "0.56", optional = true }
 # Service control manager (`windows/services.rs`): user-defined control codes through `Service::notify`.
-windows-service = "0.8"
-# USB I/O board HID transport (`windows/hid.rs`): the pure-Rust `windows-native` backend, no C toolchain.
-hidapi = { version = "2.6", default-features = false, features = ["windows-native"] }
-# `ThincaPayment.dll` (`windows/thinca.rs`) and the vendor video DLL (`windows/video.rs`), bound at run time.
-libloading = "0.9"
-# NTFS junction of the APM log folder link (`windows/fs.rs`).
-junction = "2.1"
+windows-service = { version = "0.8", optional = true }
+# The vendor video DLL (`windows/video.rs`), bound at run time.
+libloading = { version = "0.9", optional = true }
 # Module image ranges of the process that the preloader pages in (`windows/preload.rs`); the FreeBSD-only bindgen
 # step stays off.
-proc-maps = { version = "0.5", default-features = false }
-# One-byte reads from those ranges in another process (`windows/preload.rs`).
-read-process-memory = "0.2"
-# Adapter enumeration and read-back (`windows/adapters.rs`): ifIndex, GUID name, MAC, type, operational state,
-# IPv4 + prefix, DHCP flag. `gateway` stays off: it would ARP-resolve every gateway while enumerating on the frame
-# thread.
-netdev = { version = "0.46", default-features = false }
+proc-maps = { version = "0.5", default-features = false, optional = true }
+# Adapter enumeration (`adapters.rs`): ifIndex, GUID name, MAC, type, operational state, IPv4 + prefix, DHCP flag.
+# `gateway` stays off: it would ARP-resolve every gateway while enumerating on the frame thread.
+netdev = { version = "0.46", default-features = false, optional = true }
 # Gateways and DNS servers of the chosen adapter (the read-back of `GetAdaptersAddresses`).
-ipconfig = "0.3"
-# ICMP echo with a TTL and a timeout (`windows/icmp.rs`): the altr traceroute.
-winping = "0.10"
+ipconfig = { version = "0.3", optional = true }
+# The daylight-time rules and calendar under the model of the CRT's local-time conversions (`clock/crt.rs`): a
+# system zone's transition dates become a POSIX TZ rule that jiff evaluates.
+jiff = { version = "0.2", default-features = false, features = ["alloc"], optional = true }
+
+[dev-dependencies]
+# Existing offline certificate/OCSP fixtures, not production validators.
+der = { version = "0.7", features = ["alloc", "derive"] }
+x509-cert = "0.2"
+x509-ocsp = "0.2"
+sha1 = "0.10"
+rsa = { version = "0.9", features = ["sha1"] }
+# The crate's own tests cover every interface and its double, and the CRT conversions' model on every host.
+backend = { path = ".", features = ["full", "mock"] }
+jiff = { version = "0.2", default-features = false, features = ["alloc"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

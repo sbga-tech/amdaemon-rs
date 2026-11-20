@@ -1,7 +1,6 @@
-//! The Aime DB client (`spec/libam/aime.md` B.1 to B.5): one TCP connection per request with a 5 s deadline, one
-//! retry after a failed connect or a closed receive, the goodbye frame before every close, and the per-operation
-//! request/response handlers. Requests run as jobs on a worker thread ([`spawn`]); a transport that reports
-//! [`AimeDbTransport::inline`] runs them at submit so a frame is deterministic.
+//! The Aime DB client (`spec/libam/aime.md` B.1 to B.5): one TCP connection per request with a 5 s deadline,
+//! three immediate hard-connect reconnects (10 ms before and after reopening), then a separate request retry
+//! after 500 ms. Requests run on worker threads ([`spawn`]), keeping socket waits/retry sleeps off the frame loop.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +15,8 @@ use backend::aime_db::{AimeDbTransport, ServerAddr};
 pub(super) const DEADLINE: Duration = Duration::from_millis(5000);
 /// Pause before the single retry (B.5).
 const RETRY_PAUSE: Duration = Duration::from_millis(500);
+/// Each side of reopening a socket after a hard connect failure (`0x14035ECB0`).
+const RECONNECT_PAUSE: Duration = Duration::from_millis(10);
 /// Receive slice: how often the abort flag and the deadline are looked at.
 const RECV_SLICE: Duration = Duration::from_millis(20);
 
@@ -131,6 +132,31 @@ impl Conn {
         self.abort.load(Ordering::Relaxed)
     }
 
+    /// Each transport connect waits through pending-connect handling on one socket. Only hard failures consume
+    /// the three immediate reconnects; a pending-connect timeout belongs to the overall request deadline.
+    fn connect(&self, deadline: Instant) -> Result<Box<dyn backend::aime_db::AimeDbStream>, ()> {
+        for reconnect in 0..=3 {
+            if self.aborted() || Instant::now() >= deadline {
+                return Err(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.transport.connect(self.server, remaining) {
+                Ok(stream) => return Ok(stream),
+                Err(error)
+                    if reconnect < 3
+                        && !matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) =>
+                {
+                    // The failed socket is closed by the transport before returning. Keep both native pauses
+                    // distinct from the 500 ms request retry, even though socket creation is transport-owned.
+                    std::thread::sleep(RECONNECT_PAUSE);
+                    std::thread::sleep(RECONNECT_PAUSE);
+                }
+                Err(_) => return Err(()),
+            }
+        }
+        Err(())
+    }
+
     /// One request/response exchange with the retry rule of B.5; returns the decrypted response frame of the
     /// command that answers `command`.
     fn exchange(&mut self, command: u16, payload: &[u8]) -> Result<Vec<u8>, Failure> {
@@ -159,11 +185,10 @@ impl Conn {
 
     /// Connect, send, receive one response, goodbye, close.
     fn once(&mut self, request: &[u8], deadline: Instant) -> Result<Vec<u8>, ()> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let mut stream = self.transport.connect(self.server, remaining).map_err(|_| ())?;
+        let mut stream = self.connect(deadline)?;
         stream.send(request).map_err(|_| ())?;
         let mut data: Vec<u8> = Vec::with_capacity(proto::RECV_BUFFER);
-        let mut expected = 0usize;
+        let mut expected = None;
         let result = loop {
             if self.aborted() || Instant::now() >= deadline {
                 break Err(());
@@ -180,19 +205,20 @@ impl Conn {
                 }
                 Err(_) => break Err(()),
             }
-            if expected == 0 && data.len() >= 16 {
+            if expected.is_none() && data.len() >= 16 {
                 let mut first = [0u8; 16];
                 first.copy_from_slice(&data[..16]);
                 proto::decrypt(&mut first);
-                expected = proto::frame_size(u16::from_le_bytes([first[4], first[5]]));
+                expected = Some(proto::frame_size(u16::from_le_bytes([first[4], first[5]])));
             }
-            if expected != 0 && data.len() >= expected {
-                data.truncate(expected);
+            // A parsed unknown command has size zero and completes with the bytes received, unlike an
+            // unparsed first block. The operation then retains its unexpected-command result (usually 9).
+            if expected.is_some_and(|size| data.len() >= size) {
                 proto::decrypt(&mut data);
                 break Ok(data);
             }
         };
-        let goodbye = proto::encrypt(&proto::build_frame(&self.params, cmd::GOODBYE, 0, &[]));
+        let goodbye = proto::encrypt(&proto::goodbye());
         let _ = stream.send(&goodbye);
         result
     }

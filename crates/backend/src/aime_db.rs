@@ -9,6 +9,8 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use crate::Unsupported;
+
 /// A resolved server address (the 16-byte record of B.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServerAddr {
@@ -29,7 +31,8 @@ pub trait AimeDbStream: Send {
 pub trait AimeDbTransport: Send + Sync + fmt::Debug {
     /// `getaddrinfo(host, port)`, IPv4 only (B.1; libam asks for `aime.naominet.jp:22345`). Blocking.
     fn resolve(&self, host: &str, port: u16) -> std::io::Result<ServerAddr>;
-    /// Opens a connection to `addr`, giving up after `timeout`.
+    /// Opens one socket and waits through pending connection up to `timeout`; returns hard failures without
+    /// reconnecting. The caller owns the independent hard-connect and request-level retry allowances.
     fn connect(&self, addr: ServerAddr, timeout: Duration) -> std::io::Result<Box<dyn AimeDbStream>>;
 }
 
@@ -48,6 +51,17 @@ impl TcpTransport {
     /// A transport whose [`AimeDbTransport::resolve`] answers `server` without DNS.
     pub fn fixed(server: SocketAddrV4) -> Self {
         Self { fixed: Some(server) }
+    }
+}
+
+/// A cabinet without a network: no name resolves.
+impl AimeDbTransport for Unsupported {
+    fn resolve(&self, _host: &str, _port: u16) -> std::io::Result<ServerAddr> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn connect(&self, _addr: ServerAddr, _timeout: Duration) -> std::io::Result<Box<dyn AimeDbStream>> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 

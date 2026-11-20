@@ -74,7 +74,7 @@ impl<'a> Obj<'a> {
 
     /// The object stored under `section` of the merged tree; `null` and absent give `None`.
     pub(super) fn section(root: &'a Map, section: &str) -> Res<Option<Self>> {
-        match root.get(section) {
+        match root.get(section.as_bytes()) {
             None | Some(Json::Null) => Ok(None),
             Some(Json::Object(map)) => Ok(Some(Self::new(map, section))),
             Some(other) => Err(invalid_type(section, other)),
@@ -96,7 +96,7 @@ impl<'a> Obj<'a> {
 
     /// The value of `key` when present (exists and not `null`).
     pub(super) fn get(&self, key: &str) -> Option<&'a Json> {
-        match self.map.get(key) {
+        match self.map.get(key.as_bytes()) {
             None | Some(Json::Null) => None,
             Some(v) => Some(v),
         }
@@ -114,11 +114,11 @@ impl<'a> Obj<'a> {
         }
     }
 
+    /// A known text leaf crosses the native UTF-8-to-wide conversion boundary here.
     pub(super) fn string(&self, key: &str) -> Res<Option<&'a str>> {
         match self.get(key) {
             None => Ok(None),
-            Some(Json::String(s)) => Ok(Some(s)),
-            Some(other) => Err(invalid_type(&self.key_path(key), other)),
+            Some(value) => value.text().map(Some).ok_or_else(|| invalid_type(&self.key_path(key), value)),
         }
     }
 
@@ -274,10 +274,8 @@ impl<'a> Arr<'a> {
 
     /// Element `index` as a string (`Invalid type` at `<path>[i]` otherwise).
     pub(super) fn string(&self, index: usize) -> Res<&'a str> {
-        match &self.items[index] {
-            Json::String(s) => Ok(s),
-            other => Err(invalid_type(&self.element_path(index), other)),
-        }
+        let value = &self.items[index];
+        value.text().ok_or_else(|| invalid_type(&self.element_path(index), value))
     }
 
     /// Element `index` as an array (`Invalid type` at `<path>[i]` otherwise).
@@ -292,6 +290,11 @@ impl<'a> Arr<'a> {
 /// UTF-16 length of `s`, the unit of the original's fixed `wchar_t` buffers.
 pub(super) fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
+}
+
+/// The text copied by a NUL-terminated wide-string destination; JSON values themselves stay intact.
+pub(super) fn c_text(text: &str) -> &str {
+    text.split_once('\0').map_or(text, |(prefix, _)| prefix)
 }
 
 /// A check for [`Obj::number_with`]: `lo <= v <= hi`, stored as the truncating cast.

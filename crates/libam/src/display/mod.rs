@@ -36,8 +36,8 @@ use self::context::Context;
 use self::lanes::Lanes;
 use self::screen::Screen;
 use self::selftest::{Sequencer, Tester};
-use crate::clock::Clock;
 use crate::module::{Cx, ErrorCell, EventQueue, Lifecycle, StateWord};
+use backend::Clock;
 use backend::SerialPorts;
 
 pub use lanes::Lane;

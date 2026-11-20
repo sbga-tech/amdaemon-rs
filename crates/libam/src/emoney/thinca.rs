@@ -24,6 +24,8 @@ pub struct ResultRecord {
     pub has_deal: bool,
     /// The DealInfo cash flag (`+132`).
     pub cash: bool,
+    /// Eight IDM bytes parsed from the SDK's type-4 text; invalid or absent text yields zeros.
+    pub idm: [u8; 8],
 }
 
 impl ResultRecord {
@@ -37,11 +39,12 @@ impl ResultRecord {
             deal: crate::emoney::deal_log::empty_deal(),
             has_deal: false,
             cash: false,
+            idm: [0; 8],
         }
     }
 
-    /// The record builder `0x140268780`; `now` stamps the deal when the command kind asks for it.
-    pub fn build(result: &SdkResult, now: Tm) -> Self {
+    /// The record builder `0x140268780`; the SDK adapter already captured any local-time fallback at receipt.
+    pub fn build(result: &SdkResult) -> Self {
         let mut record = Self::empty();
         record.code = result.code;
         record.sdk_brand = result.brand;
@@ -62,19 +65,40 @@ impl ResultRecord {
         if let Some(deal) = &result.deal {
             crate::emoney::deal_log::set_card(&mut record.deal, &deal.card);
             record.deal.balance_after = deal.balance_after;
-        }
-        if result.details.is_empty() {
-            if matches!(result.kind, kind::PAYMENT | kind::BALANCE) {
-                record.deal.time = now;
+            if let Some(text) = &deal.idm_text
+                && text.len() == 16
+                && text.is_ascii()
+            {
+                let mut idm = [0; 8];
+                let valid = idm.iter_mut().zip(text.as_bytes().chunks_exact(2)).all(|(byte, pair)| {
+                    let pair = std::str::from_utf8(pair).unwrap_or_default().trim_start();
+                    let (negative, digits) = pair.strip_prefix('-').map_or((false, pair), |digits| (true, digits));
+                    match u8::from_str_radix(digits, 16) {
+                        Ok(value) => {
+                            *byte = if negative { value.wrapping_neg() } else { value };
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                });
+                if valid {
+                    record.idm = idm;
+                }
             }
-        } else {
-            for detail in &result.details {
+        }
+        if let Some(details) = &result.details {
+            for detail in details {
                 record.apply(detail);
             }
+        } else if matches!(result.kind, kind::PAYMENT | kind::BALANCE)
+            && let Some(time) = result.fallback_time
+        {
+            record.deal.time = Tm::from(time);
         }
         record
     }
 
+    /// Optional cards retain prior text only for NULL; optional balances always replace with handler defaults.
     fn apply(&mut self, detail: &SdkDetail) {
         self.has_deal = true;
         let deal = &mut self.deal;
@@ -83,12 +107,12 @@ impl ResultRecord {
                 if let Some(time) = detail.time {
                     deal.time = Tm::from(time);
                 }
-                crate::emoney::deal_log::set_card(deal, &detail.card);
-                deal.amount = detail.amount;
-                if detail.has_balance == 1 {
-                    deal.balance_before = detail.balance_before;
-                    deal.balance_after = detail.balance_after;
+                if let Some(card) = &detail.card {
+                    crate::emoney::deal_log::set_card(deal, card);
                 }
+                deal.amount = detail.amount;
+                deal.balance_before = if detail.has_balance == 1 { detail.balance_before } else { 0 };
+                deal.balance_after = if detail.has_balance == 1 { detail.balance_after } else { 0 };
                 if deal.status == 0 {
                     deal.status = 4;
                 }
@@ -97,18 +121,20 @@ impl ResultRecord {
                 if let Some(time) = detail.time {
                     deal.time = Tm::from(time);
                 }
-                crate::emoney::deal_log::set_card(deal, &detail.card);
-                deal.amount = detail.amount;
-                if detail.has_balance == 1 {
-                    deal.balance_before = detail.balance_before;
+                if let Some(card) = &detail.card {
+                    crate::emoney::deal_log::set_card(deal, card);
                 }
+                deal.amount = detail.amount;
+                deal.balance_before = if detail.has_balance == 1 { detail.balance_before } else { 0 };
                 deal.balance_after = 0;
             }
             (1, 5) => {
                 if let Some(time) = detail.time {
                     deal.time = Tm::from(time);
                 }
-                crate::emoney::deal_log::set_card(deal, &detail.card);
+                if let Some(card) = &detail.card {
+                    crate::emoney::deal_log::set_card(deal, card);
+                }
                 deal.amount = 0;
                 deal.balance_after = detail.balance_after;
                 deal.balance_before = 0;

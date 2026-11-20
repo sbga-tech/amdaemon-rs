@@ -1,10 +1,16 @@
-//! The environment of the e-money module (`spec/libam/payment.md` PayEmSvc section 4): the resource directory,
-//! `env.json` and the obfuscated PKCS#12 password.
+//! Shared payment resource discovery and e-money environment parsing (`spec/libam/payment.md` PayEmSvc 4).
+//! E-money and Aime Pay inspect the first SEGA_AM_LOG-labeled drive; the whole resource file is hashed while
+//! held exclusively, and each environment is read once with the original 4096-byte capacity.
+
+use std::io::{self, Read};
+
+use backend::Fs;
+use backend::fs::DriveType;
 
 use md5::{Digest, Md5};
 use serde_json::Value;
 
-/// The 21 MD5 digests of `resource.xml` accepted in `%SEGA_AM_LOG%\tfps-res\` (4.5, table `0x1406C4910`).
+/// The 21 MD5 digests accepted on the SEGA_AM_LOG volume (`0x1406C4910`).
 const RESOURCE_DIGESTS: [&str; 21] = [
     "f9f43f54b29e03dfc9aba7b60ab8849d",
     "0a34318e15fca0738c82b327f7b57785",
@@ -85,38 +91,59 @@ pub fn shift(plain: &str) -> String {
     plain.bytes().map(|c| char::from((c - 32 + 10) % 95 + 32)).collect()
 }
 
-/// Lower-case hexadecimal MD5 of `data`.
-pub fn md5_hex(data: &[u8]) -> String {
-    Md5::digest(data).iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// 4.5: `resource.xml` is on the whitelist.
-pub fn resource_xml_allowed(bytes: &[u8]) -> bool {
-    let digest = md5_hex(bytes);
-    RESOURCE_DIGESTS.contains(&digest.as_str())
-}
-
-/// 4.1 (`0x14027E910`): `%SEGA_AM_LOG%\tfps-res\` when it holds a whitelisted `resource.xml`, else the configured
-/// resource path, else `.`; a trailing backslash is ensured. `read` returns the bytes of a cabinet path.
-pub fn resource_directory(
-    sega_am_log: Option<&str>,
-    configured: &str,
-    read: impl Fn(&str) -> Option<Vec<u8>>,
-) -> String {
-    let mut dir = String::new();
-    if let Some(base) = sega_am_log.filter(|base| !base.is_empty()) {
-        let candidate = format!("{}\\tfps-res\\", base.trim_end_matches('\\'));
-        if read(&format!("{candidate}resource.xml")).is_some_and(|bytes| resource_xml_allowed(&bytes)) {
-            dir = candidate;
-        }
-    }
+/// Shared e-money/Aime Pay resolver (`0x14027E910`): scan A-Z, reject only no-root drives, and use the first
+/// case-insensitive SEGA_AM_LOG label. A rejected resource on that volume falls back to configuration, not to
+/// a later matching volume. Empty fallback becomes `.` and the result ends in a backslash.
+pub fn resource_directory(paths: &dyn Fs, configured: &str) -> String {
+    let root = (b'A'..=b'Z').find(|letter| {
+        paths.drive_type(*letter) != DriveType::NoRootDirectory
+            && paths.volume_label(*letter).is_ok_and(|label| label.eq_ignore_ascii_case("SEGA_AM_LOG"))
+    });
+    let candidate = root.map_or_else(String::new, |letter| format!("{}:\\tfps-res\\", char::from(letter)));
+    let mut dir = if resource_file_allowed(paths, &format!("{candidate}resource.xml")) {
+        candidate
+    } else {
+        configured.to_owned()
+    };
     if dir.is_empty() {
-        dir = if configured.is_empty() { ".".to_owned() } else { configured.to_owned() };
+        dir.push('.');
     }
     if !dir.ends_with('\\') {
         dir.push('\\');
     }
     dir
+}
+
+/// One exclusive environment read; files larger than 4096 bytes are intentionally truncated.
+pub fn read_environment(paths: &dyn Fs, cabinet_path: &str) -> io::Result<Vec<u8>> {
+    let mut file = paths.open_exclusive(&paths.map(cabinet_path))?;
+    let mut bytes = vec![0; 4096];
+    let count = file.read(&mut bytes)?;
+    bytes.truncate(count);
+    Ok(bytes)
+}
+
+fn resource_file_allowed(paths: &dyn Fs, cabinet_path: &str) -> bool {
+    let Ok(mut file) = paths.open_exclusive(&paths.map(cabinet_path)) else { return false };
+    let mut hash = Md5::new();
+    let mut buffer = [0; 4096];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return digest_allowed(&hash.finalize()),
+            Ok(count) => hash.update(&buffer[..count]),
+            Err(_) => return false,
+        }
+    }
+}
+
+fn digest_allowed(digest: &[u8]) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    RESOURCE_DIGESTS.iter().any(|allowed| {
+        digest
+            .iter()
+            .zip(allowed.as_bytes().chunks_exact(2))
+            .all(|(byte, pair)| pair[0] == HEX[usize::from(byte >> 4)] && pair[1] == HEX[usize::from(byte & 15)])
+    })
 }
 
 #[cfg(test)]

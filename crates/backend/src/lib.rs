@@ -1,194 +1,309 @@
-//! The external interfaces of amdaemon and libam: how the daemon talks to the processes, services, DLLs and devices
-//! it does not manage itself, as traits with one implementation per platform.
+//! The external interfaces of amdaemon, libam and the game-side library: how they talk to the processes, services,
+//! DLLs and devices they do not manage themselves, as traits with one implementation per platform.
 //!
 //! # What belongs here
 //!
-//! An interface belongs to this crate when the other side is outside the daemon:
+//! Decide by state, not by system call: whether an answer depends on state the daemon does not own, not whether the
+//! original makes a Win32 call for it. Every amcraft crate that reads such state (the daemon, libam, the game-side
+//! library) reads it through here, enabling only the interfaces it uses; none keeps a private seam for one of them.
 //!
-//! * **another process**: the game, which shares the IPC pipes, sections and mutexes, and whose modules the
-//!   preloader pages in;
-//! * **an operating-system service**: the registry the launcher writes, service control, reboot and the clock and
-//!   time-zone setters, the cabinet's storage volumes;
-//! * **the network**: HTTP, TLS, DNS, ICMP, the adapters, the LAN-install and Wi-Fi sockets, the Aime DB server;
-//! * **a device or its driver**: the keychip, the hardware monitor, the USB I/O boards, the COM-port devices;
-//! * **a vendor DLL**: the display DLL and `ThincaPayment.dll`.
+//! 1. **A fixed function stays pure** in the crate that uses it, through a crate where one serves, even when the
+//!    original computes it with a Win32 call: code page 932 text (`encoding_rs`), Windows path syntax, CRCs,
+//!    calendar arithmetic, character classes. It is no interface here and needs no `cfg`.
+//! 2. **An answer that depends on state the daemon does not own is an interface here.** The other side is outside
+//!    the daemon:
+//!    * **another process**: the game, whose modules the preloader pages in, and the named pipes, sections and
+//!      mutexes both ends of the connection share;
+//!    * **an operating-system service**: the registry the launcher writes, service control, reboot, the clocks and
+//!      their zone and the clock and time-zone setters, the cabinet's storage volumes and how they resolve a path;
+//!    * **the network**: HTTP, TLS, DNS, ICMP, the adapters, the LAN-install and Wi-Fi sockets, the Aime DB server;
+//!    * **a device or its driver**: the keychip, the hardware monitor, the USB I/O boards, the COM-port devices;
+//!    * **a vendor DLL**: the display DLL and `ThincaPayment.dll`.
 //!
-//! The daemon's own machinery is not an external interface, even when it calls the operating system: the main-loop
-//! clock, the log and its subscriber, the configuration, the hidden window and its message pump, the console and the
-//! single-instance guard. Those live in the crate that owns them, with one cross-platform implementation (`std` or a
-//! crate); where a test must control one, that crate keeps the seam and its double.
+//!    On Windows the implementation reads that state the way the original does. Elsewhere it gives the nearest
+//!    answer a cabinet would give, else [`Unsupported`]. Tests set the state through the `mock` doubles.
+//! 3. **A call that mixes both is split**: the state comes from here, the rules stay pure. The exception is a call
+//!    whose rules are operating-system behaviour themselves. [`Fs::full_path`] is `GetFullPathNameW` on Windows: the
+//!    current and per-drive directories plus Windows' trailing-dot and device-name rules, which change between
+//!    Windows versions. The whole query is the interface, and a pure model of it is the portable implementation.
+//! 4. **The daemon's own machinery stays in its crates**, even when it calls the operating system: the main-loop
+//!    clock, the log and its subscriber, the configuration, the hidden window and its message pump, the console, the
+//!    fatal-condition policy and the single-instance guard (`amdaemon-server` holds their seams, `amdaemon-bin` their
+//!    Win32 implementations). Where a test must control one, that crate keeps the seam and its double.
+//! 5. **An import that hook stacks patch decides how the Windows implementation is written**, not where it lives:
+//!    segatools pins the cabinet's time zone by patching `GetLocalTime`/`GetSystemTime`/`GetTimeZoneInformation` and
+//!    redirects files through the file APIs, so the Windows code calls those imports rather than an equivalent (the
+//!    clocks, `CopyFileW`).
+//! 6. **That production cannot reach a code path off Windows is no reason to skip these rules**: tests and
+//!    simulations reach it.
 //!
-//! # Interfaces
+//! Where a pure replacement accepts a gap against the original, the gap is documented at the replacement (the code
+//! page 932 helpers in libam's `util`, the beacon item classification in libam's `network::deliver_beacon`).
+//!
+//! # Interfaces and features
 //!
 //! One file per interface: the trait, the value types of its signatures and its default implementation. The default
 //! is portable: `std` or a cross-platform crate where one serves the interface on any operating system, otherwise
-//! [`Unsupported`], the answers of a cabinet where that part is absent. The game-process IPC interfaces have no
-//! portable implementation.
+//! [`Unsupported`], the answers of a cabinet where that part is absent.
 //!
-//! | file | interface | other side | default | `windows` |
-//! |---|---|---|---|---|
-//! | [`ipc`] | [`IpcPlatform`], [`Services`] | the game process: factory of the IPC objects | - | `WindowsIpcPlatform` |
-//! | [`pipe`] | [`PipeEndpoint`] | the game process: one overlapped named-pipe endpoint | - | yes |
-//! | [`section`] | [`Section`] | the game process: a mapped named section | - | yes |
-//! | [`mutex`] | [`NamedMutex`] | the game process: a named mutex of the IPC layer | - | yes |
-//! | [`protector`] | [`MemoryProtector`] | the game process: `CryptProtectMemory` (same logon) | - | yes |
-//! | [`registry`] | [`Registry`] | the launcher and the platform: `HKLM` values and their named mutexes | `Unsupported` | `WindowsRegistry` |
-//! | [`services`] | [`ServiceControl`] | Windows services: user control codes | `Unsupported` | `WindowsServices` |
-//! | [`system`] | [`SystemActions`] | the OS: reboot, clock/zone setters, computer name, environment | `Unsupported` (environment from `std`) | `WindowsSystem` |
-//! | [`fs`] | [`Fs`] | the cabinet's volumes: path mapping, share modes, system attribute, directory links | `NativeFs` | `WindowsFs` |
-//! | [`preload`] | [`Preloader`] | the game process: page-in of its modules | `Unsupported` | `WindowsPreloader` |
-//! | [`http`] | [`HttpClient`] | network services: blocking HTTP(S) | `UreqHttp` | - |
-//! | [`tls`] | [`TlsProvider`] | ALL.Net: TLS sessions | `NativeTls` | - |
-//! | [`dns`] | [`Dns`] | the system resolver: A lookups | `HickoryDns` | - |
-//! | [`icmp`] | [`Icmp`] | the network: one echo with TTL and timeout | `Unsupported` | `WindowsIcmp` |
-//! | [`adapters`] | [`Adapters`] | the network adapters: enumeration, read-back, address configuration | `Unsupported` | `WindowsAdapters` |
-//! | [`lan`] | [`LanNet`] | other cabinets: LAN-install beacon socket and sync channel | `StdLanNet` | - |
-//! | [`wlan`] | [`WlanSocket`] | the Wi-Fi unit: announcement socket | `UdpAnnounce` | - |
-//! | [`aime_db`] | [`AimeDbTransport`] | the Aime DB server: resolution and connections | `TcpTransport` | - |
-//! | [`keychip`] | [`KeychipDriver`] | the keychip driver and its registry store | `Unsupported` | `WindowsKeychip` |
-//! | [`hwm`] | [`HwMonitor`] | the hardware monitor driver | `Unsupported` | `WindowsHwMonitor` |
-//! | [`hid`] | [`HidBus`] | the USB I/O boards on HID | `Unsupported` (no boards) | `WindowsHid` |
-//! | [`serial`] | [`SerialPorts`] | the COM-port devices: Aime readers, coin selector, VFD | `SerialportPorts` | - |
-//! | [`video`] | [`VideoDriver`] | the vendor display DLL | `Unsupported` | `WindowsVideoDriver` |
-//! | [`thinca`] | [`ThincaSdk`] | `ThincaPayment.dll` | `Unsupported` | `WindowsThinca` |
+//! Every interface is a Cargo feature of the same name, and nothing is on by default: a crate enables the interfaces
+//! it uses, and only those, with their implementations, doubles and dependencies, are compiled. The game-side library
+//! enables `clock` and `ipc`; libam everything else but `ipc`; `full` enables all of them.
 //!
-//! The daemon's IPC layer takes an [`IpcPlatform`]; libam takes a [`Backend`], one public field per libam interface.
-//! [`Backend::default`] assembles the defaults.
+//! | file (feature) | interface | other side | default (any OS) | `windows` | `unix` (Linux, macOS) |
+//! |---|---|---|---|---|---|
+//! | `clock` | `Clock` | the OS: monotonic counters, wall clock, its zone, sleep | `NativeClock` (`std`, `quanta`, chrono) | Win32 reads; the CRT's conversions modelled over `GetTimeZoneInformation` | - |
+//! | `ipc` | `IpcPlatform` | the game process: named pipes, sections, mutexes, memory protection | `Unsupported` | `WindowsIpcPlatform` | - |
+//! | `registry` | `Registry` | the launcher and the platform: `HKLM` values and their named mutexes | `Unsupported` | `WindowsRegistry` | - |
+//! | `services` | `ServiceControl` | Windows services: user control codes | `Unsupported` | `WindowsServices` | - |
+//! | `system` | `SystemActions` | the OS: reboot, clock/zone setters, computer name, environment | `Unsupported` (environment from `std`) | `WindowsSystem` | `UnixSystem` (computer name) |
+//! | `fs` | `Fs` | the cabinet's volumes: path mapping and resolution, share modes, system attribute, directory links | `NativeFs` | `WindowsFs` | - |
+//! | `preload` | `Preloader` | the game process: page-in of its modules | `Unsupported` | `WindowsPreloader` | `LinuxPreloader` (Linux) |
+//! | `http` | `HttpClient`, `CurlHttpClient` | network services: delivery HTTP(S), nonblocking ABaaS HTTP | `UreqHttp`, `CurlHttp` | - | - |
+//! | `tls` | `TlsProvider` | ALL.Net: TLS sessions | `NativeTls` | - | - |
+//! | `dns` | `Dns` | the system resolver: A lookups | `HickoryDns` | `WindowsDns` | - |
+//! | `icmp` | `Icmp` | the network: one echo with TTL and timeout | `SurgePing` | `WindowsIcmp` | - |
+//! | `adapters` | `Adapters` | the network adapters: enumeration, read-back, address configuration | `Unsupported` | `WindowsAdapters` | `UnixAdapters` (read-only) |
+//! | `lan` | `LanNet` | other cabinets: LAN-install beacon socket and sync channel | `StdLanNet` | - | - |
+//! | `wlan` | `WlanSocket` | the Wi-Fi unit: announcement socket | `UdpAnnounce` | - | - |
+//! | `aime_db` | `AimeDbTransport` | the Aime DB server: resolution and connections | `TcpTransport` | - | - |
+//! | `keychip` | `KeychipDriver` | the keychip driver and its registry store | `Unsupported` | `WindowsKeychip` | - |
+//! | `hwm` | `HwMonitor` | the hardware monitor driver | `Unsupported` | `WindowsHwMonitor` | - |
+//! | `hid` | `HidBus` | the USB I/O boards on HID | `Unsupported` (no boards) | `WindowsHid` | `UnixHid` |
+//! | `serial` | `SerialPorts` | the COM-port devices: Aime readers, coin selector, VFD | `SerialportPorts` | - | - |
+//! | `video` | `VideoDriver` | the vendor display DLL | `Unsupported` | `WindowsVideoDriver` | - |
+//! | `thinca` | `ThincaSdk` | `ThincaPayment.dll` | `Unsupported` | `WindowsThinca` | - |
 //!
-//! # Other implementations
+//! [`Backend`] holds one public field per enabled interface; it is `#[non_exhaustive]` because the fields depend on
+//! the features, so it is built from [`Backend::default`] (or `mock::machine`) and fields are replaced.
+//! [`Backend::default`] picks every field at compile time, in that one place: the platform's own implementation
+//! where the target has one, else the portable one, else [`Unsupported`]. Where a crate needs one interface without
+//! a whole backend, the interface's `native()` is that same selection.
 //!
-//! An implementation module has a file, with the same name as the interface's file, only for the interfaces it
-//! implements.
+//! # Platform folders
 //!
-//! * `windows` (`cfg(windows)`): the cabinet. `Backend::windows` is [`Backend::default`] with the Windows parts in
-//!   place; the only module of the crate with `unsafe`.
-//! * `mock` (feature `mock`): deterministic doubles of every interface, for tests: the in-process IPC hub
-//!   (`mock::ipc`) and scripted or recording doubles of libam's interfaces. Emulators of the specific devices and
-//!   servers libam talks to (they reuse libam's protocol code) are libam's own `mock` module.
+//! Platform code lives only in its folder, one file per interface it implements, with the interface file's name. The
+//! folders are private: nothing above this crate can name a platform, so [`Backend::default`] and the portable entry
+//! points are the only places that select one.
 //!
-//! This crate holds the only `cfg(windows)` of the external interfaces. Code above it takes only the traits and
-//! never names an implementation type, except where a binary composes the process.
+//! * `windows` (`cfg(windows)`): the cabinet. Every `unsafe` of the backend lives here, besides TLS's narrow OpenSSL
+//!   ownership/time adapter.
+//! * `unix` (`cfg(unix)`): Linux and macOS machines.
+//! * `linux` (`cfg(target_os = "linux")`): the Linux-only parts.
+//! * `macos` (`cfg(target_os = "macos")`): macOS details of a portable implementation (the TLS trust roots).
+//! * `mock` (feature `mock`): deterministic doubles of every enabled interface, for tests, and `mock::machine`, a
+//!   backend of them. Emulators of the specific devices and servers libam talks to (they reuse libam's protocol
+//!   code) are libam's own `mock` module.
+//!
+//! A portable implementation that needs an OS detail calls into the folder from one `cfg`-selected site (the TLS
+//! trust roots, `NativeFs`'s open flags, the clocks, the COM-port setup). This crate holds the only `cfg(windows)`
+//! of the external interfaces; code above it takes the traits and the portable entry points.
 //!
 //! # Another platform or environment
 //!
-//! An implementation for another platform is ordinary code in any crate: implement the interfaces it can serve and
-//! put them into a [`Backend`], starting from [`Backend::default`] (or from `Backend::windows` for a variant of the
-//! cabinet):
+//! An implementation for another platform or environment is ordinary code in any crate: implement the interfaces it
+//! can serve and put them into a [`Backend`], starting from [`Backend::default`]:
 //!
 //! ```no_run
+//! # #[cfg(feature = "serial")] {
 //! # use backend::Backend;
 //! # use backend::serial::SerialportPorts;
 //! let mut backend = Backend::default();
 //! backend.serial = std::rc::Rc::new(SerialportPorts::named(|com| format!("/dev/ttyS{}", com - 1)));
 //! // backend.keychip = Box::new(MyKeychip::connect(..)); and so on for every part the machine has.
+//! # }
 //! ```
 
 #![deny(unsafe_code)]
 
+#[cfg(feature = "adapters")]
 pub mod adapters;
+#[cfg(feature = "aime_db")]
 pub mod aime_db;
+#[cfg(feature = "clock")]
+pub mod clock;
+#[cfg(feature = "dns")]
 pub mod dns;
+#[cfg(feature = "fs")]
 pub mod fs;
+#[cfg(feature = "hid")]
 pub mod hid;
+#[cfg(feature = "http")]
 pub mod http;
+#[cfg(feature = "hwm")]
 pub mod hwm;
+#[cfg(feature = "icmp")]
 pub mod icmp;
+#[cfg(feature = "ipc")]
 pub mod ipc;
+#[cfg(feature = "keychip")]
 pub mod keychip;
+#[cfg(feature = "lan")]
 pub mod lan;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
-pub mod mutex;
-pub mod pipe;
+#[cfg(feature = "preload")]
 pub mod preload;
-pub mod protector;
+#[cfg(feature = "registry")]
 pub mod registry;
-pub mod section;
+#[cfg(feature = "serial")]
 pub mod serial;
+#[cfg(feature = "services")]
 pub mod services;
+#[cfg(feature = "system")]
 pub mod system;
+#[cfg(feature = "thinca")]
 pub mod thinca;
+#[cfg(feature = "tls")]
 pub mod tls;
+#[cfg(unix)]
+mod unix;
+#[cfg(feature = "video")]
 pub mod video;
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub mod windows;
+mod windows;
+#[cfg(feature = "wlan")]
 pub mod wlan;
 
+#[cfg(any(feature = "clock", feature = "ipc", feature = "serial"))]
 use std::rc::Rc;
+#[cfg(any(feature = "adapters", feature = "aime_db", feature = "dns", feature = "icmp", feature = "lan"))]
 use std::sync::Arc;
 
+#[cfg(feature = "adapters")]
 pub use adapters::{AdapterConfig, AdapterError, AdapterId, Adapters, DhcpApply, InterfaceKind, Nic};
+#[cfg(feature = "aime_db")]
 pub use aime_db::{AimeDbStream, AimeDbTransport, ServerAddr};
+#[cfg(feature = "clock")]
+pub use clock::{Clock, ClockReading, WallTime};
+#[cfg(feature = "dns")]
 pub use dns::Dns;
+#[cfg(feature = "fs")]
 pub use fs::Fs;
+#[cfg(feature = "hid")]
 pub use hid::{HidBoard, HidBus, HidDevice, HidError};
-pub use http::{HttpClient, HttpError, HttpRequest, HttpResponse, Method};
+#[cfg(feature = "http")]
+pub use http::{
+    CurlHttpClient, CurlOptions, CurlRequest, HttpClient, HttpError, HttpRequest, HttpResponse, HttpTransfer, LowSpeed,
+    Method, ProxyPolicy,
+};
+#[cfg(feature = "hwm")]
 pub use hwm::{HwMonitor, HwmError};
+#[cfg(feature = "icmp")]
 pub use icmp::{EchoReply, EchoStatus, Icmp, IcmpError};
-pub use ipc::{IpcPlatform, Services};
+#[cfg(feature = "ipc")]
+pub use ipc::IpcPlatform;
+#[cfg(feature = "keychip")]
 pub use keychip::KeychipDriver;
+#[cfg(feature = "lan")]
 pub use lan::{Datagram, LanNet, SyncListener};
-pub use mutex::NamedMutex;
-pub use pipe::PipeEndpoint;
+#[cfg(feature = "preload")]
 pub use preload::{PreloadError, Preloader};
-pub use protector::MemoryProtector;
-pub use registry::{KeyMode, RegValue, Registry, RegistryError};
-pub use section::Section;
-pub use serial::{DataBits, FlowControl, Parity, SerialPort, SerialPorts, SerialSettings, StopBits};
+#[cfg(feature = "registry")]
+pub use registry::{
+    KeyMode, RawRegValue, RegValue, Registry, RegistryAccess, RegistryError, RegistryGuard, RegistryOptions,
+    RegistryValueGuard,
+};
+#[cfg(feature = "serial")]
+pub use serial::{
+    DataBits, FlowControl, Parity, RtsControl, SerialPort, SerialPorts, SerialProfile, SerialSettings, StopBits,
+};
+#[cfg(feature = "services")]
 pub use services::{ServiceControl, ServiceError};
-pub use system::{SystemActions, SystemError, TimeZoneInformation, TransitionRule, WallTime};
+#[cfg(feature = "system")]
+pub use system::{
+    ComputerName, PrivilegeError, PrivilegeStage, RebootError, SystemActions, SystemError, TimeZoneInformation,
+    TransitionRule,
+};
+#[cfg(feature = "thinca")]
 pub use thinca::ThincaSdk;
+#[cfg(feature = "tls")]
 pub use tls::{AllnetTls, TlsError, TlsProvider};
-pub use video::{DisplayMode, DisplayRequest, VideoDriver, VideoError};
+#[cfg(feature = "video")]
+pub use video::{DisplayMode, DisplayRequest, VideoDriver, VideoError, VideoSession};
+#[cfg(feature = "wlan")]
 pub use wlan::WlanSocket;
 
-/// The external interfaces libam uses, one public field per interface.
+/// The external interfaces, one public field per enabled interface.
+#[non_exhaustive]
 pub struct Backend {
     // Operating system.
+    /// The clocks: monotonic counters, wall clock, its zone, sleep.
+    #[cfg(feature = "clock")]
+    pub clock: Rc<dyn Clock>,
     /// `HKLM` registry.
+    #[cfg(feature = "registry")]
     pub registry: Box<dyn Registry>,
     /// Windows service control.
+    #[cfg(feature = "services")]
     pub services: Box<dyn ServiceControl>,
     /// Reboot, clock and time-zone setters, computer name.
+    #[cfg(feature = "system")]
     pub system: Box<dyn SystemActions>,
     /// Cabinet path to host path mapping, sharing modes, system attribute and directory links.
+    #[cfg(feature = "fs")]
     pub fs: Box<dyn Fs>,
     /// The page-in worker behind `CommonPort::preload`.
+    #[cfg(feature = "preload")]
     pub preload: Box<dyn Preloader>,
+    /// The IPC objects shared with the game process: named pipes, sections and mutexes.
+    #[cfg(feature = "ipc")]
+    pub ipc: Rc<dyn IpcPlatform>,
 
     // Network.
     /// Blocking HTTP client.
+    #[cfg(feature = "http")]
     pub http: Box<dyn HttpClient>,
+    /// Nonblocking HTTP-only ABaaS transport with curl's proxy, timeout and rate policies.
+    #[cfg(feature = "http")]
+    pub abaas_http: Box<dyn CurlHttpClient>,
     /// The TLS client of alAuth, alAbEx and the accounting reporter.
+    #[cfg(feature = "tls")]
     pub tls: Box<dyn TlsProvider>,
     /// A lookup of the system DNS configuration.
+    #[cfg(feature = "dns")]
     pub dns: Arc<dyn Dns>,
     /// ICMP echo for the traceroute probes.
+    #[cfg(feature = "icmp")]
     pub icmp: Arc<dyn Icmp>,
     /// Adapter enumeration, read-back and address configuration.
+    #[cfg(feature = "adapters")]
     pub adapters: Arc<dyn Adapters>,
-    /// Adapters, beacon socket and sync channel of LAN install.
-    pub lan: Box<dyn LanNet>,
+    /// LAN transports shared by independently scheduled catcher/server role workers.
+    #[cfg(feature = "lan")]
+    pub lan: Arc<dyn LanNet>,
     /// The Wi-Fi unit announcement socket.
+    #[cfg(feature = "wlan")]
     pub wlan: Box<dyn WlanSocket>,
     /// The Aime DB transport.
+    #[cfg(feature = "aime_db")]
     pub aime_db: Arc<dyn AimeDbTransport>,
 
     // Devices.
     /// The keychip driver `\??\FddDriver` and the registry store behind the `amy` request pipeline.
+    #[cfg(feature = "keychip")]
     pub keychip: Box<dyn KeychipDriver>,
     /// The hardware monitor driver (`sghwmonitor`).
+    #[cfg(feature = "hwm")]
     pub hwm: Box<dyn HwMonitor>,
     /// The HID bus the USB I/O boards sit on.
+    #[cfg(feature = "hid")]
     pub hid: Box<dyn HidBus>,
     /// The COM ports: Aime readers, the AS-6DB coin selector and the VFD.
+    #[cfg(feature = "serial")]
     pub serial: Rc<dyn SerialPorts>,
 
     // Vendor DLLs.
     /// The vendor video DLL (`amVideo`).
+    #[cfg(feature = "video")]
     pub video: Box<dyn VideoDriver>,
     /// `ThincaPayment.dll` as the e-money module sees it.
+    #[cfg(feature = "thinca")]
     pub thinca: Box<dyn ThincaSdk>,
 }
 
@@ -198,67 +313,119 @@ impl std::fmt::Debug for Backend {
     }
 }
 
-/// What `std` and the cross-platform crates provide on any operating system, the default implementation of every
-/// interface: the file system as it is, HTTP, TLS, DNS, the LAN, Wi-Fi and Aime DB sockets and the COM ports (named
-/// `\\.\COM<n>`); every OS-only interface is [`Unsupported`]. The base of another platform.
+/// Every interface's implementation for the target being compiled, chosen here and only here. Each field takes the
+/// first that exists for the target: the platform's own (`windows`, `unix`, `linux`), else the portable one (`std`
+/// or a cross-platform crate), else [`Unsupported`]. The `cfg`s of a field cover every target exactly once; a gap or
+/// an overlap is a missing or duplicated field, which the compiler rejects for the target being built.
+///
+/// On Windows with `thinca` this links `ThincaPayment.dll` as a load-time import, like the original: a Windows binary
+/// that builds the default backend needs the DLL even with e-money disabled.
 impl Default for Backend {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "clock")]
+            clock: clock::native(),
+
+            #[cfg(all(feature = "registry", windows))]
+            registry: Box::new(windows::registry::WindowsRegistry),
+            #[cfg(all(feature = "registry", not(windows)))]
             registry: Box::new(Unsupported),
+
+            #[cfg(all(feature = "services", windows))]
+            services: Box::new(windows::services::WindowsServices),
+            #[cfg(all(feature = "services", not(windows)))]
             services: Box::new(Unsupported),
+
+            #[cfg(all(feature = "system", windows))]
+            system: Box::new(windows::system::WindowsSystem::default()),
+            #[cfg(all(feature = "system", unix))]
+            system: Box::new(unix::system::UnixSystem),
+            #[cfg(all(feature = "system", not(any(windows, unix))))]
             system: Box::new(Unsupported),
+
+            #[cfg(all(feature = "fs", windows))]
+            fs: Box::new(windows::fs::WindowsFs::default()),
+            #[cfg(all(feature = "fs", not(windows)))]
             fs: Box::new(fs::NativeFs),
+
+            #[cfg(all(feature = "preload", windows))]
+            preload: Box::new(windows::preload::WindowsPreloader),
+            #[cfg(all(feature = "preload", target_os = "linux"))]
+            preload: Box::new(linux::preload::LinuxPreloader),
+            #[cfg(all(feature = "preload", not(any(windows, target_os = "linux"))))]
             preload: Box::new(Unsupported),
 
+            #[cfg(feature = "ipc")]
+            ipc: ipc::native(),
+
+            #[cfg(feature = "http")]
             http: Box::new(http::UreqHttp::new()),
-            tls: Box::new(tls::NativeTls),
+            #[cfg(feature = "http")]
+            abaas_http: Box::new(http::CurlHttp),
+            #[cfg(feature = "tls")]
+            tls: Box::new(tls::NativeTls::default()),
+
+            #[cfg(all(feature = "dns", windows))]
+            dns: Arc::new(windows::dns::WindowsDns),
+            #[cfg(all(feature = "dns", not(windows)))]
             dns: Arc::new(dns::HickoryDns),
-            icmp: Arc::new(Unsupported),
+
+            #[cfg(all(feature = "icmp", windows))]
+            icmp: Arc::new(windows::icmp::WindowsIcmp),
+            #[cfg(all(feature = "icmp", not(windows)))]
+            icmp: Arc::new(icmp::SurgePing),
+
+            #[cfg(all(feature = "adapters", windows))]
+            adapters: Arc::new(windows::adapters::WindowsAdapters),
+            #[cfg(all(feature = "adapters", unix))]
+            adapters: Arc::new(unix::adapters::UnixAdapters),
+            #[cfg(all(feature = "adapters", not(any(windows, unix))))]
             adapters: Arc::new(Unsupported),
-            lan: Box::new(lan::StdLanNet::real()),
+
+            #[cfg(feature = "lan")]
+            lan: Arc::new(lan::StdLanNet::real()),
+            #[cfg(feature = "wlan")]
             wlan: Box::new(wlan::UdpAnnounce::default()),
+            #[cfg(feature = "aime_db")]
             aime_db: Arc::new(aime_db::TcpTransport::new()),
 
+            #[cfg(all(feature = "keychip", windows))]
+            keychip: Box::new(windows::keychip::WindowsKeychip::new()),
+            #[cfg(all(feature = "keychip", not(windows)))]
             keychip: Box::new(Unsupported),
+
+            #[cfg(all(feature = "hwm", windows))]
+            hwm: Box::new(windows::hwm::WindowsHwMonitor::new()),
+            #[cfg(all(feature = "hwm", not(windows)))]
             hwm: Box::new(Unsupported),
+
+            #[cfg(all(feature = "hid", windows))]
+            hid: Box::new(windows::hid::WindowsHid::new()),
+            #[cfg(all(feature = "hid", any(target_os = "linux", target_os = "macos")))]
+            hid: Box::new(unix::hid::UnixHid::default()),
+            #[cfg(all(feature = "hid", not(any(windows, target_os = "linux", target_os = "macos"))))]
             hid: Box::new(Unsupported),
+
+            #[cfg(feature = "serial")]
             serial: Rc::new(serial::SerialportPorts::new()),
 
+            #[cfg(all(feature = "video", windows))]
+            video: Box::new(windows::video::WindowsVideoDriver),
+            #[cfg(all(feature = "video", not(windows)))]
             video: Box::new(Unsupported),
+
+            #[cfg(all(feature = "thinca", windows))]
+            thinca: Box::new(windows::thinca::WindowsThinca::default()),
+            #[cfg(all(feature = "thinca", not(windows)))]
             thinca: Box::new(Unsupported),
         }
     }
 }
 
-impl Backend {
-    /// The backend of a cabinet: [`Backend::default`] with the Windows registry, service control, system actions,
-    /// file system, ICMP, adapters, keychip and hardware-monitor drivers, video DLL, preloader, HID bus and Thinca
-    /// SDK.
-    #[cfg(windows)]
-    pub fn windows() -> Self {
-        Self {
-            registry: Box::new(windows::registry::WindowsRegistry),
-            services: Box::new(windows::services::WindowsServices),
-            system: Box::new(windows::system::WindowsSystem),
-            fs: Box::new(windows::fs::WindowsFs::default()),
-            preload: Box::new(windows::preload::WindowsPreloader),
-            icmp: Arc::new(windows::icmp::WindowsIcmp),
-            adapters: Arc::new(windows::adapters::WindowsAdapters),
-            keychip: Box::new(windows::keychip::WindowsKeychip::new()),
-            hwm: Box::new(windows::hwm::WindowsHwMonitor::new()),
-            hid: Box::new(windows::hid::WindowsHid::new()),
-            video: Box::new(windows::video::WindowsVideoDriver),
-            thinca: Box::new(windows::thinca::WindowsThinca::load()),
-            ..Self::default()
-        }
-    }
-}
-
-/// The default implementation of every OS-only interface: the answers of a cabinet where that part is absent.
+/// The answers of a cabinet where a part is absent: the last fallback of [`Backend::default`].
 ///
-/// A machine without the SEGA registry keys, the keychip and hardware-monitor drivers, the vendor DLLs, the USB I/O
-/// boards, an ICMP stack or an adapter enumeration still runs libam: each request fails like it fails on a cabinet
-/// where that part is missing, and libam raises the error it raises there. Each interface's file holds its
-/// implementation.
+/// A machine without the SEGA registry keys, keychip and hardware-monitor drivers, USB I/O boards or adapter
+/// enumeration still runs libam: requests fail at their observable boundaries. The mandatory vendor Thinca DLL and
+/// imports are different: on Windows the default backend requires them before process entry.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Unsupported;

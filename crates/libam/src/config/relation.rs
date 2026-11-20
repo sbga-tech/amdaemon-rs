@@ -10,7 +10,7 @@ use crate::jvs::{
 };
 
 use super::json::{Json, Map};
-use super::reader::{Arr, Obj, Res, bad_described, utf16_len};
+use super::reader::{Arr, Obj, Res, bad_described, c_text, utf16_len};
 
 /// Longest relation id, in UTF-16 units (the published field is `wchar_t[24]`).
 const MAX_ID_UNITS: usize = 23;
@@ -27,11 +27,13 @@ fn at_most(limit: f64) -> impl Fn(f64) -> Result<u32, &'static str> {
 
 fn parse_id(relation: &Obj<'_>, invalid: &str) -> Res<String> {
     let id = relation.require_string("id")?;
-    let units = utf16_len(id);
+    // Unlike the fixed Config fields, the native relation copier bounds the C-string prefix (wcslen).
+    let stored = c_text(id);
+    let units = utf16_len(stored);
     if units == 0 || units > MAX_ID_UNITS {
         return Err(relation.bad("id", invalid, &Json::String(id.to_owned())));
     }
-    Ok(id.to_owned())
+    Ok(stored.to_owned())
 }
 
 /// `<player key>`: `-1` (no player, the system switches) or `0..limit`.

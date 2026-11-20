@@ -114,7 +114,7 @@ impl Core {
         // 8.
         if (allnet && !self.allnet.apm_change_ready())
             || (aime && !self.aime.apm_stopped())
-            || (emoney && !self.emoney.apm_idle())
+            || (emoney && !self.emoney.apm_deal_info_saved())
         {
             return Err(busy());
         }

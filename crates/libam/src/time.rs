@@ -31,6 +31,42 @@ const MAX_DAY_NUMBER: u64 = 0xCB9_CFEE;
 /// `0x14005F7C0(213503982)`; 584555-01-19).
 const MAX_YEAR: i32 = civil_from_days(MAX_DAY_NUMBER).0 as i32;
 
+/// A backend wall-clock reading; a reading the calendar cannot hold is 0.
+impl From<backend::ClockReading> for DateTime {
+    fn from(reading: backend::ClockReading) -> Self {
+        let time = reading.time;
+        Self::make(
+            i32::from(time.year),
+            i32::from(time.month),
+            i32::from(time.day),
+            i32::from(time.hour),
+            i32::from(time.minute),
+            i32::from(time.second),
+            reading.microsecond.cast_signed(),
+        )
+        .unwrap_or_default()
+    }
+}
+
+/// The reading of a wall-clock value; a year beyond the reading's range is 0.
+impl From<DateTime> for backend::ClockReading {
+    fn from(time: DateTime) -> Self {
+        let civil = time.civil();
+        let field = |value: u32| u16::try_from(value).unwrap_or_default();
+        Self {
+            time: backend::WallTime {
+                year: field(civil.year),
+                month: field(civil.month),
+                day: field(civil.day),
+                hour: field(civil.hour),
+                minute: field(civil.minute),
+                second: field(civil.second),
+            },
+            microsecond: time.0.rem_euclid(DateTime::MICROS_PER_SECOND) as u32,
+        }
+    }
+}
+
 impl DateTime {
     /// Microseconds per second.
     pub const MICROS_PER_SECOND: i64 = 1_000_000;

@@ -1,24 +1,15 @@
-//! The `auth_data` verification (`spec/libam/allnet.md` part 6 section 5): a DER CMS SignedData whose signer
-//! certificate chains to the trust store, found among the certificates the TLS server presented or the CMS
-//! carries. Pure RustCrypto (`cms`, `x509-cert`, `rsa`, `sha2`); RSA PKCS#1 v1.5 with SHA-256 is the supported
-//! signature suite.
+//! Auth 2.0 CMS verification (`spec/libam/allnet.md` part 6 section 5).
+//!
+//! OpenSSL decodes the first BER-capable ContentInfo and verifies every signer's signature, signed attributes
+//! and content digest. Only then may any signer establish trust against the connected TLS session's X.509
+//! store, using its peer chain (including the leaf) as the only untrusted pool. Embedded CMS certificates may
+//! identify signers but are not added to that chain pool. Certificate time comes from the TLS provider's
+//! independent FILETIME-derived clock, not the calendar clock used for renewal and offline grace.
 
-use cms::cert::CertificateChoices;
-use cms::content_info::ContentInfo;
-use cms::signed_data::{SignedData, SignerIdentifier};
-use der::asn1::{ObjectIdentifier, OctetString};
-use der::{Decode, Encode};
-use rsa::RsaPublicKey;
-use rsa::pkcs1v15::{Signature, VerifyingKey};
-use rsa::pkcs8::DecodePublicKey;
-use rsa::signature::Verifier;
-use sha2::{Digest, Sha256};
-use x509_cert::Certificate;
-
-const SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
-const SHA256_WITH_RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.11");
-const RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
-const MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
+use openssl::cms::CmsContentInfo;
+use openssl::stack::Stack;
+use openssl::x509::X509;
+use openssl::x509::store::X509StoreRef;
 
 /// Unix time (UTC seconds) the validity dates are compared with.
 pub type UnixSeconds = u64;
@@ -26,120 +17,132 @@ pub type UnixSeconds = u64;
 /// The longest signed content alAuth accepts (`CMS_get0_content` cap).
 pub const CONTENT_CAP: usize = 256;
 
-fn rsa_verify(key_cert: &Certificate, message: &[u8], signature: &[u8]) -> bool {
-    let Ok(spki) = key_cert.tbs_certificate.subject_public_key_info.to_der() else { return false };
-    let Ok(key) = RsaPublicKey::from_public_key_der(&spki) else { return false };
-    let Ok(signature) = Signature::try_from(signature) else { return false };
-    VerifyingKey::<Sha256>::new(key).verify(message, &signature).is_ok()
-}
-
-fn valid_at(cert: &Certificate, now: UnixSeconds) -> bool {
-    let validity = &cert.tbs_certificate.validity;
-    validity.not_before.to_unix_duration().as_secs() <= now && now <= validity.not_after.to_unix_duration().as_secs()
-}
-
-/// Whether `cert` chains to a trusted anchor through `pool`. `anchors` are DER certificates; `None` means the
-/// transport already validated the TLS chain, so the certificates of the chain itself are the anchors.
-fn chains(cert: &Certificate, pool: &[Certificate], anchors: &[Certificate], now: UnixSeconds, depth: usize) -> bool {
-    if depth > 8 || !valid_at(cert, now) {
-        return false;
-    }
-    let der = cert.to_der().unwrap_or_default();
-    if anchors.iter().any(|a| a.to_der().is_ok_and(|d| d == der)) {
-        return true;
-    }
-    let candidates =
-        anchors.iter().chain(pool.iter()).filter(|c| c.tbs_certificate.subject == cert.tbs_certificate.issuer);
-    for issuer in candidates {
-        if cert.signature_algorithm.oid != SHA256_WITH_RSA {
-            continue;
-        }
-        let (Ok(tbs), Some(sig)) = (cert.tbs_certificate.to_der(), cert.signature.as_bytes()) else { continue };
-        if !rsa_verify(issuer, &tbs, sig) {
-            continue;
-        }
-        let self_signed = issuer.tbs_certificate.subject == issuer.tbs_certificate.issuer;
-        let issuer_der = issuer.to_der().unwrap_or_default();
-        if anchors.iter().any(|a| a.to_der().is_ok_and(|d| d == issuer_der)) && valid_at(issuer, now) {
-            return true;
-        }
-        if !self_signed && chains(issuer, pool, anchors, now, depth + 1) {
-            return true;
-        }
-    }
-    false
-}
-
-/// `0x1403FC230`: verifies `der` and returns the signed content (at most [`CONTENT_CAP`] bytes).
+/// `0x1403FC230`: verifies the first CMS object and returns its encapsulated content, at most [`CONTENT_CAP`].
+///
+/// `store` must be the connected session's store, never a store implicitly trusting its peer leaf. All signer
+/// signatures must verify; trust requires only one signer chain. Trailing input bytes are deliberately ignored.
 pub fn verify_auth_data(
-    der: &[u8],
+    encoded: &[u8],
     peer_chain: &[Vec<u8>],
-    anchors: Option<&[Vec<u8>]>,
+    store: &X509StoreRef,
     now: UnixSeconds,
 ) -> Option<Vec<u8>> {
     if peer_chain.is_empty() {
         return None;
     }
-    let info = ContentInfo::from_der(der).ok()?;
-    let signed: SignedData = info.content.decode_as().ok()?;
-    let mut pool: Vec<Certificate> = peer_chain.iter().filter_map(|c| Certificate::from_der(c).ok()).collect();
-    let peer_count = pool.len();
-    if let Some(embedded) = &signed.certificates {
-        for choice in embedded.0.iter() {
-            if let CertificateChoices::Certificate(cert) = choice {
-                pool.push(cert.clone());
-            }
-        }
+    backend::tls::initialize_crypto().ok()?;
+    let mut cms = CmsContentInfo::from_der(encoded).ok()?;
+    let mut peers = Stack::new().ok()?;
+    for certificate in peer_chain {
+        peers.push(X509::from_der(certificate).ok()?).ok()?;
     }
-    let anchor_certs: Vec<Certificate> = match anchors {
-        Some(list) => list.iter().filter_map(|c| Certificate::from_der(c).ok()).collect(),
-        None => pool[..peer_count].to_vec(),
-    };
-    let content = signed.encap_content_info.econtent.as_ref()?.decode_as::<OctetString>().ok()?;
-    let content = content.as_bytes();
-    if content.len() > CONTENT_CAP {
+    if !native::verify_signatures(&mut cms, &peers, store) || !native::any_trusted_signer(&cms, &peers, store, now) {
         return None;
     }
-    let mut any_chain = false;
-    for signer in signed.signer_infos.0.iter() {
-        let SignerIdentifier::IssuerAndSerialNumber(id) = &signer.sid else { continue };
-        let Some(cert) = pool
-            .iter()
-            .find(|c| c.tbs_certificate.issuer == id.issuer && c.tbs_certificate.serial_number == id.serial_number)
-        else {
-            continue;
+    let content = native::content(&cms)?;
+    (content.len() <= CONTENT_CAP).then(|| content.to_vec())
+}
+
+// The binding's safe CMS_verify always allocates an output BIO, even when no output is requested, and lacks
+// CMS_get0_signers/CMS_get0_content. This narrow adapter preserves the original NULL output and ownership;
+// parsing, cryptographic algorithms and X.509 path validation remain entirely OpenSSL's implementation.
+#[allow(unsafe_code)]
+mod native {
+    use std::ptr;
+
+    use foreign_types::ForeignTypeRef;
+    use openssl::asn1::Asn1OctetStringRef;
+    use openssl::cms::{CMSOptions, CmsContentInfoRef};
+    use openssl::error::ErrorStack;
+    use openssl::pkey::Id;
+    use openssl::stack::StackRef;
+    use openssl::x509::store::X509StoreRef;
+    use openssl::x509::{X509, X509StoreContext};
+    use openssl_sys as ffi;
+
+    unsafe extern "C" {
+        fn CMS_get0_signers(cms: *mut ffi::CMS_ContentInfo) -> *mut ffi::stack_st_X509;
+        fn CMS_get0_content(cms: *mut ffi::CMS_ContentInfo) -> *mut *mut ffi::ASN1_OCTET_STRING;
+    }
+
+    pub(super) fn verify_signatures(cms: &mut CmsContentInfoRef, peers: &StackRef<X509>, store: &X509StoreRef) -> bool {
+        // SAFETY: all pointers are owned by live binding objects for this call. No detached content or output
+        // BIO is supplied. The sole flag skips only certificate-path validation, which follows separately.
+        let valid = unsafe {
+            ffi::CMS_verify(
+                cms.as_ptr(),
+                peers.as_ptr(),
+                store.as_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CMSOptions::NO_SIGNER_CERT_VERIFY.bits(),
+            ) == 1
         };
-        if signer.digest_alg.oid != SHA256
-            || !(signer.signature_algorithm.oid == RSA || signer.signature_algorithm.oid == SHA256_WITH_RSA)
-        {
-            continue;
+        if !valid {
+            let _ = ErrorStack::get();
         }
-        let digest = Sha256::digest(content);
-        let signed_bytes = match &signer.signed_attrs {
-            Some(attrs) => {
-                let matches = attrs.iter().any(|a| {
-                    a.oid == MESSAGE_DIGEST
-                        && a.values
-                            .iter()
-                            .any(|v| v.decode_as::<OctetString>().is_ok_and(|o| o.as_bytes() == &digest[..]))
-                });
-                if !matches {
-                    continue;
-                }
-                match attrs.to_der() {
-                    Ok(bytes) => bytes,
-                    Err(_) => continue,
-                }
-            }
-            None => content.to_vec(),
-        };
-        if !rsa_verify(cert, &signed_bytes, signer.signature.as_bytes()) {
-            continue;
-        }
-        if chains(cert, &pool, &anchor_certs, now, 0) {
-            any_chain = true;
-            break;
+        valid
+    }
+
+    // CMS_get0_signers allocates the stack but borrows its certificates from CMS. Stack<X509> would incorrectly
+    // free the borrowed certificates, so release only the stack container, before the CMS object is dropped.
+    struct Signers(*mut ffi::stack_st_X509);
+
+    impl Drop for Signers {
+        fn drop(&mut self) {
+            // SAFETY: this non-null stack is exclusively owned by this guard; its certificates remain CMS-owned.
+            unsafe { ffi::OPENSSL_sk_free(self.0.cast()) };
         }
     }
-    any_chain.then(|| content.to_vec())
+
+    pub(super) fn any_trusted_signer(
+        cms: &CmsContentInfoRef,
+        peers: &StackRef<X509>,
+        store: &X509StoreRef,
+        now: u64,
+    ) -> bool {
+        // SAFETY: CMS remains alive throughout this function and the preceding verification resolved all signers.
+        let signers = unsafe { CMS_get0_signers(cms.as_ptr()) };
+        if signers.is_null() {
+            let _ = ErrorStack::get();
+            return false;
+        }
+        let signers = Signers(signers);
+        // SAFETY: the stack is non-null, contains borrowed X509 pointers, and cannot outlive its guard or CMS.
+        let certificates = unsafe { StackRef::<X509>::from_ptr(signers.0) };
+        // The original EVP build has no EC/DSA signer methods, even if a different signer supplies trust.
+        if certificates
+            .iter()
+            .any(|signer| !signer.public_key().is_ok_and(|key| matches!(key.id(), Id::RSA | Id::RSA_PSS)))
+        {
+            return false;
+        }
+        let Ok(mut context) = X509StoreContext::new() else { return false };
+        certificates.iter().any(|signer| {
+            context
+                .init(store, signer, peers, |context| {
+                    // Update this context's clock, not the shared session store.
+                    if backend::tls::set_verification_time(context, now).is_err() {
+                        return Ok(false);
+                    }
+                    if !context.verify_cert()? {
+                        return Ok(false);
+                    }
+                    Ok(context.chain().is_some_and(backend::tls::supported_chain))
+                })
+                .is_ok_and(|valid| valid)
+        })
+    }
+
+    pub(super) fn content(cms: &CmsContentInfoRef) -> Option<&[u8]> {
+        // SAFETY: get0 returns CMS-owned content. Both pointer levels are checked, and the returned slice's
+        // lifetime is tied to the borrowed CMS; nothing mutates or frees it before the caller copies the bytes.
+        unsafe {
+            let content = CMS_get0_content(cms.as_ptr());
+            if content.is_null() || (*content).is_null() {
+                return None;
+            }
+            Some(Asn1OctetStringRef::from_ptr(*content).as_slice())
+        }
+    }
 }

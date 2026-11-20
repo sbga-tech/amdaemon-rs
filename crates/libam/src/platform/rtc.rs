@@ -6,20 +6,19 @@
 //! [`Rtc::init`] when their context is created. The unused asynchronous API of the original (`amRtcUpdate`, the
 //! location, clock-setting and start-up time-zone setters) has no caller in the binary and is not reproduced.
 //!
-//! The clock reads go through the [`Clock`] interface, which only knows the local wall clock. The UTC time is that
-//! clock shifted by the bias of the operating-system time zone, which this module tracks: the location bias of the
-//! stored record at start (the cabinet's zone, `-540` by default) and the bias it last set `[I]`.
+//! UTC and local clock reads are independent. RTC server/continuous values and sync stamps use direct UTC;
+//! the record's biases affect only cabinet/server notation, never the host UTC reading. The complete validated
+//! record image survives repairs and clock transactions, including unmodeled bytes.
 
-use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::time::DateTime;
 
-use crate::clock::Clock;
 use crate::nvram::NvramContext;
+use backend::Clock;
 use backend::system::TransitionRule;
-use backend::{SystemActions, TimeZoneInformation, WallTime};
+use backend::{Fs, SystemActions, TimeZoneInformation, WallTime};
 
 /// Size of the TimezoneInfo record.
 const RECORD_SIZE: usize = 0x200;
@@ -158,7 +157,7 @@ impl RtcTime {
 pub type DstRule = [u8; 5];
 
 /// The persisted TimezoneInfo record (2.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TimeZoneRecord {
     /// Start of daylight saving (`0x08`).
     pub dst_start: DstRule,
@@ -170,6 +169,8 @@ pub struct TimeZoneRecord {
     pub server_bias: i32,
     /// UTC `time_t` of the last server synchronisation, 0 for never (`0x20`).
     pub sync_stamp: i64,
+    /// The validated image; writes patch only modeled fields and CRC.
+    image: [u8; RECORD_SIZE],
 }
 
 impl Default for TimeZoneRecord {
@@ -181,14 +182,15 @@ impl Default for TimeZoneRecord {
             location_bias: DEFAULT_BIAS,
             server_bias: DEFAULT_BIAS,
             sync_stamp: 0,
+            image: [0; RECORD_SIZE],
         }
     }
 }
 
 impl TimeZoneRecord {
-    /// The record image with its CRC filled in.
-    fn to_bytes(self) -> [u8; RECORD_SIZE] {
-        let mut bytes = [0u8; RECORD_SIZE];
+    /// The preserved record image with changed fields and its CRC filled in.
+    fn to_bytes(&self) -> [u8; RECORD_SIZE] {
+        let mut bytes = self.image;
         bytes[0x08..0x0D].copy_from_slice(&self.dst_start);
         bytes[0x10..0x15].copy_from_slice(&self.dst_end);
         bytes[0x18..0x1C].copy_from_slice(&self.location_bias.to_le_bytes());
@@ -211,29 +213,29 @@ impl TimeZoneRecord {
             location_bias: i32::from_le_bytes(bytes[0x18..0x1C].try_into().ok()?),
             server_bias: i32::from_le_bytes(bytes[0x1C..0x20].try_into().ok()?),
             sync_stamp: i64::from_le_bytes(bytes[0x20..0x28].try_into().ok()?),
+            image: *bytes,
         })
     }
 
-    /// `amBackupRecordReadDup`: the primary copy, else the mirror (which repairs the primary). `Ok(None)` when
-    /// both fail their CRC (the caller keeps the default and writes nothing).
-    pub fn load(path: &Path) -> Result<Option<Self>, RtcError> {
-        let mut file = OpenOptions::new().read(true).write(true).open(path).map_err(|_| RtcError::Storage)?;
-        let primary = read_copy(&mut file, PRIMARY_OFFSET);
-        if let Some(record) = primary.as_ref().and_then(Self::from_bytes) {
+    /// `amBackupRecordReadDup`: the primary, then the mirror only after a CRC error. A valid mirror repairs
+    /// the primary; device reads and repair writes propagate failure. `Ok(None)` means both CRCs failed.
+    pub fn load(paths: &dyn Fs, path: &Path) -> Result<Option<Self>, RtcError> {
+        let mut file = paths.open_backup_file(path).map_err(|_| RtcError::Storage)?;
+        let primary = read_copy(&mut file, PRIMARY_OFFSET)?;
+        if let Some(record) = Self::from_bytes(&primary) {
             return Ok(Some(record));
         }
-        let mirror = read_copy(&mut file, MIRROR_OFFSET);
-        let Some(record) = mirror.as_ref().and_then(Self::from_bytes) else {
+        let mirror = read_copy(&mut file, MIRROR_OFFSET)?;
+        let Some(record) = Self::from_bytes(&mirror) else {
             return Ok(None);
         };
-        // Repair the primary; a failure is not the caller's problem.
-        let _ = write_copy(&mut file, PRIMARY_OFFSET, &record.to_bytes());
+        write_copy(&mut file, PRIMARY_OFFSET, &record.to_bytes())?;
         Ok(Some(record))
     }
 
     /// `amBackupRecordWriteDup`: the mirror first, then the primary.
-    pub fn store(self, path: &Path) -> Result<(), RtcError> {
-        let mut file = OpenOptions::new().read(true).write(true).open(path).map_err(|_| RtcError::Storage)?;
+    pub fn store(&self, paths: &dyn Fs, path: &Path) -> Result<(), RtcError> {
+        let mut file = paths.open_backup_file(path).map_err(|_| RtcError::Storage)?;
         let bytes = self.to_bytes();
         write_copy(&mut file, MIRROR_OFFSET, &bytes)?;
         write_copy(&mut file, PRIMARY_OFFSET, &bytes)
@@ -242,20 +244,20 @@ impl TimeZoneRecord {
     /// The start-up stamp of a local network-delivery install (`platform.md` 5.7): loads the record (the default
     /// when both copies fail their CRC) and writes it again with `sync_stamp = utc_time_t`, only when that
     /// differs. The OS clock is not touched.
-    pub fn stamp_local_install(path: &Path, utc_time_t: i64) -> Result<(), RtcError> {
-        let record = Self::load(path)?.unwrap_or_default();
+    pub fn stamp_local_install(paths: &dyn Fs, path: &Path, utc_time_t: i64) -> Result<(), RtcError> {
+        let record = Self::load(paths, path)?.unwrap_or_default();
         if record.sync_stamp == utc_time_t {
             return Ok(());
         }
-        Self { sync_stamp: utc_time_t, ..record }.store(path)
+        Self { sync_stamp: utc_time_t, ..record }.store(paths, path)
     }
 }
 
-fn read_copy(file: &mut std::fs::File, offset: u64) -> Option<[u8; RECORD_SIZE]> {
+fn read_copy(file: &mut std::fs::File, offset: u64) -> Result<[u8; RECORD_SIZE], RtcError> {
     let mut bytes = [0u8; RECORD_SIZE];
-    file.seek(SeekFrom::Start(offset)).ok()?;
-    file.read_exact(&mut bytes).ok()?;
-    Some(bytes)
+    file.seek(SeekFrom::Start(offset)).map_err(|_| RtcError::Storage)?;
+    file.read_exact(&mut bytes).map_err(|_| RtcError::Storage)?;
+    Ok(bytes)
 }
 
 fn write_copy(file: &mut std::fs::File, offset: u64, bytes: &[u8; RECORD_SIZE]) -> Result<(), RtcError> {
@@ -263,17 +265,18 @@ fn write_copy(file: &mut std::fs::File, offset: u64, bytes: &[u8; RECORD_SIZE]) 
     file.write_all(bytes).map_err(|_| RtcError::Storage)
 }
 
-/// CRC-32 (IEEE, reflected polynomial `0xEDB88320`, initial value and final xor `0xFFFFFFFF`).
+/// CRC-32 of the persisted payload (IEEE).
 fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-        }
-    }
-    !crc
+    crc32fast::hash(bytes)
 }
+
+impl PartialEq for TimeZoneRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_bytes() == other.to_bytes()
+    }
+}
+
+impl Eq for TimeZoneRecord {}
 
 /// `amRtcGetTimeZone`: the daylight-saving rules and the two biases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,8 +299,6 @@ pub struct Rtc {
     record: TimeZoneRecord,
     /// `contOffset`: seconds added to the OS clock for the continuous time.
     continuous_offset: i64,
-    /// Bias of the operating-system time zone, minutes (`UTC = local + bias`).
-    os_bias: i32,
 }
 
 impl Rtc {
@@ -307,23 +308,22 @@ impl Rtc {
     }
 
     /// `amRtcInit` (`0x1402D9D30`) over the system file of the NVRAM context.
-    pub fn init(&mut self, nvram: &NvramContext) -> Result<(), RtcError> {
+    pub fn init(&mut self, paths: &dyn Fs, nvram: &NvramContext) -> Result<(), RtcError> {
         if self.initialised {
             return Err(RtcError::AlreadyInitialised);
         }
         let path = nvram.system_file().ok_or(RtcError::NoSystemFile)?;
-        self.init_file(path)
+        self.init_file(paths, path)
     }
 
     /// `amRtcInit` over the system file at `path`.
-    pub fn init_file(&mut self, path: &Path) -> Result<(), RtcError> {
+    pub fn init_file(&mut self, paths: &dyn Fs, path: &Path) -> Result<(), RtcError> {
         if self.initialised {
             return Err(RtcError::AlreadyInitialised);
         }
-        self.record = TimeZoneRecord::load(path)?.unwrap_or_default();
+        self.record = TimeZoneRecord::load(paths, path)?.unwrap_or_default();
         self.path = Some(path.to_owned());
         self.continuous_offset = 0;
-        self.os_bias = self.record.location_bias;
         self.initialised = true;
         Ok(())
     }
@@ -346,18 +346,23 @@ impl Rtc {
         if self.initialised { Ok(()) } else { Err(RtcError::NotInitialised) }
     }
 
-    /// The UTC time as seconds since 1970.
+    /// The direct UTC clock as seconds since 1970, independent of persisted or host-zone bias.
     fn utc_now(&self, clock: &dyn Clock) -> Result<i64, RtcError> {
-        let local = (clock.local_now().0 - epoch_micros()).div_euclid(DateTime::MICROS_PER_SECOND);
-        Ok(local + 60 * i64::from(self.os_bias))
+        Ok((DateTime::from(clock.utc_now()).0 - epoch_micros()).div_euclid(DateTime::MICROS_PER_SECOND))
     }
 
     /// `amRtcGetServerTime` (`0x1402D9A90`): `UTC - 60 * serverBias` and whether the clock was synchronised.
     pub fn server_time(&self, clock: &dyn Clock) -> Result<(RtcTime, bool), RtcError> {
+        let (time, synced, _) = self.server_time_and_bias(clock)?;
+        Ok((RtcTime::from_time_t(time)?, synced))
+    }
+
+    /// Server-notation seconds, synchronisation status and server bias (minutes west of UTC). Accounting and
+    /// delivery can consume this without reconstructing UTC from the cabinet's local clock.
+    pub fn server_time_and_bias(&self, clock: &dyn Clock) -> Result<(i64, bool, i32), RtcError> {
         self.check()?;
-        let utc = self.utc_now(clock)?;
-        let time = RtcTime::from_time_t(utc - 60 * i64::from(self.record.server_bias))?;
-        Ok((time, self.is_server_synchronised(clock)))
+        let time = self.utc_now(clock)? - 60 * i64::from(self.record.server_bias);
+        Ok((time, self.is_server_synchronised(clock), self.record.server_bias))
     }
 
     /// `amRtcIsServerSync` (`0x1402D9EA0`): a stamp exists and the clock has not been set back below it.
@@ -392,6 +397,7 @@ impl Rtc {
     /// and the system clock to the UTC instant `server_time + 60 * server_bias` and stamps the record.
     pub fn set_server_time(
         &mut self,
+        paths: &dyn Fs,
         clock: &dyn Clock,
         system: &mut dyn SystemActions,
         server_time: &RtcTime,
@@ -401,16 +407,16 @@ impl Rtc {
         self.check()?;
         let seconds = server_time.to_time_t()?;
         let utc = RtcTime::from_time_t(seconds + 60 * i64::from(server_bias))?;
-        let record = TimeZoneRecord { location_bias, server_bias, ..self.record };
+        let record = TimeZoneRecord { location_bias, server_bias, ..self.record.clone() };
         let mut saved_stamp = 0;
-        let outcome = self.set_clock_and_zone(clock, system, &utc, &record, &mut saved_stamp);
+        let outcome = self.set_clock_and_zone(paths, clock, system, &utc, &record, &mut saved_stamp);
         if outcome == Err(RtcError::Failed)
             && let Some(path) = &self.path
         {
             // `amRtcRestoreTimeZone`: the old record, stamped with what the transaction saved (the previous stamp
             // before the zone change succeeded, 0 after it, the new stamp once the clock was set). The OS zone and
             // clock are not restored; a failure to write is not reported.
-            let _ = TimeZoneRecord { sync_stamp: saved_stamp, ..self.record }.store(path);
+            let _ = TimeZoneRecord { sync_stamp: saved_stamp, ..self.record.clone() }.store(paths, path);
         }
         outcome
     }
@@ -419,6 +425,7 @@ impl Rtc {
     /// `saved_stamp` is the original's `savedStamp`.
     fn set_clock_and_zone(
         &mut self,
+        paths: &dyn Fs,
         clock: &dyn Clock,
         system: &mut dyn SystemActions,
         utc: &RtcTime,
@@ -436,10 +443,9 @@ impl Rtc {
         // The "not synchronised" marker is persisted before the clock is touched.
         *saved_stamp = self.record.sync_stamp;
         if *saved_stamp != 0 {
-            TimeZoneRecord { sync_stamp: 0, ..self.record }.store(&path)?;
+            TimeZoneRecord { sync_stamp: 0, ..self.record.clone() }.store(paths, &path)?;
         }
         system.set_time_zone(&zone).map_err(|_| RtcError::Failed)?;
-        self.os_bias = record.location_bias;
         *saved_stamp = 0;
         // `amRtcSetTime`: the instant must not be older than 2010-01-01 UTC; the OS call is made twice.
         if utc.to_time_t()? < ORIGIN.to_time_t()? {
@@ -453,8 +459,8 @@ impl Rtc {
         let now = self.utc_now(clock)?;
         self.continuous_offset += base - now;
         *saved_stamp = now;
-        let stamped = TimeZoneRecord { sync_stamp: now, ..*record };
-        stamped.store(&path).map_err(|_| RtcError::Failed)?;
+        let stamped = TimeZoneRecord { sync_stamp: now, ..record.clone() };
+        stamped.store(paths, &path).map_err(|_| RtcError::Failed)?;
         self.record = stamped;
         Ok(())
     }
@@ -473,7 +479,7 @@ fn rule(bytes: DstRule) -> TransitionRule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mock::SimClock;
+    use backend::mock::SimClock;
     use backend::mock::SimSystem;
 
     fn sysfile(dir: &tempfile::TempDir) -> PathBuf {
@@ -500,56 +506,73 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = sysfile(&dir);
         let mut rtc = Rtc::new();
-        rtc.init_file(&path).expect("init");
+        rtc.init_file(&backend::fs::NativeFs, &path).expect("init");
         assert_eq!(*rtc.record(), TimeZoneRecord::default());
         assert!(std::fs::read(&path).expect("reads").iter().all(|&byte| byte == 0));
-        assert_eq!(rtc.init_file(&path), Err(RtcError::AlreadyInitialised));
+        assert_eq!(rtc.init_file(&backend::fs::NativeFs, &path), Err(RtcError::AlreadyInitialised));
     }
 
     #[test]
     fn a_damaged_primary_is_repaired_from_the_mirror() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = sysfile(&dir);
-        let record = TimeZoneRecord { location_bias: -480, sync_stamp: 77, ..TimeZoneRecord::default() };
-        record.store(&path).expect("stores");
+        let mut record = TimeZoneRecord { location_bias: -480, sync_stamp: 77, ..TimeZoneRecord::default() };
+        record.image[0x04] = 0x53;
+        record.image[0x0F] = 0xA5;
+        record.image[0x70] = 0xC7;
+        record.store(&backend::fs::NativeFs, &path).expect("stores");
         let mut image = std::fs::read(&path).expect("reads");
         image[PRIMARY_OFFSET as usize + 0x20] ^= 0xFF;
         std::fs::write(&path, image).expect("damages the primary");
-        assert_eq!(TimeZoneRecord::load(&path), Ok(Some(record)));
+        assert_eq!(TimeZoneRecord::load(&backend::fs::NativeFs, &path), Ok(Some(record)));
         let repaired = std::fs::read(&path).expect("reads");
         assert_eq!(
             repaired[PRIMARY_OFFSET as usize..][..RECORD_SIZE],
             repaired[MIRROR_OFFSET as usize..][..RECORD_SIZE]
         );
+        assert_eq!(repaired[PRIMARY_OFFSET as usize + 0x04], 0x53);
+        assert_eq!(repaired[PRIMARY_OFFSET as usize + 0x0F], 0xA5);
+        assert_eq!(repaired[PRIMARY_OFFSET as usize + 0x70], 0xC7);
     }
 
     #[test]
     fn set_server_time_moves_the_zone_and_clock_and_stamps_the_record() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = sysfile(&dir);
-        let clock = SimClock::new();
+        // Host local zone deliberately disagrees with the cabinet record and with the zone being applied.
+        let clock = SimClock::with_wall_times(
+            backend::WallTime { year: 2024, month: 5, day: 14, hour: 3, minute: 0, second: 0 },
+            backend::WallTime { year: 2024, month: 5, day: 14, hour: 7, minute: 0, second: 0 },
+        );
+        let mut record = TimeZoneRecord::default();
+        record.image[0x70] = 0xC7;
+        record.store(&backend::fs::NativeFs, &path).expect("initial image");
         let mut system = SimSystem::new();
         let mut rtc = Rtc::new();
         assert_eq!(rtc.server_time(&clock), Err(RtcError::NotInitialised));
-        rtc.init_file(&path).expect("init");
+        rtc.init_file(&backend::fs::NativeFs, &path).expect("init");
         assert!(!rtc.server_time(&clock).expect("reads").1);
+        assert_eq!(rtc.continuous_time(&clock).expect("UTC").hour, 7);
+        assert_eq!(rtc.server_time(&clock).expect("server").0.hour, 16);
 
-        // AuthB: UTC 2024-05-14 07:00:00, `+0900`; the server notation is UTC + 9 h.
+        // AuthB's server notation is UTC+9h, while location bias requests UTC+8h.
         let server = RtcTime { year: 2024, month: 5, day: 14, hour: 16, minute: 0, second: 0 };
-        rtc.set_server_time(&clock, &mut system, &server, -540, -540).expect("sets");
+        rtc.set_server_time(&backend::fs::NativeFs, &clock, &mut system, &server, -480, -540).expect("sets");
 
         let state = system.state.borrow();
         assert_eq!(state.time_zones.len(), 1);
-        assert_eq!(state.time_zones[0].bias, -540);
+        assert_eq!(state.time_zones[0].bias, -480);
         assert_eq!(state.time_zones[0].daylight_bias, -60);
         let utc = WallTime { year: 2024, month: 5, day: 14, hour: 7, minute: 0, second: 0 };
         assert_eq!(state.system_times, vec![utc, utc]);
         drop(state);
 
         assert!(rtc.is_server_synchronised(&clock));
-        let stored = TimeZoneRecord::load(&path).expect("loads").expect("a record");
+        let stored = TimeZoneRecord::load(&backend::fs::NativeFs, &path).expect("loads").expect("a record");
         assert_eq!(stored, *rtc.record());
-        assert_ne!(stored.sync_stamp, 0);
+        assert_eq!(stored.sync_stamp, 1_715_670_000);
+        assert_eq!(stored.to_bytes()[0x70], 0xC7);
+        assert_eq!(rtc.server_time_and_bias(&clock), Ok((1_715_702_400, true, -540)));
     }
 
     #[test]
@@ -559,13 +582,16 @@ mod tests {
         let clock = SimClock::new();
         let mut system = SimSystem::new();
         let stamped = TimeZoneRecord { sync_stamp: 1_700_000_000, ..TimeZoneRecord::default() };
-        stamped.store(&path).expect("stores");
+        stamped.store(&backend::fs::NativeFs, &path).expect("stores");
         let mut rtc = Rtc::new();
-        rtc.init_file(&path).expect("init");
+        rtc.init_file(&backend::fs::NativeFs, &path).expect("init");
         system.state.borrow_mut().fail = true;
         let server = RtcTime { year: 2024, month: 5, day: 14, hour: 16, minute: 0, second: 0 };
-        assert_eq!(rtc.set_server_time(&clock, &mut system, &server, -540, -540), Err(RtcError::Failed));
-        assert_eq!(TimeZoneRecord::load(&path), Ok(Some(stamped)));
+        assert_eq!(
+            rtc.set_server_time(&backend::fs::NativeFs, &clock, &mut system, &server, -540, -540),
+            Err(RtcError::Failed)
+        );
+        assert_eq!(TimeZoneRecord::load(&backend::fs::NativeFs, &path), Ok(Some(stamped.clone())));
         assert_eq!(*rtc.record(), stamped);
     }
 
@@ -576,9 +602,22 @@ mod tests {
         let clock = SimClock::new();
         let mut system = SimSystem::new();
         let mut rtc = Rtc::new();
-        rtc.init_file(&path).expect("init");
+        rtc.init_file(&backend::fs::NativeFs, &path).expect("init");
         let server = RtcTime { year: 2009, month: 12, day: 31, hour: 23, minute: 59, second: 59 };
-        assert_eq!(rtc.set_server_time(&clock, &mut system, &server, -540, -540), Err(RtcError::Failed));
+        assert_eq!(
+            rtc.set_server_time(&backend::fs::NativeFs, &clock, &mut system, &server, -540, -540),
+            Err(RtcError::Failed)
+        );
         assert!(system.state.borrow().system_times.is_empty());
+    }
+
+    #[test]
+    fn device_read_failure_prevents_initialization_instead_of_using_a_default() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = sysfile(&dir);
+        std::fs::OpenOptions::new().write(true).open(&path).expect("opens").set_len(PRIMARY_OFFSET).expect("truncate");
+        let mut rtc = Rtc::new();
+        assert_eq!(rtc.init_file(&backend::fs::NativeFs, &path), Err(RtcError::Storage));
+        assert!(!rtc.is_initialised());
     }
 }

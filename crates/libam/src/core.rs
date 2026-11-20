@@ -6,6 +6,8 @@
 //! the error raise path (`0x140253370`), the idle/busy refresh (`0x140254C40`) and the error aggregator
 //! (`0x140253D30`, M.6).
 
+use std::rc::Rc;
+
 use crate::config::AmConfig;
 use crate::time::Tm;
 
@@ -16,7 +18,6 @@ use crate::allnet::Allnet;
 use crate::apm::Apm;
 use crate::appimage::AppImage;
 use crate::can::Can;
-use crate::clock::Clock;
 use crate::credit::Credit;
 use crate::display::Display;
 use crate::emoney::EMoney;
@@ -35,7 +36,7 @@ use crate::platform::video::Video;
 use crate::sequence::Sequence;
 use crate::usbio::{SystemIo, UsbDevice, UsbIo};
 use crate::util::tm_from_date_time;
-use backend::Backend;
+use backend::{Backend, Clock};
 
 /// Builds the hook context from a [`Core`]'s backend, internal clock and shared state. A macro rather than a
 /// method so the borrow covers exactly the context fields and a module field can be borrowed next to them:
@@ -59,8 +60,8 @@ pub struct Core {
     pub exists: bool,
     /// Everything outside the process.
     pub backend: Backend,
-    /// Libam's internal source of time.
-    pub clock: Box<dyn Clock>,
+    /// The backend's clocks, shared outside the backend so a context can lend them next to `backend`.
+    pub clock: Rc<dyn Clock>,
     /// Events produced since the last `initialize` / `execute` returned.
     pub events: EventQueue,
     /// The configuration the main flow adopted; the default until the cabinet-type answer is accepted.
@@ -127,11 +128,11 @@ pub struct Core {
 
 impl Core {
     /// A libam that is not initialised: every module constructed (M.4), nothing configured.
-    pub fn new(backend: Backend, clock: Box<dyn Clock>) -> Self {
+    pub fn new(backend: Backend) -> Self {
         Self {
             exists: false,
+            clock: Rc::clone(&backend.clock),
             backend,
-            clock,
             events: EventQueue::default(),
             config: AmConfig::default(),
             flow: FlowState::default(),
@@ -203,7 +204,7 @@ impl Core {
 
     /// The local time as `struct tm`, the stamp of a raised error.
     pub fn now_tm(&self) -> Tm {
-        tm_from_date_time(self.clock.local_now())
+        tm_from_date_time(crate::time::DateTime::from(self.clock.local_now()))
     }
 
     /// `0x140253370(code, aux)` (M.6): when the current error is empty the sequence play state is reset first,

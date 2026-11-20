@@ -1,9 +1,10 @@
-//! The `is_restored` property of `alib.conf` (`allnet.md` "Properties").
+//! The five-slot `alib.conf` store and Windows CRT text-stream boundary.
 //!
-//! The settings file is parsed by the original's own routine (`0x1403DD010`) with quirks no general INI crate has:
-//! keys are matched by prefix, values are not trimmed (a CR stays in the value), a final line without terminator is
-//! ignored, and a value of 64 characters or more aborts the load. Only the `is_restored` slot is consumed by this
-//! build (the start-up trace-log restore), so the parser follows the original exactly but keeps that one value.
+//! Prefix keys, untrimmed values, partial loads and unterminated final lines are vendor-specific. General INI
+//! parsers and the `sscanf` crate (UTF-8/regex-based, not CRT field consumption) do not preserve these rules.
+//! Text streams fold CRLF to LF and stop at Ctrl-Z; binary PEM staging deliberately bypasses this adapter.
+
+use std::io::{self, BufRead, BufReader, Read};
 
 /// Property keys in slot order (`0x140739C80`, 64-byte stride).
 const KEYS: [&[u8]; 5] = [
@@ -13,88 +14,211 @@ const KEYS: [&[u8]; 5] = [
     b"accounting-report.near-full",
     b"is_restored",
 ];
-/// The slot of `is_restored`.
-const IS_RESTORED: usize = 4;
-/// A key table entry is a 64-byte zero-padded field and the lookup compares that many bytes of it.
-const ENTRY_SIZE: usize = 64;
-/// The read buffer of the loader: a file of 4096 bytes or more is not loaded.
-const BUFFER: usize = 4096;
-/// Longest stored value; a longer one makes the load fail.
-const VALUE_LIMIT: usize = 63;
 
-/// `0x1403DCEA0`: the slot whose key starts with `key` (first match wins), `None` for an empty or unknown key.
-fn lookup(key: &[u8]) -> Option<usize> {
-    if key.is_empty() {
-        return None;
+/// CRT text read translation, independent of the host's newline convention.
+pub struct TextReader<R> {
+    inner: BufReader<R>,
+    eof: bool,
+    translated: [u8; 1],
+    ready: bool,
+}
+
+impl<R: Read> TextReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self { inner: BufReader::new(inner), eof: false, translated: [0], ready: false }
     }
-    KEYS.iter().position(|entry| {
-        key.len() <= ENTRY_SIZE
-            && key.iter().enumerate().all(|(index, &byte)| byte == entry.get(index).copied().unwrap_or(0))
-    })
+
+    fn byte(&mut self) -> io::Result<Option<u8>> {
+        if self.eof {
+            return Ok(None);
+        }
+        let Some(&byte) = self.inner.fill_buf()?.first() else {
+            return Ok(None);
+        };
+        self.inner.consume(1);
+        if byte == 0x1A {
+            self.eof = true;
+            return Ok(None);
+        }
+        if byte == b'\r' && self.inner.fill_buf()?.first() == Some(&b'\n') {
+            self.inner.consume(1);
+            return Ok(Some(b'\n'));
+        }
+        Ok(Some(byte))
+    }
 }
 
-/// Whitespace as C `isspace`.
-fn is_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t'..=b'\r')
+impl<R: Read> Read for TextReader<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let mut count = 0;
+        for slot in bytes {
+            let Some(&byte) = self.fill_buf()?.first() else { break };
+            *slot = byte;
+            self.consume(1);
+            count += 1;
+        }
+        Ok(count)
+    }
 }
 
-/// The index of the next LF at or after `from`, or the end of the text.
+impl<R: Read> BufRead for TextReader<R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if !self.ready {
+            let Some(byte) = self.byte()? else {
+                return Ok(&[]);
+            };
+            self.translated[0] = byte;
+            self.ready = true;
+        }
+        Ok(&self.translated)
+    }
+
+    fn consume(&mut self, amount: usize) {
+        if amount != 0 {
+            self.ready = false;
+        }
+    }
+}
+
+/// Translate each LF written to a CRT text stream into CRLF, including an LF preceded by CR.
+pub fn text_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + bytes.iter().filter(|&&b| b == b'\n').count());
+    for &byte in bytes {
+        if byte == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(byte);
+    }
+    out
+}
+
+/// The original retained settings, including values stored before a failed load.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    slots: [Option<Vec<u8>>; 5],
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            slots: [
+                Some(b"ib.naominet.jp".to_vec()),
+                Some(b"0700".to_vec()),
+                None,
+                Some(b"1".to_vec()),
+                Some(b"1".to_vec()),
+            ],
+        }
+    }
+}
+
 fn line_end(text: &[u8], from: usize) -> usize {
-    text.get(from..).and_then(|rest| rest.iter().position(|&byte| byte == b'\n')).map_or(text.len(), |at| from + at)
+    text.get(from..).and_then(|rest| rest.iter().position(|&b| b == b'\n')).map_or(text.len(), |at| from + at)
 }
 
-/// The value the loader stores for `is_restored`, `None` while the file does not set it.
-fn is_restored(text: &[u8]) -> Option<&[u8]> {
-    if text.len() >= BUFFER {
-        return None;
-    }
-    let mut stored = None;
-    let mut pos = 0;
-    while pos < text.len() {
-        let byte = text[pos];
-        if byte == b';' {
-            pos = line_end(text, pos + 1) + 1;
-            continue;
+impl Settings {
+    /// Load at most 4096 translated bytes; failure retains any slots already parsed.
+    pub fn load(&mut self, input: impl Read) -> io::Result<()> {
+        let mut text = Vec::new();
+        TextReader::new(input).take(4096).read_to_end(&mut text)?;
+        if text.len() == 4096 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "billing properties exceed read buffer"));
         }
-        if is_space(byte) {
-            pos += 1;
-            continue;
-        }
-        // The key runs to `=`; a line feed on the way restarts it.
-        let mut key_start = pos;
-        let mut at = pos;
-        while at < text.len() && text[at] != b'=' {
-            if text[at] == b'\n' {
-                key_start = at + 1;
+        let text = &text[..text.iter().position(|&b| b == 0).unwrap_or(text.len())];
+        let mut pos = 0;
+        while pos < text.len() {
+            if text[pos] == b';' {
+                pos = line_end(text, pos + 1) + 1;
+                continue;
             }
-            at += 1;
+            if text[pos].is_ascii_whitespace() {
+                pos += 1;
+                continue;
+            }
+            let mut key_start = pos;
+            let mut at = pos;
+            while at < text.len() && text[at] != b'=' {
+                if text[at] == b'\n' {
+                    key_start = at + 1;
+                }
+                at += 1;
+            }
+            if at == text.len() {
+                break;
+            }
+            let key = &text[key_start..at];
+            let slot = KEYS.iter().position(|entry| {
+                !key.is_empty()
+                    && key.len() <= 64
+                    && key.iter().enumerate().all(|(i, &b)| b == entry.get(i).copied().unwrap_or(0))
+            });
+            let Some(slot) = slot else {
+                pos = line_end(text, at + 2);
+                continue;
+            };
+            let value_start = at + 1;
+            let Some(length) = text[value_start..].iter().position(|&b| b == b'\n' || b == b';') else {
+                break;
+            };
+            if length >= 64 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "billing property exceeds slot"));
+            }
+            let end = value_start + length;
+            self.slots[slot] = Some(text[value_start..end].to_vec());
+            pos = if text[end] == b'\n' { end + 1 } else { line_end(text, end + 1) };
         }
-        if at >= text.len() {
-            break;
-        }
-        let Some(slot) = lookup(&text[key_start..at]) else {
-            // An unknown key skips the line, counted from the second character after `=`.
-            pos = line_end(text, at + 2);
-            continue;
-        };
-        let value_start = at + 1;
-        let Some(length) = text[value_start..].iter().position(|&byte| byte == b'\n' || byte == b';') else {
-            break;
-        };
-        if length > VALUE_LIMIT {
-            break;
-        }
-        let end = value_start + length;
-        if slot == IS_RESTORED {
-            stored = Some(&text[value_start..end]);
-        }
-        pos = if text[end] == b'\n' { end + 1 } else { line_end(text, end + 1) };
+        Ok(())
     }
-    stored
-}
 
-/// Whether the start-up trace-log restore runs: the property must be exactly `"0"` (`0x1403EA2A0`). The seeded
-/// default is `"1"`, so only a settings file that says `is_restored=0` asks for it.
-pub fn restore_requested(text: &[u8]) -> bool {
-    is_restored(text) == Some(b"0")
+    /// Save valid slots in their original order and CRT text encoding.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (key, value) in KEYS.iter().zip(&self.slots) {
+            if let Some(value) = value {
+                out.extend_from_slice(key);
+                out.push(b'=');
+                out.extend_from_slice(value);
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        out
+    }
+
+    pub fn host(&self) -> String {
+        String::from_utf8_lossy(self.slots[0].as_deref().unwrap_or_default()).into_owned()
+    }
+
+    /// Settings application rejects anything except exactly four decimal digits.
+    pub fn start_time(&self) -> Option<(u32, u32)> {
+        let value = self.slots[1].as_deref()?;
+        if value.len() != 4 || !value.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        Some((
+            u32::from(10 * (value[0] - b'0') + value[1] - b'0') % 24,
+            u32::from(10 * (value[2] - b'0') + value[3] - b'0') % 60,
+        ))
+    }
+
+    pub fn delay(&self) -> Option<u32> {
+        let value = self.slots[2].as_deref()?;
+        // ARGetArDelayTime uses a 32-byte GetProperty buffer; overlong values fall back to the computed delay.
+        (value.len() < 32).then(|| crate::util::atoi(value) as u32)
+    }
+
+    pub fn set_delay(&mut self, delay: u32) {
+        self.slots[2] = Some(delay.to_string().into_bytes());
+    }
+
+    pub fn near_full(&self) -> bool {
+        self.slots[3].as_deref() != Some(b"0")
+    }
+
+    pub fn set_near_full(&mut self, enabled: bool) {
+        self.slots[3] = Some(if enabled { b"1".to_vec() } else { b"0".to_vec() });
+    }
+
+    pub fn restore_requested(&self) -> bool {
+        self.slots[4].as_deref() == Some(b"0")
+    }
 }

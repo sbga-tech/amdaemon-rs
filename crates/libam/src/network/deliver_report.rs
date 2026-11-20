@@ -1,6 +1,7 @@
-//! The two POST bodies of the fetcher (`spec/libam/network.md` D.9.4): the signed-URL request and the state report.
+//! Fetcher POST bodies (`network.md` D.9.4). Reports are byte buffers because GAME_DESC is an ANSI profile value,
+//! not UTF-8; only the original eight JSON escape characters are transformed.
 
-use std::fmt::Write as _;
+use std::io::Write as _;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -18,7 +19,7 @@ const SIGNED_URL_BASE64_MAX: usize = 1023;
 const SIGNED_URL_MAX: usize = 1024;
 /// The form content type of both POSTs.
 const FORM: &str = "application/x-www-form-urlencoded";
-/// Request timeout of the fetcher's HTTP client (60 s between attempts, `utilHttpDownload`).
+/// Legacy blocking-request field; delivery uses `HttpClient::start`'s WinHTTP phase limits, not this deadline.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The POST that exchanges an image URL for a signed one: the body is not escaped.
@@ -42,19 +43,19 @@ pub fn parse_signed_url(body: &[u8]) -> Option<String> {
     (decoded.len() <= SIGNED_URL_MAX).then(|| String::from_utf8(decoded).ok()).flatten()
 }
 
-/// Escapes a JSON string the way `0x1402EC3E0` does: `\b \t \n \f \r \" \/ \\`.
-pub fn escape(text: &str, out: &mut String) {
-    for c in text.chars() {
-        match c {
-            '\u{8}' => out.push_str("\\b"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\u{c}' => out.push_str("\\f"),
-            '\r' => out.push_str("\\r"),
-            '"' => out.push_str("\\\""),
-            '/' => out.push_str("\\/"),
-            '\\' => out.push_str("\\\\"),
-            c => out.push(c),
+/// Escapes raw bytes the way `0x1402EC3E0` does, leaving all non-escape ANSI bytes unchanged.
+pub fn escape(bytes: &[u8], out: &mut Vec<u8>) {
+    for byte in bytes {
+        match byte {
+            8 => out.extend_from_slice(b"\\b"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            12 => out.extend_from_slice(b"\\f"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'/' => out.extend_from_slice(b"\\/"),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            byte => out.push(*byte),
         }
     }
 }
@@ -84,8 +85,8 @@ pub struct Report {
     pub dov: String,
     /// Newest OS image otherwise.
     pub wdov: String,
-    /// `GAME_DESC`.
-    pub game_desc: String,
+    /// Raw ANSI `GAME_DESC`, preserved through the outgoing HTTP body.
+    pub game_desc: Vec<u8>,
     /// File names of the images waiting for release.
     pub waiting_release: Vec<String>,
     /// File names of the other images.
@@ -95,12 +96,12 @@ pub struct Report {
 }
 
 impl Report {
-    /// The JSON text, without spaces or newlines.
-    pub fn body(&self) -> String {
-        let mut out = String::new();
-        out.push_str(if self.option { "{\"optimage\":{" } else { "{\"appimage\":{" });
-        out.push_str("\"serial\":\"");
-        escape(&self.serial, &mut out);
+    /// The JSON bytes, without spaces or newlines; the description is intentionally not UTF-8 converted.
+    pub fn body(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(if self.option { b"{\"optimage\":{" } else { b"{\"appimage\":{" });
+        out.extend_from_slice(b"\"serial\":\"");
+        escape(self.serial.as_bytes(), &mut out);
         let auth_kind = if self.auth_time <= 0 { 1 } else { 2 };
         let _ = write!(
             out,
@@ -115,8 +116,8 @@ impl Report {
         );
         let mut version = |key: &str, value: &str| {
             let _ = write!(out, ",\"{key}\":\"");
-            escape(value, &mut out);
-            out.push('"');
+            escape(value.as_bytes(), &mut out);
+            out.push(b'"');
         };
         version("dav", &self.dav);
         if !self.option {
@@ -126,26 +127,28 @@ impl Report {
         if !self.option {
             version("wdov", &self.wdov);
         }
-        version("gd", &self.game_desc);
+        out.extend_from_slice(b",\"gd\":\"");
+        escape(&self.game_desc, &mut out);
+        out.push(b'"');
         for (key, files) in [("dfl", &self.waiting_release), ("wfl", &self.others)] {
             let _ = write!(out, ",\"{key}\":[");
             for (index, file) in files.iter().enumerate() {
                 if index != 0 {
-                    out.push(',');
+                    out.push(b',');
                 }
-                out.push('"');
-                escape(file, &mut out);
-                out.push('"');
+                out.push(b'"');
+                escape(file.as_bytes(), &mut out);
+                out.push(b'"');
             }
-            out.push(']');
+            out.push(b']');
         }
-        out.push('}');
+        out.push(b'}');
         if !self.auth_data.is_empty() {
-            out.push_str(",\"auth_data\":\"");
-            escape(&self.auth_data, &mut out);
-            out.push('"');
+            out.extend_from_slice(b",\"auth_data\":\"");
+            escape(self.auth_data.as_bytes(), &mut out);
+            out.push(b'"');
         }
-        out.push('}');
+        out.push(b'}');
         out
     }
 
@@ -154,8 +157,8 @@ impl Report {
         HttpRequest {
             method: Method::Post,
             url: url.to_owned(),
-            headers: vec![("Content-Type".to_owned(), FORM.to_owned())],
-            body: self.body().into_bytes(),
+            headers: vec![("Content-Type".to_owned(), FORM.to_owned()), ("User-Agent".to_owned(), self.serial.clone())],
+            body: self.body(),
             timeout: REQUEST_TIMEOUT,
         }
     }
@@ -186,14 +189,14 @@ mod tests {
             wdav: "0".into(),
             dov: "0".into(),
             wdov: "0".into(),
-            game_desc: "a/b".into(),
+            game_desc: b"a/b".to_vec(),
             waiting_release: vec!["x.app".into()],
             others: vec![],
             auth_data: "tok".into(),
             ..Report::default()
         };
         assert_eq!(
-            report.body(),
+            String::from_utf8(report.body()).unwrap(),
             "{\"appimage\":{\"serial\":\"A63E01A1234\",\"rf_state\":2,\"at\":1700000000,\"as\":2,\"ot\":10,\"rt\":20,\
              \"tsc\":5,\"tdsc\":3,\"dav\":\"1.02.03\",\"wdav\":\"0\",\"dov\":\"0\",\"wdov\":\"0\",\"gd\":\"a\\/b\",\
              \"dfl\":[\"x.app\"],\"wfl\":[]},\"auth_data\":\"tok\"}"
@@ -203,7 +206,7 @@ mod tests {
     #[test]
     fn option_report_omits_the_waiting_versions() {
         let report = Report { option: true, auth_time: 0, ..Report::default() };
-        let body = report.body();
+        let body = String::from_utf8(report.body()).unwrap();
         assert!(body.starts_with("{\"optimage\":{"));
         assert!(!body.contains("wdav") && !body.contains("wdov") && !body.contains("auth_data"));
         assert!(body.contains("\"as\":1"));

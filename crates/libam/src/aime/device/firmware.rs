@@ -1,6 +1,6 @@
 //! Firmware file loading (`spec/libam/aime.md` E.3.3) and the reader and LED board update machines (E.3.5, E.3.6).
 
-use super::hub::Hub;
+use super::hub::{Hub, Unit};
 use super::init::{store_board, store_fw, store_hw};
 use super::wire::{Response, cmd};
 use super::{FirmwareFileError, FirmwareFiles, FirmwareStep, LedFirmwareStep};
@@ -24,14 +24,14 @@ struct Hex {
     image: Vec<u8>,
 }
 
-/// Parses the hex file the way the loader does: lines end in a newline, start with `:`, have at most 43 characters
-/// and every record sums to 0 modulo 256.
+/// Accepts the first 350 valid newline-terminated Intel-HEX records and ignores all suffix content.
+/// Records start with `:`, have at most 43 characters and sum to 0 modulo 256.
 fn parse_hex(bytes: &[u8]) -> Result<Hex, FirmwareFileError> {
     let mut hex = Hex { lines: Vec::new(), image: Vec::new() };
-    for raw in bytes.split_inclusive(|&byte| byte == b'\n') {
+    for raw in bytes.split_inclusive(|&byte| byte == b'\n').take(MAX_LINES) {
         let line = raw.strip_suffix(b"\n").ok_or(FirmwareFileError::BadHex)?;
         let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.first() != Some(&b':') || line.len() > MAX_LINE || hex.lines.len() >= MAX_LINES {
+        if line.first() != Some(&b':') || line.len() > MAX_LINE {
             return Err(FirmwareFileError::BadHex);
         }
         let digits = &line[1..];
@@ -70,6 +70,42 @@ fn led_version(name: &str) -> Option<u8> {
     Some(major.wrapping_mul(16).wrapping_add(minor))
 }
 
+/// Builds the native contiguous-image read safely. Generation 2 overruns into generation 3, then into three
+/// 255-byte filename slots and the two 64-byte HEX identity strings. Modeled version/progress bytes follow.
+/// The original then reads adjoining live object/allocation storage; unmodeled bytes are deterministically zero
+/// here rather than invoking an out-of-bounds read. Completion still requires the reader's status 8.
+fn binary_block(unit: &Unit) -> [u8; BLOCK] {
+    let slot = usize::from(unit.info.generation.saturating_sub(2).min(1));
+    let index = u64::from(unit.fw_index) + (slot * (IMAGE_SIZE / BLOCK)) as u64;
+    let mut block = [0u8; BLOCK];
+    if index < (2 * IMAGE_SIZE / BLOCK) as u64 {
+        let image_slot = (index / (IMAGE_SIZE / BLOCK) as u64) as usize;
+        let start = (index % (IMAGE_SIZE / BLOCK) as u64) as usize * BLOCK;
+        if let Some(bytes) = unit.images[image_slot].as_ref().and_then(|image| image.get(start..start + BLOCK)) {
+            block.copy_from_slice(bytes);
+        }
+        return block;
+    }
+    let tail = (index - (2 * IMAGE_SIZE / BLOCK) as u64) * BLOCK as u64;
+    for (offset, byte) in block.iter_mut().enumerate() {
+        let offset = tail + offset as u64;
+        *byte = match offset {
+            0..765 => {
+                let name = &unit.file_names[(offset / 255) as usize];
+                let index = (offset % 255) as usize;
+                if index < 254 { name.as_bytes().get(index).copied().unwrap_or(0) } else { 0 }
+            }
+            765..828 => unit.file_hw.as_bytes().get((offset - 765) as usize).copied().unwrap_or(0),
+            828 => 0,
+            829..892 => unit.file_fw.as_bytes().get((offset - 829) as usize).copied().unwrap_or(0),
+            892..896 => unit.file_version[(offset - 892) as usize],
+            900..904 => unit.fw_index.to_le_bytes()[(offset - 900) as usize],
+            _ => 0,
+        };
+    }
+    block
+}
+
 impl Hub {
     /// The reader firmware loader (`0x140347E90`, flag 0).
     pub(super) fn load_firmware(
@@ -81,7 +117,7 @@ impl Hub {
         let mut lines = Vec::new();
         let (mut hw, mut fw) = (String::new(), String::new());
         let mut images = [None, None];
-        let mut versions = [0xFF; 4];
+        let mut versions = [0, 0, 0xFF, 0xFF];
         if let Some(bytes) = &files.hex {
             let hex = parse_hex(bytes)?;
             let tail = hex.image.get(HW_OFFSET..).unwrap_or(&[]);
@@ -96,11 +132,11 @@ impl Hub {
         }
         for (slot, image) in [&files.bin_gen2, &files.bin_gen3].into_iter().enumerate() {
             if let Some(bytes) = image {
-                if bytes.len() != IMAGE_SIZE {
+                if bytes.len() < IMAGE_SIZE {
                     return Err(FirmwareFileError::BadImage);
                 }
                 versions[2 + slot] = bytes[IMAGE_SIZE - 3];
-                images[slot] = Some(bytes.clone());
+                images[slot] = Some(bytes[..IMAGE_SIZE].to_vec());
             }
         }
         if (files.hex.is_none() && images.iter().all(Option::is_none))
@@ -112,8 +148,10 @@ impl Hub {
         (unit.hex_lines, unit.file_hw, unit.file_fw, unit.images, unit.file_version) =
             (lines, hw, fw, images, versions);
         unit.force = force;
+        unit.file_names.clone_from(&files.names);
         unit.fw_state = 0;
         unit.fw_index = 0;
+        unit.fw_restarted = false;
         Ok(())
     }
 
@@ -133,6 +171,7 @@ impl Hub {
         unit.force = force;
         unit.led_state = 0;
         unit.fw_index = 0;
+        unit.fw_restarted = false;
         Ok(())
     }
 
@@ -159,10 +198,10 @@ impl Hub {
 
     /// One call of the reader update machine (`0x14034DAF0`).
     pub(super) fn firmware_step(&mut self, u: usize, now: u64) -> FirmwareStep {
+        self.touch_reader(u, now);
         self.pump(now);
         let timeout = self.units[u].config.command_timeout_ms;
         let unit = &mut self.units[u];
-        unit.rw = true;
         if now < unit.sleep_until {
             return FirmwareStep::Running;
         }
@@ -170,7 +209,6 @@ impl Hub {
         match state {
             0 => {
                 unit.fw_index = 0;
-                unit.fw_restarted = false;
                 unit.fw_state = match (unit.force, self.any_sent) {
                     (true, true) => 7,
                     (true, false) => 9,
@@ -248,12 +286,7 @@ impl Hub {
                 }
             }
             13 => {
-                let slot = usize::from(unit.info.generation.saturating_sub(2).min(1));
-                let start = unit.fw_index as usize * BLOCK;
-                let Some(block) = unit.images[slot].as_ref().and_then(|image| image.get(start..start + BLOCK)) else {
-                    return self.firmware_end(u, FirmwareStep::Done);
-                };
-                let block = block.to_vec();
+                let block = binary_block(unit);
                 self.send_armed(u, timeout, cmd::BIN_BLOCK, &block);
                 self.units[u].fw_state = 14;
             }
@@ -264,7 +297,7 @@ impl Hub {
                         7 => return self.firmware_end(u, FirmwareStep::Failed),
                         8 => return self.firmware_end(u, FirmwareStep::Done),
                         _ => {
-                            unit.fw_index += 1;
+                            unit.fw_index = unit.fw_index.wrapping_add(1);
                             unit.fw_state = 13;
                             unit.sleep_until = now + PAUSE_MS;
                         }
@@ -328,11 +361,11 @@ impl Hub {
 
     /// One call of the LED board update machine (`0x14034EBC0`).
     pub(super) fn led_firmware_step(&mut self, u: usize, now: u64) -> LedFirmwareStep {
+        self.touch_reader(u, now);
         self.pump(now);
         let unit = &mut self.units[u];
         let (timeout, board_timeout) = (unit.config.command_timeout_ms, unit.config.board_timeout_ms);
         let (state, force, addr) = (unit.led_state, unit.force, unit.addr);
-        unit.rw = true;
         if now < unit.sleep_until {
             return LedFirmwareStep::Running;
         }
@@ -363,7 +396,7 @@ impl Hub {
             }
             4 => {
                 if let Some(response) = self.take_response(u, cmd::LED_BOARD_INFO) {
-                    store_board(&mut self.units[u].info, &response.payload);
+                    store_board(&mut self.units[u].info, &response);
                     self.units[u].led_state = 5;
                 } else if self.units[u].expired(now) {
                     if force {

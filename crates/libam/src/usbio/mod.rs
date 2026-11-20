@@ -145,7 +145,7 @@ impl UsbIo {
         }
     }
 
-    /// `0x140250A60`: builds the nodes and opens the firmware file.
+    /// `0x140250A60`: builds the nodes and opens firmware through the cabinet Fs (not path-only EWF mapping).
     fn node_set_init(&mut self, cx: &mut Cx<'_>) {
         let append = self.config.append_sub_number_to_device_error;
         self.nodes =
@@ -154,7 +154,10 @@ impl UsbIo {
         self.file = None;
         let path = self.config.firmware_path.as_str();
         if !path.is_empty() && !self.test_mode {
-            let parsed = std::fs::read(cx.backend.fs.map(path))
+            let parsed = cx
+                .backend
+                .fs
+                .read(&cx.backend.fs.map(path))
                 .ok()
                 .and_then(|bytes| parse_firmware(path, &String::from_utf8_lossy(&bytes)));
             match parsed {

@@ -7,7 +7,7 @@
 
 use super::frame::{self, CMD_ACK, CMD_CONTROL, CMD_INFO, CMD_STATUS, Key, RESP_ACK, RESP_INFO, RESP_NAK, RESP_STATUS};
 use super::frame::{RxKey, RxVerdict};
-use backend::{SerialPort, SerialPorts, SerialSettings};
+use backend::{SerialPort, SerialPorts, SerialProfile, SerialSettings};
 
 /// Bus address of the single board.
 pub const BOARD_ADDRESS: u8 = 2;
@@ -297,8 +297,9 @@ impl Driver {
             self.start_delay = 0;
         }
         if self.link.is_none() {
-            // 9600 baud, 8N1, no flow control, DTR left alone, no write timeout (`credit.md` part II 3.3).
-            match ports.open(self.port, &SerialSettings::default()) {
+            // Native AS-6DB DCB fields matter after line errors; the Aime reader keeps its separate zero-timeout profile.
+            let settings = SerialSettings { profile: SerialProfile::As6db, ..SerialSettings::default() };
+            match ports.open(self.port, &settings) {
                 Ok(link) => self.link = Some(link),
                 Err(_) => {
                     self.start_delay = REOPEN_BACKOFF;
@@ -469,7 +470,7 @@ impl Driver {
         Poll::Failure
     }
 
-    /// `0x140404D30`: one step of the transfer.
+    /// `0x140404D30`: runs immediately actionable phases, yielding after request/ACK writes or while waiting.
     fn transfer(&mut self, cmd: Cmd, now: u32) -> Poll {
         loop {
             match self.board.stage {
@@ -484,7 +485,7 @@ impl Driver {
                 }
                 Stage::WaitSendStart => match self.tx_busy() {
                     Err(()) => return self.close_fail(),
-                    Ok(true) if now.wrapping_sub(self.board.t) > TX_WAIT => return self.close_fail(),
+                    Ok(true) if now.wrapping_sub(self.board.t) >= TX_WAIT => return self.close_fail(),
                     Ok(true) => return Poll::Pending,
                     Ok(false) => {
                         self.board.tx = self.build(cmd);
@@ -504,27 +505,30 @@ impl Driver {
                 }
                 Stage::WaitSendEnd => match self.tx_busy() {
                     Err(()) => return Poll::Failure,
-                    Ok(true) if now.wrapping_sub(self.board.t) > TX_WAIT => return Poll::Failure,
+                    Ok(true) if now.wrapping_sub(self.board.t) >= TX_WAIT => return Poll::Failure,
                     Ok(true) => return Poll::Pending,
                     Ok(false) => {
                         self.board.t = now;
                         self.board.stage = Stage::WaitRecvStart;
-                        return Poll::Pending;
                     }
                 },
                 Stage::WaitRecvStart => match self.rx_waiting() {
                     Err(()) => return self.close_fail(),
-                    Ok(false) if now.wrapping_sub(self.board.t) > RX_START_WAIT => return Poll::Failure,
+                    Ok(false) if now.wrapping_sub(self.board.t) >= RX_START_WAIT => return Poll::Failure,
                     Ok(false) => return Poll::Pending,
                     Ok(true) => {
                         self.board.stage = Stage::Recv;
-                        return Poll::Pending;
                     }
                 },
-                Stage::Recv => return self.receive(cmd, now),
+                Stage::Recv => {
+                    let result = self.receive(cmd, now);
+                    if self.board.stage != Stage::WaitAckStart {
+                        return result;
+                    }
+                }
                 Stage::WaitAckStart => match self.tx_busy() {
                     Err(()) => return Poll::Failure,
-                    Ok(true) if now.wrapping_sub(self.board.t) > TX_WAIT => return Poll::Failure,
+                    Ok(true) if now.wrapping_sub(self.board.t) >= TX_WAIT => return Poll::Failure,
                     Ok(true) => return Poll::Pending,
                     Ok(false) => {
                         self.board.tx = self.build_ack();
@@ -544,7 +548,7 @@ impl Driver {
                 }
                 Stage::WaitAckEnd => match self.tx_busy() {
                     Err(()) => return Poll::Failure,
-                    Ok(true) if now.wrapping_sub(self.board.t) > TX_WAIT => return Poll::Failure,
+                    Ok(true) if now.wrapping_sub(self.board.t) >= TX_WAIT => return Poll::Failure,
                     Ok(true) => return Poll::Pending,
                     Ok(false) => return Poll::Success,
                 },
@@ -552,7 +556,7 @@ impl Driver {
         }
     }
 
-    /// Sub-state 5: reads what is queued, one byte at a time, through the validator and the parser.
+    /// Drains the available queue; completion is the final per-byte parser result, not the first accepted reply.
     fn receive(&mut self, cmd: Cmd, now: u32) -> Poll {
         let new_seed = (cmd == Cmd::NewSeed).then(|| u16::from_le_bytes([self.board.tx[6], self.board.tx[7]]));
         let mut complete = false;
@@ -568,22 +572,14 @@ impl Driver {
             };
             let b = &mut self.board;
             b.t = now;
-            let key = RxKey { seed: b.rx_seed, state: b.state };
-            let verdict = frame::feed_rx(&mut b.rx, byte, BOARD_ADDRESS, cmd.response_len(), key, new_seed);
-            if let RxVerdict::Complete(commit) = verdict {
-                if let Some(commit) = commit {
-                    b.rx_seed = commit.seed;
-                    b.state = commit.state;
-                }
-                if self.parse(cmd) {
-                    complete = true;
-                    break;
-                }
-                self.board.rx.clear();
-            }
+            let mut key = RxKey { seed: b.rx_seed, state: b.state };
+            let verdict = frame::feed_rx(&mut b.rx, byte, BOARD_ADDRESS, cmd.response_len(), &mut key, new_seed);
+            b.rx_seed = key.seed;
+            b.state = key.state;
+            complete = matches!(verdict, RxVerdict::Complete(_)) && self.parse(cmd);
         }
         if !complete {
-            return if now.wrapping_sub(self.board.t) > RX_IDLE_WAIT { Poll::Failure } else { Poll::Pending };
+            return if now.wrapping_sub(self.board.t) >= RX_IDLE_WAIT { Poll::Failure } else { Poll::Pending };
         }
         if self.board.resp_code == RESP_NAK || !cmd.acknowledges() {
             return Poll::Success;

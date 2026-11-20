@@ -99,3 +99,47 @@ fn the_context_needs_the_amfs_mount_and_counts_handles() {
     nvram.release();
     assert!(!nvram.is_open());
 }
+
+#[test]
+fn unicode_mount_roots_use_utf16_capacity_before_any_file_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut backend, sim) = SimBackend::new(dir.path());
+    let mut nvram = NvramContext::new();
+    // Component lengths fit the host; the complete root is 248 UTF-16 units but over 260 UTF-8 bytes.
+    let root = format!(
+        "Y:\\{}\\{}\\{}\\{}\\{}\\",
+        "日".repeat(50),
+        "日".repeat(50),
+        "日".repeat(50),
+        "日".repeat(50),
+        "日".repeat(40)
+    );
+    assert_eq!(root.encode_utf16().count(), 248);
+    fs::create_dir_all(backend.fs.map(&root)).unwrap();
+    sim.registry.set(MOUNT_KEY, "AMFS", RegValue::Text(root.clone()));
+    nvram.acquire(&mut backend).unwrap();
+    assert_eq!(fs::metadata(nvram.system_file().unwrap()).unwrap().len(), 0x6000);
+    nvram.release();
+
+    let too_long = format!("{root}x\\");
+    sim.registry.set(MOUNT_KEY, "AMFS", RegValue::Text(too_long.clone()));
+    assert!(matches!(nvram.acquire(&mut backend), Err(NvramError::PathTooLong)));
+    assert!(!backend.fs.map(&too_long).exists());
+
+    let app_root = format!(
+        "Z:\\{}\\{}\\{}\\{}\\{}\\",
+        "日".repeat(50),
+        "日".repeat(50),
+        "日".repeat(50),
+        "日".repeat(50),
+        "日".repeat(35)
+    );
+    assert_eq!(app_root.encode_utf16().count(), 243);
+    fs::create_dir_all(backend.fs.map(&app_root)).unwrap();
+    sim.registry.set(MOUNT_KEY, "APPDATA", RegValue::Text(app_root.clone()));
+    let game = GameId::parse(&[65, 66, 67, 68, 0]).unwrap();
+    nvram.open_app_file(&mut backend, Some(game)).unwrap();
+    assert!(nvram.app_file_open());
+    sim.registry.set(MOUNT_KEY, "APPDATA", RegValue::Text(format!("{app_root}x")));
+    assert!(matches!(nvram.open_app_file(&mut backend, Some(game)), Err(NvramError::PathTooLong)));
+}

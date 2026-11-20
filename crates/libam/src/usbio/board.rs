@@ -1,5 +1,9 @@
 //! Board identification (`usbio.md` 1.3.2): the product string, the function block and the test that a board
 //! satisfies a node configuration (1.4.2).
+//!
+//! Descriptor bounds count UTF-16 units before trimming board/chip padding. Numeric fields use the native
+//! unsigned-long hexadecimal grammar (C whitespace, sign, optional 0x, full consumption), not Rust's stricter
+//! bare-hex grammar; firmware checksum validity controls discovery even though libam does not expose the value.
 
 use crate::config::UsbIoFuncs;
 
@@ -43,16 +47,26 @@ pub struct BoardDesc {
     pub functions: BoardFunctions,
 }
 
+/// The descriptor's `_wcstoul_l(base16)` grammar, including unsigned 32-bit negation and full consumption.
 fn hex_field(text: &str, max: u32) -> Option<u32> {
-    if text.is_empty() {
+    let text = text.trim_start_matches([' ', '\t', '\r', '\n', '\u{000B}', '\u{000C}']);
+    let (negative, text) = match text.as_bytes().first()? {
+        b'+' => (false, &text[1..]),
+        b'-' => (true, &text[1..]),
+        _ => (false, text),
+    };
+    let text = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    if !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
-    u32::from_str_radix(text, 16).ok().filter(|v| *v <= max)
+    let value = u32::from_str_radix(text, 16).ok()?;
+    let value = if negative { value.wrapping_neg() } else { value };
+    (value <= max).then_some(value)
 }
 
-/// The comma separated hex parameters of one function key (at most 16 characters, each `<= 0xFF`).
+/// The comma separated hex parameters of one function key (at most 16 UTF-16 units, each `<= 0xFF`).
 fn params(value: &str, wanted: usize, max: usize) -> Option<Vec<u8>> {
-    if value.chars().count() > 16 {
+    if value.encode_utf16().count() > 16 {
         return None;
     }
     let parsed: Vec<u8> =
@@ -101,23 +115,29 @@ fn parse_functions(text: &str) -> Option<BoardFunctions> {
     Some(out)
 }
 
-/// `setupNode` (`0x1402D3210`): `None` rejects the board.
+/// `setupNode` (`0x1402D3210`): checksum, exact board type and native field bounds all gate board admission.
 pub fn parse_board(board: &HidBoard) -> Option<BoardDesc> {
-    if board.manufacturer.chars().count() >= 33 || !board.manufacturer.starts_with("SEGA") {
+    let manufacturer = board.manufacturer.split('\0').next()?;
+    let product = board.product.split('\0').next()?;
+    if manufacturer.encode_utf16().count() >= 33 || !manufacturer.starts_with("SEGA") {
         return None;
     }
-    if board.product.chars().count() >= 127 + 64 {
+    let mut parts = product.splitn(8, ';');
+    let mut fields = [""; 8];
+    for field in &mut fields {
+        *field = parts.next()?;
+    }
+    let prefix_len = fields[..7].iter().map(|field| field.encode_utf16().count()).sum::<usize>() + 6;
+    if prefix_len >= 127
+        || fields[0] != "I/O CONTROL BD"
+        || fields[1].encode_utf16().count() >= 9
+        || fields[5].encode_utf16().count() >= 6
+    {
         return None;
     }
-    let fields: Vec<&str> = board.product.splitn(8, ';').collect();
-    if fields.len() < 8 || fields[0].trim_end() != "I/O CONTROL BD" {
-        return None;
-    }
+    hex_field(fields[4], 0xFFFF)?;
     let board_no = fields[1].trim_end_matches(' ');
     let custom_chip = fields[5].trim_end_matches(' ');
-    if board_no.chars().count() >= 9 || custom_chip.chars().count() >= 6 {
-        return None;
-    }
     let function_text = fields[7].split(';').next().unwrap_or("");
     Some(BoardDesc {
         path: board.path.clone(),

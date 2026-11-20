@@ -1,5 +1,6 @@
-//! The SEGA registry keys libam reads and writes through the [`Registry`](backend::Registry) backend
-//! interface.
+//! The exact SEGA registry literals. Amy mutex names preserve their case even though HKLM keys do not.
+//! Ordinary mount reads select [`backend::RegistryOptions::read`] (AMFS retry100, APPDATA retry5);
+//! OSVersion and the e-money certificate AMFS root use distinct direct queries instead.
 
 /// Registry key of the launcher channel (`core.md` B.4.1).
 pub const MASTER_KEY: &str = r"System\SEGA\SystemProperty\Master";

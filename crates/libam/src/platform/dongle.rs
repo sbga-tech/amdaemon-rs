@@ -11,6 +11,7 @@ use crate::platform::LibamSerial;
 use super::keychip::{KeychipError, Link, Properties, SetupPoll};
 use super::serial::{Serial, is_valid_serial};
 use crate::module::{Cx, ErrorCell, Lifecycle, StateWord};
+use backend::{KeyMode, Registry, RegistryError, RegistryGuard, RegistryOptions};
 
 /// Bit of the dongle flag byte (`+147`) that allows ALL.Net (`+108`, `core.md` 6).
 pub const FLAG_ALLNET: u8 = 0x04;
@@ -26,6 +27,55 @@ pub const ERROR_DEVICE: u16 = 4105;
 
 /// Valid `modelType` range (`0x1402137F0`).
 const MODEL_RANGE: std::ops::RangeInclusive<u8> = 1..=0x62;
+
+const KEYCHIP_KEY: &str = r"System\Sega\SystemProperty\keychip";
+
+/// Native per-operation gameId acquisition, distinct from the facade's uppercase published identity. Beacon
+/// setup supplies retry0 and retries +1; delivery/catalogue consumers supply retry5 and handle failure locally.
+pub(crate) fn read_game_id(registry: &mut dyn Registry, retries: u32) -> Result<String, i32> {
+    let mut options = RegistryOptions::read(KEYCHIP_KEY, KeyMode::Open, "gameId");
+    options.guard = RegistryGuard::Amy { retries };
+    let raw = registry.query_raw(KEYCHIP_KEY, options, "gameId", Some(3), 5).map_err(registry_status)?;
+    if raw.bytes.len() != 4 {
+        return Err(-1);
+    }
+    let end = raw.bytes.iter().position(|byte| *byte == 0).unwrap_or(4);
+    let text = encoding_rs::SHIFT_JIS.decode_without_bom_handling(&raw.bytes[..end]).0;
+    if text.encode_utf16().count() > 4 {
+        return Err(-1);
+    }
+    Ok(text.into_owned())
+}
+
+/// Downstream Static identity read with the caller's raw REG_SZ byte capacity, never the boot gate cache.
+pub(crate) fn read_platform_id(registry: &mut dyn Registry, capacity: usize) -> Result<String, i32> {
+    let key = crate::registry_keys::STATIC_KEY;
+    registry
+        .read_text(key, RegistryOptions::read(key, KeyMode::CreateVolatile, "PlatformId"), "PlatformId", capacity)
+        .map_err(|_| -1)
+}
+
+/// Catalogue headers acquire their own registry identity. Loading permits 16 raw PlatformId bytes and an
+/// eight-byte ACP conversion; creation permits 10 and five respectively, retaining the three-byte prefix.
+pub(crate) fn read_catalogue_identity(registry: &mut dyn Registry, capacity: usize) -> Result<([u8; 4], [u8; 3]), i32> {
+    let game = read_game_id(registry, 5).map_err(|_| -1)?;
+    let platform = read_platform_id(registry, capacity)?;
+    let mut game_bytes = [0; 8];
+    let mut platform_bytes = [0; 8];
+    let game_units: Vec<u16> = game.encode_utf16().chain([0]).collect();
+    let platform_units: Vec<u16> = platform.encode_utf16().chain([0]).collect();
+    let ansi_capacity = if capacity == 10 { 5 } else { 8 };
+    crate::util::wide_to_cp932(&game_units, &mut game_bytes[..ansi_capacity]).ok_or(-1)?;
+    crate::util::wide_to_cp932(&platform_units, &mut platform_bytes[..ansi_capacity]).ok_or(-1)?;
+    Ok((
+        [game_bytes[0], game_bytes[1], game_bytes[2], game_bytes[3]],
+        [platform_bytes[0], platform_bytes[1], platform_bytes[2]],
+    ))
+}
+
+fn registry_status(error: RegistryError) -> i32 {
+    if error == RegistryError::Busy { 1 } else { -1 }
+}
 
 /// What the keychip reports once the setup succeeded (the values `loadInfo` `0x14029ADF0` publishes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -1,49 +1,281 @@
-//! The file-system interface: the cabinet path mapping and the operations that differ between operating systems.
+//! Cabinet path mapping and observable filesystem operations: volume identity, explicit access/sharing and
+//! creation disposition, durable flushes, and directory links. Errors retain raw Win32 codes; the mapped native
+//! backend distinguishes an absent leaf (2) from an absent parent (3), even on hosts that use one ENOENT code.
 //!
-//! libam addresses files by cabinet paths (`Y:\...` the backup drive, `C:\Users\AppUser\...`, the AMFS mount
-//! the registry names, `S:\`, `X:\`). Modules call [`Fs::map`] and then use `std::fs` on the result, so a
-//! test points every drive at a temporary directory and the production backends map nothing. What `std::fs` cannot
-//! express the same way on every operating system (opening with a sharing mode, the system attribute, directory
-//! links) is an operation of this interface.
+//! `std::fs::OpenOptions` already supplies the maintained cross-platform open/flush implementation. The APM
+//! mount-point payload is binary-specific: the `junction` crate also writes a print name, which this cabinet does
+//! not. [`mount_point_reparse`] therefore encodes the small documented Win32 buffer rather than changing that
+//! dependency's behavior.
 //!
-//! [`NativeFs`] is the default implementation: `std::fs` on the host path, directory links through the `symlink`
-//! crate.
+//! # Consumer contracts
+//! Delivery ICF writable locks use `open` with `ReadWrite`, `NONE`, `OpenExisting`; staging can use
+//! `create_exclusive` and `flush`. NetInstall's SEGA_INS discovery uses `drive_type`/`volume_label`, while its
+//! optical-drive check uses `dos_device` in A-Z cabinet space. ABaaS retains share-read-only upload handles and
+//! opens deletion candidates for data-read eligibility before inspecting their handle metadata.
+//! EWF interception belongs to `open` and CRT-style `metadata`, never `map`; directory creation, enumeration
+//! and deletion keep the plain mapped path. Whole-file consumers must open through this trait as well.
 
 use std::fs::{File, Metadata, OpenOptions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-/// Maps cabinet paths to host paths and performs the file operations that depend on the operating system.
+/// Desired file access, independent of the access granted to other handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAccess {
+    /// `GENERIC_READ`.
+    Read,
+    /// `GENERIC_WRITE`.
+    Write,
+    /// `GENERIC_READ | GENERIC_WRITE`.
+    ReadWrite,
+}
+
+/// Win32 sharing flags. `NONE` denies every competing handle, including other readers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShareMode(u32);
+
+impl ShareMode {
+    /// No shared access.
+    pub const NONE: Self = Self(0);
+    /// Other handles may read.
+    pub const READ: Self = Self(1);
+    /// Other handles may write.
+    pub const WRITE: Self = Self(2);
+    /// Other handles may delete or rename.
+    pub const DELETE: Self = Self(4);
+    /// Other handles may read and write.
+    pub const READ_WRITE: Self = Self(3);
+    /// Other handles may read, write, delete and rename.
+    pub const ALL: Self = Self(7);
+
+    /// Raw `FILE_SHARE_*` mask.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+/// Win32 file creation disposition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileDisposition {
+    /// Fail unless the file exists.
+    OpenExisting,
+    /// Create or truncate the file.
+    CreateAlways,
+    /// Fail if the file already exists.
+    CreateNew,
+    /// Open or create without truncation.
+    OpenAlways,
+    /// Truncate an existing file; do not create a missing file.
+    TruncateExisting,
+}
+
+/// Explicit open contract; paths passed to [`Fs::open`] have already been mapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileOpen {
+    /// Access required by this handle.
+    pub access: FileAccess,
+    /// Access permitted to competing handles on Windows.
+    pub share: ShareMode,
+    /// Existence/creation/truncation behavior.
+    pub disposition: FileDisposition,
+    /// Request `FILE_FLAG_WRITE_THROUGH` on Windows.
+    pub write_through: bool,
+}
+
+/// `GetDriveTypeW` results. The log-volume scan rejects only `NoRootDirectory`, not `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum DriveType {
+    /// Type could not be determined.
+    Unknown = 0,
+    /// The drive has no root directory.
+    NoRootDirectory = 1,
+    /// Removable medium.
+    Removable = 2,
+    /// Fixed disk.
+    Fixed = 3,
+    /// Network drive.
+    Remote = 4,
+    /// CD-ROM drive (NetInstall's drive check).
+    CdRom = 5,
+    /// RAM disk.
+    RamDisk = 6,
+}
+
+/// Maps cabinet paths and implements filesystem effects that differ between operating systems.
 pub trait Fs {
     /// The host path of `cabinet_path` (`X:\dir\file`, either slash accepted).
     fn map(&self, cabinet_path: &str) -> PathBuf;
 
-    /// Opens an existing backup-library device file for reading and writing (`amBackupFileInit`, `storage.md`
-    /// 3.3): shared with other readers and writers, and written through to the medium where the operating system
-    /// has such a flag.
-    fn open_backup_file(&self, path: &Path) -> io::Result<File>;
+    /// The absolute path a cabinet path spelling resolves to, as `GetFullPathNameW` gives it (`0x14005BC30`):
+    /// against the cabinet's current and per-drive current directories, with Windows' path rules; empty when it
+    /// cannot be resolved. `path` holds no NUL. Callers compare the text exactly, so implementations add no other
+    /// canonicalisation (no symbolic links, no case folding). There is no default: a wrapper forwards it, so it
+    /// cannot silently replace the Windows answer with the portable model.
+    fn full_path(&self, path: &str) -> String;
 
-    /// Opens an existing file for reading, denying every other open while it is held (the ICF provider,
-    /// `storage.md` 4.10). A file held by another process fails with the operating system's sharing violation
-    /// (raw error 32 on Windows).
-    fn open_exclusive(&self, path: &Path) -> io::Result<File>;
+    /// Bytes available to the current user on the volume containing this mapped AMFS directory.
+    /// Delivery compares against the unsigned expected-minus-existing image length before any request.
+    fn available_space(&self, directory: &Path) -> io::Result<u64> {
+        fs2::available_space(directory)
+    }
 
-    /// Whether the entry carries the system attribute (`FILE_ATTRIBUTE_SYSTEM`: the system volume information and
-    /// the recycle bin). An operating system without the attribute answers `false`.
+    /// Open with explicit access, sharing and disposition. Preserve `io::Error::raw_os_error()` rather than
+    /// collapsing Win32 file-not-found (2), path-not-found (3) and sharing-violation (32) into `ErrorKind`.
+    /// Non-Windows native files support disposition and access, but not Win32 handle-sharing enforcement.
+    fn open(&self, path: &Path, options: FileOpen) -> io::Result<File> {
+        NativeFs.open(path, options)
+    }
+
+    /// CRT-style file stat on an already mapped path, following symbolic links. Filesystem wrappers may filter
+    /// this operation independently of directory creation, enumeration, deletion and Win32 attribute queries.
+    fn metadata(&self, path: &Path) -> io::Result<Metadata> {
+        NativeFs.metadata(path)
+    }
+
+    /// Read a whole file through the open seam, retaining ordinary std file sharing. Handle metadata sizes the
+    /// allocation; it is not a separate path stat and therefore sees exactly the opened file.
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let mut file = self.open(
+            path,
+            FileOpen {
+                access: FileAccess::Read,
+                share: ShareMode::ALL,
+                disposition: FileDisposition::OpenExisting,
+                write_through: false,
+            },
+        )?;
+        let mut bytes = Vec::with_capacity(file.metadata()?.len().try_into().unwrap_or(0));
+        file.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Read UTF-8 text through the open seam, with the same invalid-UTF-8 failure as std file reads.
+    fn read_to_string(&self, path: &Path) -> io::Result<String> {
+        String::from_utf8(self.read(path)?).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    /// Create/truncate and write a complete file through the open seam, with ordinary std file sharing.
+    /// Consumers requiring exclusive access or an explicit durable flush must use `open`/`flush` directly.
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.open(
+            path,
+            FileOpen {
+                access: FileAccess::Write,
+                share: ShareMode::ALL,
+                disposition: FileDisposition::CreateAlways,
+                write_through: false,
+            },
+        )?
+        .write_all(bytes)
+    }
+
+    /// Flush the handle's buffered data to the medium (`FlushFileBuffers` on Windows). Call before closing when
+    /// the consumer of a staged file must not observe a successful write before the durability request.
+    fn flush(&self, file: &File) -> io::Result<()> {
+        file.sync_all()
+    }
+
+    /// Copy a file over `to`, replacing an existing one: the original's `CopyFileW(from, to, FALSE)`.
+    fn copy(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::copy(from, to).map(drop)
+    }
+
+    /// Drive identity for an ASCII A-Z letter (case-insensitive), without mapping its cabinet root.
+    fn drive_type(&self, _letter: u8) -> DriveType {
+        DriveType::NoRootDirectory
+    }
+
+    /// Read the drive's volume label, using the original 37-WCHAR capacity. An unavailable or overlong label is
+    /// an error, not an empty successful label. Query after `drive_type`; the first matching volume wins.
+    fn volume_label(&self, _letter: u8) -> io::Result<String> {
+        Err(io::Error::from_raw_os_error(3))
+    }
+
+    /// Query a DOS drive name (`A:` through `Z:`) with QueryDosDeviceW's 260-WCHAR target capacity. The raw
+    /// NUL-separated targets are retained so wrappers can apply the native DVD filter before consumers inspect
+    /// the first target. Missing names and buffer failures are errors, not empty successful targets.
+    fn dos_device(&self, _letter: u8) -> io::Result<Vec<u16>> {
+        Err(io::Error::from_raw_os_error(2))
+    }
+
+    /// Existing backup device, shared read/write, with write-through requested on Windows.
+    fn open_backup_file(&self, path: &Path) -> io::Result<File> {
+        self.open(
+            path,
+            FileOpen {
+                access: FileAccess::ReadWrite,
+                share: ShareMode::READ_WRITE,
+                disposition: FileDisposition::OpenExisting,
+                write_through: true,
+            },
+        )
+    }
+
+    /// Read an existing file with share mode zero: payment resources/environment and ICF provider opens.
+    fn open_exclusive(&self, path: &Path) -> io::Result<File> {
+        self.open(
+            path,
+            FileOpen {
+                access: FileAccess::Read,
+                share: ShareMode::NONE,
+                disposition: FileDisposition::OpenExisting,
+                write_through: false,
+            },
+        )
+    }
+
+    /// Write with share mode zero and `CREATE_ALWAYS`: payment certificates and delivery staging files.
+    fn create_exclusive(&self, path: &Path) -> io::Result<File> {
+        self.open(
+            path,
+            FileOpen {
+                access: FileAccess::Write,
+                share: ShareMode::NONE,
+                disposition: FileDisposition::CreateAlways,
+                write_through: false,
+            },
+        )
+    }
+
+    /// Whether metadata carries `FILE_ATTRIBUTE_SYSTEM` (false on hosts without that attribute).
     fn is_system(&self, metadata: &Metadata) -> bool;
 
-    /// Makes `link` a directory link to the existing directory `target` (the APM log folder link,
-    /// `storage.md` 5.6; the NTFS junction of `linkLogFolder` on Windows). `link` must not exist and its parent
-    /// must.
+    /// Create the APM directory link. On Windows the mount-point substitute name is `\??\` plus the exact
+    /// target spelling (including its trailing separator), the print name is empty and data length is
+    /// substitute-name byte length + 12. `link` may be absent or an empty directory created by the shared
+    /// cabinet-path preconditions. Other hosts replace that empty directory with a symbolic link.
     fn create_dir_link(&self, target: &Path, link: &Path) -> io::Result<()>;
 
-    /// Removes a link made by [`Fs::create_dir_link`] without touching its target.
+    /// Remove a link without touching its target.
     fn remove_dir_link(&self, link: &Path) -> io::Result<()>;
 }
 
-/// The production mapping: the cabinet path is the host path. Files open plainly (no sharing modes), no entry has
-/// the system attribute and a directory link is a symbolic link (`symlink` picks the right call of each operating
-/// system).
+/// Encode a mount-point reparse buffer with an empty print name. `substitute_name` is an unterminated NT path,
+/// normally `\??\` followed by the cabinet target. Offsets and lengths are in bytes, not UTF-16 units.
+pub fn mount_point_reparse(substitute_name: &[u16]) -> io::Result<Vec<u8>> {
+    let bytes = substitute_name
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|n| usize::from(*n) + 20 <= 16 * 1024)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "junction target is too long"))?;
+    let mut data = Vec::with_capacity(usize::from(bytes) + 20);
+    data.extend_from_slice(&0xA000_0003u32.to_le_bytes());
+    data.extend_from_slice(&(bytes + 12).to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data.extend_from_slice(&bytes.to_le_bytes());
+    data.extend_from_slice(&(bytes + 2).to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    for unit in substitute_name {
+        data.extend_from_slice(&unit.to_le_bytes());
+    }
+    data.extend_from_slice(&[0; 4]);
+    Ok(data)
+}
+
+/// Native path mapping and files; non-Windows directory links use the maintained `symlink` crate.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NativeFs;
 
@@ -52,12 +284,49 @@ impl Fs for NativeFs {
         PathBuf::from(cabinet_path)
     }
 
-    fn open_backup_file(&self, path: &Path) -> io::Result<File> {
-        OpenOptions::new().read(true).write(true).open(path)
+    /// Windows' path rules against the process's current directory (a Unix one stands for drive `C:`'s), with
+    /// no per-drive directories. Unlike `GetFullPathNameW` it keeps trailing dots and spaces and treats device names
+    /// (`CON`, `NUL`, `COM1`) as ordinary names.
+    fn full_path(&self, path: &str) -> String {
+        Directories::process().resolve(path)
     }
 
-    fn open_exclusive(&self, path: &Path) -> io::Result<File> {
-        File::open(path)
+    fn metadata(&self, path: &Path) -> io::Result<Metadata> {
+        std::fs::metadata(path)
+    }
+
+    fn open(&self, path: &Path, options: FileOpen) -> io::Result<File> {
+        let mut open = OpenOptions::new();
+        open.read(matches!(options.access, FileAccess::Read | FileAccess::ReadWrite))
+            .write(matches!(options.access, FileAccess::Write | FileAccess::ReadWrite));
+        match options.disposition {
+            FileDisposition::OpenExisting => {}
+            FileDisposition::CreateAlways => {
+                open.create(true).truncate(true);
+            }
+            FileDisposition::CreateNew => {
+                open.create_new(true);
+            }
+            FileDisposition::OpenAlways => {
+                open.create(true);
+            }
+            FileDisposition::TruncateExisting => {
+                open.truncate(true);
+            }
+        }
+        #[cfg(unix)]
+        crate::unix::fs::open_options(&mut open, options);
+        #[cfg(windows)]
+        crate::windows::fs::open_options(&mut open, options);
+        let result = open.open(path);
+        #[cfg(not(windows))]
+        let result = result.map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                return io::Error::from_raw_os_error(if path.parent().is_some_and(Path::is_dir) { 2 } else { 3 });
+            }
+            error
+        });
+        result
     }
 
     fn is_system(&self, _metadata: &Metadata) -> bool {
@@ -65,10 +334,136 @@ impl Fs for NativeFs {
     }
 
     fn create_dir_link(&self, target: &Path, link: &Path) -> io::Result<()> {
+        if link.is_dir() {
+            std::fs::remove_dir(link)?;
+        }
         symlink::symlink_dir(target, link)
     }
 
     fn remove_dir_link(&self, link: &Path) -> io::Result<()> {
         symlink::remove_symlink_dir(link)
     }
+}
+
+/// A Windows current directory and per-drive current directories: the state `GetFullPathNameW` resolves relative
+/// spellings against. [`Directories::resolve`] applies Windows' path rules without the operating system, the
+/// portable [`Fs::full_path`]. It is hand-written because the resolution of drive-relative spellings against
+/// per-drive directories is specific to Win32; `std::path::absolute` does it only on Windows, through the API.
+#[derive(Debug, Clone)]
+pub(crate) struct Directories {
+    /// The absolute current directory, drive-rooted or UNC.
+    pub(crate) current: String,
+    /// Drive `A..=Z`'s current directory, where known.
+    pub(crate) drives: [Option<String>; 26],
+}
+
+impl Directories {
+    /// `current` as the absolute Windows current directory (drive-rooted or UNC); no per-drive directories.
+    pub(crate) fn new(current: impl Into<String>) -> Self {
+        Self { current: current.into(), drives: Default::default() }
+    }
+
+    /// The process's current directory. A Unix one (`/home/x`) stands for drive `C:`'s (`C:\home\x`).
+    pub(crate) fn process() -> Self {
+        let current = std::env::current_dir().map(|path| path.to_string_lossy().replace('/', "\\")).unwrap_or_default();
+        if current.starts_with('\\') && !current.starts_with(r"\\") {
+            Self::new(format!("C:{current}"))
+        } else {
+            Self::new(current)
+        }
+    }
+
+    /// The full path of `path`; empty when the state cannot resolve it.
+    pub(crate) fn resolve(&self, path: &str) -> String {
+        if path.is_empty() {
+            return String::new();
+        }
+        // Extended/device prefixes are already absolute; Win32 does not apply ordinary DOS normalization.
+        if path.starts_with(r"\\?\") || path.starts_with(r"\\.\") {
+            return path.to_owned();
+        }
+        let path = path.replace('/', "\\");
+        let current = self.current.replace('/', "\\");
+        let absolute = if path.starts_with(r"\\") {
+            path
+        } else if has_drive(&path) {
+            if path.as_bytes().get(2) == Some(&b'\\') {
+                path
+            } else {
+                let drive = path.as_bytes()[0].to_ascii_uppercase();
+                let base = if has_drive(&current) && current.as_bytes()[0].to_ascii_uppercase() == drive {
+                    current.as_str()
+                } else {
+                    self.drives[usize::from(drive - b'A')].as_deref().unwrap_or("")
+                };
+                let tail = &path[2..];
+                if base.is_empty() {
+                    format!("{}\\{tail}", &path[..2])
+                } else if has_drive(base) && base.as_bytes().get(2) == Some(&b'\\') {
+                    format!("{}{}\\{tail}", &path[..2], base[2..].trim_end_matches('\\'))
+                } else {
+                    return String::new();
+                }
+            }
+        } else if path.starts_with('\\') {
+            let Some((root, _)) = root_and_tail(&current) else { return String::new() };
+            format!("{root}{path}")
+        } else {
+            if root_and_tail(&current).is_none() {
+                return String::new();
+            }
+            format!("{}\\{path}", current.trim_end_matches('\\'))
+        };
+        let Some((root, tail)) = root_and_tail(&absolute) else { return String::new() };
+        let trailing_separator = absolute.ends_with('\\');
+        let mut parts = Vec::new();
+        for part in tail.split('\\') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                part => parts.push(part),
+            }
+        }
+        let mut result = String::with_capacity(absolute.len() + 1);
+        result.push_str(root);
+        if has_drive(root) || !parts.is_empty() || trailing_separator {
+            result.push('\\');
+        }
+        for (index, part) in parts.iter().enumerate() {
+            if index != 0 {
+                result.push('\\');
+            }
+            result.push_str(part);
+        }
+        if trailing_separator && !result.ends_with('\\') {
+            result.push('\\');
+        }
+        result
+    }
+}
+
+fn has_drive(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Separates a drive/UNC root from its path without allowing `..` to consume a share name.
+fn root_and_tail(path: &str) -> Option<(&str, &str)> {
+    if has_drive(path) && path.as_bytes().get(2) == Some(&b'\\') {
+        return Some((&path[..2], &path[3..]));
+    }
+    let unc = path.strip_prefix(r"\\")?;
+    let server_end = unc.find('\\')?;
+    if server_end == 0 {
+        return None;
+    }
+    let share = &unc[server_end + 1..];
+    let share_end = share.find('\\').unwrap_or(share.len());
+    if share_end == 0 {
+        return None;
+    }
+    let root_end = 2 + server_end + 1 + share_end;
+    Some((&path[..root_end], path.get(root_end + 1..).unwrap_or("")))
 }

@@ -240,7 +240,7 @@ impl NetworkClient {
         self.lib.set_board_info(board);
     }
 
-    /// `0x14025A140`: enables or disables the periodic QueryCampaignInfo / SendPlayLog scheduling.
+    /// `0x14025A140`: permits periodic QueryCampaignInfo refresh/retry, not SendPlayLog scheduling.
     pub fn set_periodic(&mut self, enabled: bool) {
         self.periodic = enabled;
     }

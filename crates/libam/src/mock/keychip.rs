@@ -6,13 +6,15 @@
 //! pipeline. The device answers what libam sends: the availability check, the NVRAM geometry and access, the
 //! billing counters and their signed updates, the CA certificate and public key requests, the trace log
 //! (read, write, logical erase, sector erase, restore) and the Auth 2.0 start and packet requests.
+//! Like the OS driver, a completion returns the retained output capacity and a separate transferred byte count;
+//! bytes outside the emulated reply remain those supplied by the caller.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::platform::keychip::{TRACE_CAPACITY, ioctl, last_error};
-use backend::keychip::{Failure, KeychipDriver, OpenError, Poll, Property, PropertyError, Request, SubmitError};
+use backend::keychip::{Failure, KeychipDriver, OpenError, Poll, Property, PropertyError, Reply, Request, SubmitError};
 
 /// One trace record.
 type Record = [u8; 60];
@@ -73,8 +75,8 @@ impl Default for SimKeychip {
 
 impl SimKeychip {
     /// The default cabinet keychip: game id `SDAA`, keychip id `A63E-01E12345678`, model 1, region 1 (raw), system
-    /// flags allowing ALL.Net, accounting and the title router, two NVRAM areas of 4096 bytes, play count 0, play
-    /// limit 1000, near-full threshold 10 and an empty trace log.
+    /// flags allowing ALL.Net, accounting and the title router, subnet `192.168.0.0`, two NVRAM areas of 4096
+    /// bytes, play count 0, play limit 1000, near-full threshold 10 and an empty trace log.
     pub fn new() -> Self {
         let mut properties = HashMap::new();
         properties.insert("gameId".to_owned(), Property::Binary(b"SDAA".to_vec()));
@@ -82,7 +84,7 @@ impl SimKeychip {
         properties.insert("modelType".to_owned(), Property::Dword(1));
         properties.insert("region".to_owned(), Property::Dword(1));
         properties.insert("systemFlag".to_owned(), Property::Dword(0x34));
-        properties.insert("serverIpIpv4".to_owned(), Property::Binary(vec![192, 168, 0, 1]));
+        properties.insert("serverIpIpv4".to_owned(), Property::Binary(vec![192, 168, 0, 0]));
         Self {
             device: Rc::new(RefCell::new(Device {
                 properties,
@@ -341,11 +343,12 @@ impl KeychipDriver for SimKeychip {
         let Some(request) = self.pipeline.in_flight.take() else {
             return Poll::Done(Err(Failure { last_error: 6 }));
         };
-        let mut reply = device.reply(&request);
-        if let Ok(bytes) = &mut reply {
-            bytes.truncate(request.output_len);
-        }
-        Poll::Done(reply)
+        Poll::Done(device.reply(&request).map(|bytes| {
+            let transferred = bytes.len().min(request.output.len());
+            let mut output = request.output;
+            output[..transferred].copy_from_slice(&bytes[..transferred]);
+            Reply { output, transferred }
+        }))
     }
 
     fn property(&mut self, name: &str) -> Result<Property, PropertyError> {

@@ -243,15 +243,17 @@ pub enum Kind {
 
 /// The text of an accepted HTTP answer (`alAbExCmnCheckResponse`, `allnet.md` 5 5.1), or the library error.
 pub fn check_response(raw: &[u8], kind: Kind) -> Result<Vec<u8>, i32> {
+    let framed = super::exchange::parse_http(raw)?;
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map(|at| (at, 4))
         .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|at| (at, 2)));
-    let (head, body) = match split {
-        Some((at, len)) => (&raw[..at], &raw[at + len..]),
-        None => (raw, &raw[raw.len()..]),
+    let head = match split {
+        Some((at, _)) => &raw[..at],
+        None => raw,
     };
+    let body = framed.body.as_slice();
     let head = String::from_utf8_lossy(head);
     let mut lines = head.lines();
     let status = lines.next().unwrap_or_default();
@@ -277,9 +279,6 @@ pub fn check_response(raw: &[u8], kind: Kind) -> Result<Vec<u8>, i32> {
             encoded = true;
             break;
         }
-    }
-    if body.len() > RESPONSE_LIMIT {
-        return Err(-11);
     }
     if !encoded {
         return Ok(body.to_vec());
@@ -418,32 +417,10 @@ fn find(text: &[u8], key: &str) -> Option<usize> {
     text.windows(key.len()).position(|w| w == key.as_bytes())
 }
 
-/// The `strtol`-style prefix of `text`: value and the rest.
-fn strtol(text: &[u8]) -> (i64, &[u8]) {
-    let mut at = 0;
-    while text.get(at).is_some_and(|c| c.is_ascii_whitespace()) {
-        at += 1;
-    }
-    let negative = text.get(at) == Some(&b'-');
-    if matches!(text.get(at), Some(b'-' | b'+')) {
-        at += 1;
-    }
-    let digits = at;
-    let mut value: i64 = 0;
-    while let Some(digit) = text.get(at).filter(|c| c.is_ascii_digit()) {
-        value = value.saturating_mul(10).saturating_add(i64::from(digit - b'0'));
-        at += 1;
-    }
-    if at == digits {
-        return (0, text);
-    }
-    (if negative { -value } else { value }, &text[at..])
-}
-
 /// `0x1403F77E0`: the `stat=` / `result=` check.
 fn check_result_key(text: &[u8], key: &str) -> i32 {
     let Some(at) = find(text, key) else { return -44 };
-    let (value, rest) = strtol(&text[at + key.len()..]);
+    let (value, rest) = crate::util::strtol(&text[at + key.len()..], 10);
     if !matches!(rest.first(), None | Some(b'&' | 0)) {
         return -44;
     }
@@ -458,7 +435,7 @@ fn check_result_key(text: &[u8], key: &str) -> i32 {
 }
 
 fn notice_code(value: i32, text: &[u8], key: &str) -> i64 {
-    let at = find(text, key).map(|at| strtol(&text[at + key.len()..]).0);
+    let at = find(text, key).map(|at| crate::util::strtol(&text[at + key.len()..], 10).0);
     match (value, at) {
         (-40, _) => -1,
         (-41, _) => -2,
@@ -604,26 +581,30 @@ pub fn parse_dl_order(text: &[u8]) -> Result<Response, i32> {
 }
 
 impl Response {
-    /// `alAbExGetValue(index)`: the value after the first occurrence of the key, empty when absent.
-    pub fn value(&self, index: usize) -> Vec<u8> {
-        let key = if self.title { TITLE_KEYS } else { NORMAL_KEYS }.get(index).copied().unwrap_or_default();
-        match find(&self.text, key) {
+    /// `alAbExGetValue(index)`: a borrowed C-string field, rejecting values that do not fit with a NUL.
+    pub fn value(&self, index: usize, capacity: usize) -> Result<&[u8], i32> {
+        let key = if self.title { TITLE_KEYS } else { NORMAL_KEYS }.get(index).copied().ok_or(-97)?;
+        if capacity == 0 {
+            return Err(-97);
+        }
+        let value = match find(&self.text, key) {
             Some(at) => {
                 let rest = &self.text[at + key.len()..];
-                rest[..rest.iter().position(|&c| c == 0).unwrap_or(rest.len())].to_vec()
+                &rest[..rest.iter().position(|&c| c == 0).unwrap_or(rest.len())]
             }
-            None => Vec::new(),
-        }
+            None => &[],
+        };
+        if value.len() >= capacity { Err(-97) } else { Ok(value) }
     }
 
-    /// `alAbExGetDlUri`: the text after the first `uri=`.
-    pub fn dl_uri(&self) -> Vec<u8> {
+    /// `alAbExGetDlUri`: borrows the raw C-string bytes after the first `uri=`.
+    pub fn dl_uri(&self) -> &[u8] {
         match find(&self.text, "uri=") {
             Some(at) => {
                 let rest = &self.text[at + 4..];
-                rest[..rest.iter().position(|&c| c == 0).unwrap_or(rest.len())].to_vec()
+                &rest[..rest.iter().position(|&c| c == 0).unwrap_or(rest.len())]
             }
-            None => Vec::new(),
+            None => &[],
         }
     }
 }

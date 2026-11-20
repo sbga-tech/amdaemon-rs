@@ -89,9 +89,9 @@ fn load(text: &str) -> Loaded {
         exe_dir: &exe_dir,
         merged_dump_path: "",
     };
-    let mut loader = FileConfigLoader::new();
+    let mut loader = FileConfigLoader::new(Box::new(backend::fs::NativeFs));
     let loaded = loader.load(&request);
-    let loaded = loaded.unwrap_or_else(|| panic!("load failed: {}", loader.error().expect("error")));
+    let loaded = loaded.unwrap_or_else(|error| panic!("load failed: {error}"));
     Loaded { _dir: dir, exe_dir, loader, loaded }
 }
 
@@ -264,7 +264,32 @@ fn a_converter_failure_fails_the_conversion() {
 
 #[test]
 fn convert_without_a_loaded_document_fails() {
-    let mut loader = FileConfigLoader::new();
+    let mut loader = FileConfigLoader::new(Box::new(backend::fs::NativeFs));
     let mut app_config = CabinetAppConfig::default();
     assert!(!loader.convert(&LoadedConfig::default(), "C:\\app\\", &mut app_config));
+}
+
+#[test]
+fn fixed_text_copies_truncate_before_defaulting_and_converter_filtering() {
+    let mut source = load(
+        r#"{
+        "common":{"language":"\u0000english","custom_resource_id":["\u0000skip","id\u0000suffix"]},
+        "usb_io":{"firmware_path":"usb/fw\u0000suffix","node":[{"id":0,"pwm_cycle":8,"required_function":{"pwm_output":{"slot":1}}}]},
+        "network":{},
+        "allnet_auth":{"support_line":{"broadband":true}},
+        "aime":{"unit":[{"port":1,"id":1}],"firmware_path":["\u0000skip","aime/fw\u0000suffix"]},
+        "aimepay":{"resource_path":"res\u0000suffix","display_port":2,"coin_item_id":["\u0000skip","coin\u0000suffix"]}
+    }"#,
+    );
+    let (am, _) = converted(&mut source);
+    assert_eq!(am.common.resource.language.as_str(), "japanese");
+    let custom = am.common.resource.custom_resource.as_slice();
+    assert_eq!(custom.len(), 1);
+    assert_eq!(custom[0].as_str(), "id");
+    assert_eq!(am.usbio.firmware_path.as_str(), "usb\\fw");
+    let firmware = am.aime.firmware_paths.as_slice();
+    assert_eq!(firmware.len(), 1);
+    assert_eq!(firmware[0].as_str(), "aime\\fw");
+    assert_eq!(am.aimepay.coin_item_id.as_slice().len(), 1);
+    assert_eq!(am.aimepay.coin_item_id.as_slice()[0].as_str(), "coin");
 }

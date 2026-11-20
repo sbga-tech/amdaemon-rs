@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::system::{ComputerName, PrivilegeError};
 use crate::{SystemActions, SystemError, TimeZoneInformation, WallTime};
 
 /// What the simulated system actions recorded.
@@ -17,12 +18,16 @@ pub struct SimSystemState {
     pub local_times: Vec<WallTime>,
     /// Time-zone changes in order.
     pub time_zones: Vec<TimeZoneInformation>,
-    /// The computer name reported.
-    pub computer_name: Option<String>,
+    /// Raw computer-name bytes and the reported ANSI byte count.
+    pub computer_name: Option<ComputerName>,
     /// The process environment: only the variables set here exist (see [`SimSystem::set_env`]).
     pub env: HashMap<String, String>,
     /// Makes every action fail.
     pub fail: bool,
+    /// Fails shutdown privilege preparation before the reboot request.
+    pub reboot_preparation_failure: Option<PrivilegeError>,
+    /// Fails time-zone privilege preparation before the setter.
+    pub time_zone_preparation_failure: Option<PrivilegeError>,
 }
 
 /// Recording system actions for tests.
@@ -45,7 +50,11 @@ impl SimSystem {
 }
 
 impl SystemActions for SimSystem {
-    fn reboot(&mut self) -> Result<(), SystemError> {
+    fn prepare_reboot(&mut self) -> Result<(), PrivilegeError> {
+        self.state.borrow().reboot_preparation_failure.map_or(Ok(()), Err)
+    }
+
+    fn request_reboot(&mut self) -> Result<(), SystemError> {
         let mut state = self.state.borrow_mut();
         state.reboots += 1;
         if state.fail { Err(SystemError::Failed(5)) } else { Ok(()) }
@@ -69,7 +78,11 @@ impl SystemActions for SimSystem {
         Ok(())
     }
 
-    fn set_time_zone(&mut self, zone: &TimeZoneInformation) -> Result<(), SystemError> {
+    fn prepare_time_zone(&mut self) -> Result<(), PrivilegeError> {
+        self.state.borrow().time_zone_preparation_failure.map_or(Ok(()), Err)
+    }
+
+    fn apply_time_zone(&mut self, zone: &TimeZoneInformation) -> Result<(), SystemError> {
         let mut state = self.state.borrow_mut();
         if state.fail {
             return Err(SystemError::Failed(5));
@@ -78,8 +91,10 @@ impl SystemActions for SimSystem {
         Ok(())
     }
 
-    fn computer_name(&mut self) -> Option<String> {
-        self.state.borrow().computer_name.clone()
+    fn finish_time_zone(&mut self) {}
+
+    fn computer_name(&mut self) -> Option<ComputerName> {
+        self.state.borrow().computer_name
     }
 
     fn env_var(&self, name: &str) -> Option<String> {

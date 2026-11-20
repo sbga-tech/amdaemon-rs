@@ -1,10 +1,11 @@
 use crate::config::{AmConfig, WideStr};
 
 use super::*;
-use crate::mock::{SimBackend, SimClock};
+use crate::mock::SimBackend;
 use crate::module::EventQueue;
 use crate::nvram::NvramContext;
 use crate::util::game_id;
+use backend::mock::SimClock;
 use backend::mock::SimHttp;
 use backend::{Backend, HttpResponse};
 
@@ -112,7 +113,7 @@ fn a_system_info_failure_latches_error_4105_and_stays_set_up() {
         assert!(!rig.abaas.is_alive());
         // Operating continues on the next frames without requests.
         rig.update(&LogInputs { app_allowed: true, ..inputs() });
-        assert!(rig.http.requests().is_empty());
+        assert!(rig.http.curl_requests().is_empty());
     }
 }
 
@@ -123,7 +124,7 @@ fn a_disabled_manager_is_ready_and_does_nothing() {
     rig.update(&LogInputs { app_allowed: true, ..inputs() });
     assert!(rig.abaas.main_folder().is_none());
     assert!(!rig.host(r"Y:\SDEY\abaas\").exists());
-    assert!(rig.http.requests().is_empty());
+    assert!(rig.http.curl_requests().is_empty());
     assert!(!rig.abaas.enabled());
 }
 
@@ -132,10 +133,10 @@ fn the_server_is_polled_only_while_the_link_is_allowed_and_the_application_runs(
     let mut rig = rig(true);
     rig.ready();
     rig.update(&inputs());
-    assert!(rig.http.requests().is_empty());
+    assert!(rig.http.curl_requests().is_empty());
 
     rig.update(&LogInputs { app_allowed: true, ..inputs() });
-    let requests = rig.http.requests();
+    let requests = rig.http.curl_requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].url, "http://SDEY.amlog.sys-all.net/api/polling");
 
@@ -145,11 +146,11 @@ fn the_server_is_polled_only_while_the_link_is_allowed_and_the_application_runs(
     rig.update(&LogInputs { app_allowed: true, ..inputs() });
     rig.clock.advance_ms(3_600_000);
     rig.update(&LogInputs { app_allowed: true, ..inputs() });
-    assert_eq!(rig.http.requests().len(), 1);
+    assert_eq!(rig.http.curl_requests().len(), 1);
 
     rig.abaas.refresh_idle(true);
     rig.update(&LogInputs { app_allowed: true, ..inputs() });
-    assert_eq!(rig.http.requests().len(), 2);
+    assert_eq!(rig.http.curl_requests().len(), 2);
 }
 
 #[test]

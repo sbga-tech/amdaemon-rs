@@ -4,9 +4,9 @@
 //! configured resource folder. Each file is a JSON array of items or the string table of a PE module. Items are
 //! kept sorted by `(number << 16) | sub`; a later file overrides an earlier item with the same key.
 //!
-//! Deviations from the original, all on inputs the original handles by crashing or by undefined behaviour:
-//! * a file of 64 KiB or more is not a JSON file (the original aborts the process), so a PE module of that
-//!   size is read as a PE module straight away;
+//! Every file is probed as JSON first, regardless of extension. A successful full 64-KiB probe is a
+//! nonreturning security failure, before format fallback (`0x140283040`, `FAST_FAIL_RANGE_CHECK_FAILURE`).
+//! Other deviations on inputs the original handles by crashing or by undefined behaviour:
 //! * a JSON `reset` name of more than 31 UTF-16 units is an invalid element (the original most likely maps it to
 //!   the empty name, `any`);
 //! * a JSON file with invalid UTF-8 outside strings or inside them is rejected as a whole, the original skips
@@ -14,6 +14,7 @@
 //! * a PE string without a `tag=` segment, or with a tag of more than 31 units, has the empty tag;
 //! * of several language entries of one string-table block the neutral one, else the first, is read.
 
+use std::io::Read;
 use std::path::PathBuf;
 
 use crate::config::AmConfig;
@@ -21,10 +22,11 @@ use crate::error::{FATAL_MESSAGE_UNITS, FatalError};
 use serde_json::Value;
 
 use backend::Fs;
+use backend::fs::{FileAccess, FileDisposition, FileOpen, ShareMode};
 
 /// Hard capacity of one resource (`error.md` 1.3).
 pub const ITEM_CAPACITY: usize = 222;
-/// A JSON file of this many bytes or more is not read as JSON (`error.md` 5.1).
+/// A full JSON probe of this many bytes terminates the process (`error.md` 5.1).
 const MAX_JSON_BYTES: usize = 0x10000;
 /// Units of a path including the terminator (`wchar[260]`).
 const PATH_UNITS: usize = 260;
@@ -161,7 +163,10 @@ fn json_item(element: &Value) -> Option<Parsed> {
 /// `loadJson` (`0x140282150`). `false` fails the attempt: not JSON, root not an array, or the resource is full.
 fn load_json(bytes: &[u8], resource: &mut ErrorResource, filters: &Filters) -> bool {
     if bytes.len() >= MAX_JSON_BYTES {
-        return false;
+        // The original's range check fails fast here (`FAST_FAIL_RANGE_CHECK_FAILURE`). It must not become a resource
+        // error or a PE fallback. std's abort is a Windows fast fail too (status 0xC0000409, no handlers run); only
+        // the reason in crash reports differs.
+        std::process::abort();
     }
     let Ok(Value::Array(elements)) = serde_json::from_slice::<Value>(bytes) else {
         return false;
@@ -370,11 +375,22 @@ fn load_pe(bytes: &[u8], resource: &mut ErrorResource, filters: &Filters) -> boo
         .all(|(item, tag)| resource.add(item, &tag, filters))
 }
 
-/// One path (`0x140281DD0`): the JSON attempt first, the PE attempt when it fails.
-fn load_file(path: &std::path::Path, resource: &mut ErrorResource, filters: &Filters) -> bool {
-    let Ok(bytes) = std::fs::read(path) else {
+/// One path (`0x140281DD0`): a bounded JSON probe first, then PE fallback only after a nonfatal failure. The open
+/// goes through [`Fs`] so EWF interception applies to it.
+fn load_file(paths: &dyn Fs, path: &std::path::Path, resource: &mut ErrorResource, filters: &Filters) -> bool {
+    let read = FileOpen {
+        access: FileAccess::Read,
+        share: ShareMode::ALL,
+        disposition: FileDisposition::OpenExisting,
+        write_through: false,
+    };
+    let Ok(file) = paths.open(path, read) else {
         return false;
     };
+    let mut bytes = Vec::new();
+    if file.take(MAX_JSON_BYTES as u64).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
     load_json(&bytes, resource, filters) || load_pe(&bytes, resource, filters)
 }
 
@@ -456,7 +472,7 @@ impl ResourceSet {
         }
         full.push_str(name);
         let host = paths.map(&full);
-        host.is_file().then_some(host)
+        paths.metadata(&host).is_ok_and(|meta| meta.is_file()).then_some(host)
     }
 
     /// `loadError` / `loadWarning` (`0x140284560`, `0x1402849A0`): the required `<base>.<language>.dll|json`,
@@ -484,7 +500,7 @@ impl ResourceSet {
             &none
         };
         let mut resource = ErrorResource::default();
-        files.iter().all(|file| load_file(file, &mut resource, filters)).then_some(resource)
+        files.iter().all(|file| load_file(paths, file, &mut resource, filters)).then_some(resource)
     }
 
     /// The error resource when one is loaded.

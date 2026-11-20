@@ -1,6 +1,6 @@
 //! [`MemoryProtector`] doubles.
 
-use crate::protector::MemoryProtector;
+use crate::ipc::protector::MemoryProtector;
 
 /// [`MemoryProtector`] that leaves the bytes unchanged.
 #[derive(Debug, Clone, Copy, Default)]

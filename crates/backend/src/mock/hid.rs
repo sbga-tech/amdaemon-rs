@@ -11,7 +11,7 @@ use crate::hid::{HidBoard, HidBus, HidDevice, HidError, REPORT_LEN, Report};
 pub struct SimBoardState {
     /// Manufacturer string.
     pub manufacturer: String,
-    /// Product string (`I/O CONTROL BD ; ...`).
+    /// Product string (`I/O CONTROL BD;...`), with exact unpadded board type.
     pub product: String,
     /// The input report the board streams once per receive drain.
     pub latest: Report,
@@ -36,7 +36,7 @@ pub struct SimBoardState {
     served: bool,
 }
 
-/// The ASCII product string a board reports.
+/// The ASCII product string a board reports; board-type whitespace would make discovery reject it.
 pub fn product_string(
     board_no: &str,
     mode: u8,
@@ -46,7 +46,7 @@ pub fn product_string(
     config: u8,
     functions: &str,
 ) -> String {
-    format!("I/O CONTROL BD ;{board_no};{mode:X};{revision:X};{sum:X};{chip};{config:X};{functions}")
+    format!("I/O CONTROL BD;{board_no};{mode:X};{revision:X};{sum:X};{chip};{config:X};{functions}")
 }
 
 impl SimBoardState {

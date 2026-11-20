@@ -6,7 +6,7 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::tls::{AllnetTls, TlsError, TlsProvider};
+use crate::tls::{AllnetTls, SystemVerificationTime, TlsError, TlsOptions, TlsProvider, TlsTrust, VerificationTime};
 
 /// The computation of a [`Responder`].
 pub type Answer = dyn Fn(&[u8]) -> Vec<u8> + Send + Sync;
@@ -47,6 +47,10 @@ pub struct SimConnection {
     pub server_name: String,
     /// Whether the session was TLS.
     pub tls: bool,
+    /// Custom PEM trust source, or None for the platform store/plain TCP.
+    pub trust_pem: Option<Vec<u8>>,
+    /// Whether supplied staples must be validated.
+    pub ocsp: bool,
     /// Every byte the client wrote.
     pub written: Vec<u8>,
 }
@@ -56,6 +60,7 @@ struct SimState {
     scripts: VecDeque<Script>,
     connections: Vec<SimConnection>,
     anchors: Option<Vec<Vec<u8>>>,
+    time: Option<Arc<dyn VerificationTime>>,
 }
 
 /// The scripted in-memory server: each `connect` consumes the next [`Script`] (a connect without one fails with
@@ -99,6 +104,14 @@ impl TlsProvider for SimTls {
     fn trust_anchors(&self) -> Option<Vec<Vec<u8>>> {
         self.lock().anchors.clone()
     }
+
+    fn verification_time(&self) -> Arc<dyn VerificationTime> {
+        self.lock().time.clone().unwrap_or_else(|| Arc::new(SystemVerificationTime))
+    }
+
+    fn set_verification_time(&mut self, source: Arc<dyn VerificationTime>) {
+        self.lock().time = Some(source);
+    }
 }
 
 #[derive(Debug)]
@@ -121,6 +134,8 @@ impl SimSession {
             port,
             server_name: server_name.to_owned(),
             tls,
+            trust_pem: None,
+            ocsp: false,
             written: Vec::new(),
         });
         self.index = Some(state.connections.len() - 1);
@@ -135,15 +150,33 @@ impl AllnetTls for SimSession {
         &mut self,
         addr: Ipv4Addr,
         port: u16,
-        server_name: &str,
-        _trust_pem: &[u8],
+        options: TlsOptions<'_>,
         _timeout: Duration,
     ) -> Result<(), TlsError> {
-        self.attach(addr, port, server_name, true)
+        self.attach(addr, port, options.server_name, true)?;
+        if let Some(index) = self.index {
+            let mut state = self.shared.lock();
+            state.connections[index].trust_pem = match options.trust {
+                TlsTrust::WindowsRoot => None,
+                TlsTrust::Pem(pem) => Some(pem.to_vec()),
+            };
+            state.connections[index].ocsp = options.ocsp;
+        }
+        Ok(())
     }
 
     fn connect_plain(&mut self, addr: Ipv4Addr, port: u16, _timeout: Duration) -> Result<(), TlsError> {
         self.attach(addr, port, "", false)
+    }
+
+    fn set_io_timeout(&mut self, timeout: Duration) -> Result<(), TlsError> {
+        if self.index.is_none() {
+            return Err(TlsError::Closed);
+        }
+        if timeout.is_zero() {
+            return Err(TlsError::Timeout);
+        }
+        Ok(())
     }
 
     fn write(&mut self, data: &[u8]) -> Result<(), TlsError> {
@@ -170,6 +203,30 @@ impl AllnetTls for SimSession {
 
     fn peer_chain(&self) -> Vec<Vec<u8>> {
         self.script.chain.clone()
+    }
+
+    fn trust_anchors(&self) -> Vec<Vec<u8>> {
+        let Some(index) = self.index else { return Vec::new() };
+        let state = self.shared.lock();
+        match &state.connections[index].trust_pem {
+            Some(pem) => openssl::x509::X509::stack_from_pem(pem)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|cert| cert.to_der().ok())
+                .collect(),
+            None if state.connections[index].tls => state.anchors.clone().unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
+    fn trust_store(&self) -> Option<Arc<openssl::x509::store::X509Store>> {
+        let index = self.index?;
+        if !self.shared.lock().connections[index].tls {
+            return None;
+        }
+        crate::tls::store_from_der(&self.trust_anchors(), self.shared.verification_time().unix_seconds())
+            .ok()
+            .map(Arc::new)
     }
 
     fn close(&mut self) {

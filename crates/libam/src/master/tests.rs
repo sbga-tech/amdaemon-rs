@@ -66,6 +66,18 @@ fn line_longer_than_255_units_is_rejected() {
     assert_eq!(exit_request(&mut registry, 3, Some(&too_long)), exit_result::INVALID_PARAMETER);
 }
 
+#[test]
+fn allowed_full_width_message_keeps_enabled_launcher_handoff() {
+    let mut registry = SimRegistry::new();
+    let message = "。".repeat(100);
+    assert_eq!(exit_request(&mut registry, 1, Some(&format!("ERROR 0023\n{message}"))), 0);
+    assert_eq!(text(&registry, "NextProcess").as_deref(), Some(r"s:\sgsegaboot.exe"));
+    assert_eq!(
+        text(&registry, "SystemError").unwrap(),
+        format!("system_error=enable&error_number=23&message={message}&category=error\r\n")
+    );
+}
+
 fn finalized(master: &mut Master) -> (SimRegistry, Backend) {
     let dir = std::env::temp_dir();
     let (mut backend, sim) = SimBackend::new(dir);
@@ -128,6 +140,11 @@ fn detached_master_ignores_writers_and_writes_nothing() {
 fn app_loader_count_reads_the_launcher_dword() {
     let mut registry = SimRegistry::new();
     assert_eq!(Master::app_loader_count(&mut registry), 0);
+    assert_eq!(Master::try_app_loader_count(&mut registry), Err(backend::RegistryError::NotFound));
     registry.set(MASTER_KEY, "AppLoaderCount", RegValue::Dword(3));
     assert_eq!(Master::app_loader_count(&mut registry), 3);
+    assert_eq!(Master::try_app_loader_count(&mut registry), Ok(3));
+    registry.set(MASTER_KEY, "AppLoaderCount", RegValue::Text("3".into()));
+    assert_eq!(Master::try_app_loader_count(&mut registry), Err(backend::RegistryError::WrongType));
+    assert_eq!(Master::app_loader_count(&mut registry), 0);
 }

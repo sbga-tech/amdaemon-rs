@@ -2,11 +2,8 @@
 //! `0x14023E110`; network class `0x1403B3F70`, classification at IP_ADDRESS END): the eth0 properties, taken once
 //! the adapter answered, and the class of the address.
 
-use crate::network::{AmNetwork, PropertyBuffer};
-use backend::Backend;
-
-/// `amNetworkGetResult`: the request is still pending.
-const PENDING: i32 = 1;
+use super::auth::Auth;
+use crate::network::PropertyBuffer;
 
 /// The class of the adapter address (`N+236`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,44 +16,29 @@ pub enum NetClass {
     Keychip,
 }
 
+/// IP_ADDRESS classification compares against the setup-validated dongle snapshot, not live serverIpIpv4.
+pub(super) fn classify_address(buffer: &PropertyBuffer, keychip: u32, title_router: bool) -> NetClass {
+    if keychip == buffer.ip & buffer.mask {
+        NetClass::Keychip
+    } else if buffer.ip.to_le_bytes()[0] == 10 && !title_router {
+        NetClass::Net10
+    } else {
+        NetClass::Other
+    }
+}
+
 /// The eth0 properties and their class, filled once.
 #[derive(Debug, Default)]
 pub struct NetInfo {
-    issued: bool,
     record: Option<(PropertyBuffer, NetClass)>,
 }
 
 impl NetInfo {
-    /// One frame: asks the adapter for its properties, then reads them on success (`first success only`). A
-    /// failed or link-down answer asks again on the next frame. `title_router` is the router type 2.
-    pub fn step(&mut self, net: &mut AmNetwork, backend: &mut Backend, title_router: bool) {
-        if self.record.is_some() {
-            return;
+    /// Publishes the first validated eth0 answer from auth without issuing a competing process-wide request.
+    pub fn step(&mut self, auth: &Auth) {
+        if self.record.is_none() {
+            self.record = auth.network_info();
         }
-        if !self.issued {
-            self.issued = net.start_get_property(&backend.adapters) != PENDING;
-            return;
-        }
-        let result = net.result();
-        if result == PENDING {
-            return;
-        }
-        self.issued = false;
-        if result != 0 {
-            return;
-        }
-        let buffer = net.property();
-        if buffer.flags & PropertyBuffer::LINK_DOWN != 0 || buffer.ip == 0 {
-            return;
-        }
-        let class = if net.keychip_address(&mut *backend.registry) == (buffer.ip & buffer.mask) {
-            NetClass::Keychip
-        } else if buffer.ip.to_le_bytes()[0] == 10 && !title_router {
-            NetClass::Net10
-        } else {
-            NetClass::Other
-        };
-        self.record = Some((buffer, class));
     }
 
     /// The properties (slot 3: `+1172` flag set).
