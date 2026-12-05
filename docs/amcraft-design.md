@@ -1,0 +1,182 @@
+# amcraft design: crates, composition, distros and transports
+
+How amcraft's crates fit together, how a host composes the daemon or the game-side library from them, how a distro
+builds something runnable on them, and where transports plug in. The original's behaviour is specified in `spec/`;
+this document covers amcraft's own structure only.
+
+## Crates
+
+| crate | role |
+|---|---|
+| `backend` | The external interfaces of every amcraft crate that reads state it does not own: one trait per interface, each a Cargo feature, gathered in `Backend` (one public field per enabled interface). |
+| `amdaemon-proto` | The protocol both ends share (images, schemas, Messenger crypto, framing, streams) and the exchange seam `transport`, with the original's exchange `transport::amdipc`. |
+| `libam` | The libam layer on `Backend`; `Libam::ports()` gives every facade the daemon is built against as one `Ports` value. |
+| `amdaemon-server` | The daemon as a library: the App, the 27 controllers, the Manager hub, `run_process` (`wWinMain`) and the seams of the daemon's own services. It owns no process. |
+| `amdaemon-bin` | The process host: the Win32 window, console, fatal policy and launch lock, `run(machine, transport)`, and the plain `amdaemon` executable. |
+| `amdaemon-embed` | The embedded host: `start(machine, module path, arguments)` puts the daemon into a game's process and returns it with a `Client` on the same machine; the game calls `Daemon::step` in its frame. |
+| `amdaemon-client` | The game-side library: `Client::new(&Backend, ClientTransport)`, `Client::connect()`. |
+| `amdaemon-api` | `amdaemon_api.dll`: the original DLL's exports over the client. |
+
+```mermaid
+graph TD
+    backend
+    proto[amdaemon-proto] --> backend
+    libam --> backend
+    server[amdaemon-server] --> proto
+    server --> libam
+    bin[amdaemon-bin] --> server
+    bin --> proto
+    client[amdaemon-client] --> proto
+    client --> backend
+    api[amdaemon-api] --> client
+    embed[amdaemon-embed] --> server
+    embed --> bin
+    embed --> proto
+    embed --> client
+```
+
+`backend`'s features keep each consumer's build to what it uses: the client enables `clock` and `ipc` only, so it
+builds for `wasm32-unknown-unknown`; libam enables everything but `ipc`; `full` enables all. Features are additive, so
+a build that compiles several consumers together (a workspace or battery-included build) compiles the union.
+
+## Composition
+
+A daemon host (`amdaemon_bin::run`) composes the process in this order:
+
+```mermaid
+sequenceDiagram
+    participant D as distro
+    participant H as host
+    participant S as amdaemon-server
+    D->>H: run(machine, transport)
+    H->>D: machine()
+    Note over H: a failure ends the process with 1
+    H->>S: run_process: single-instance lock, command line
+    S->>H: build
+    H->>D: transport()
+    H->>S: AppServices::with_ports(system services, transport, Libam::new(backend).ports(), log)
+    S->>S: App::new, run, shutdown
+```
+
+`machine` runs before the entry point would, where an injected hook DLL installs its hooks, with the daemon's log
+already installed; `transport` runs behind the lock, where the original builds its IPC server and libam. On
+`Backend::default()` and with `amdaemon_bin::amdipc` this is the original's process: the plain `amdaemon` executable.
+
+The game side has no composition step of its own: `Client::connect()` takes the platform's clocks and the original's
+exchange on the platform's IPC objects. It uses each interface's own `native()` selection rather than
+`Backend::default()`, which in a feature-unified build would construct, and on Windows link, interfaces the game
+process never uses. A host with its own machine or exchange calls `Client::new(&backend, transport)`; the client keeps
+the interfaces it reads (the clocks).
+
+An embedded host (`amdaemon_embed::start`) composes both ends in the game's process, on the thread that calls it:
+
+```mermaid
+sequenceDiagram
+    participant G as game
+    participant E as amdaemon-embed
+    participant S as amdaemon-server
+    G->>E: start(machine, module path, arguments)
+    E->>E: single-instance lock
+    Note over E: held by another process: Client::connect(), no daemon
+    E->>G: machine()
+    E->>E: Client::new(&backend, amdipc on one LoopbackPlatform)
+    E->>S: compose: command line, Libam::new(backend).ports(), App::new
+    E->>S: App::start
+    E->>G: Daemon, Client
+    loop every game frame
+        G->>E: Daemon::step
+        G->>G: Client::execute
+    end
+```
+
+The module path is the path the daemon takes as its executable's: its default configuration and resources are found
+beside it and its log is named after it. The arguments are `amdaemon.exe`'s.
+
+| part of the daemon | in the embedded host |
+|---|---|
+| scheduling | the game's thread: `Daemon::step` runs one tick when the daemon's frame period has passed (66 Hz, 120 Hz with `-f`), so a faster game frame does not tick the daemon faster |
+| machine | composed once by `machine`; the client reads its clock |
+| exchange | `amdipc` on one `backend::ipc::LoopbackPlatform`: no operating-system object exists, so no other process can connect |
+| window, message pump, console | none: the game's message loop and console are untouched |
+| fatal condition | stops the daemon (`Status::Crashed`); the game keeps running |
+| log | the daemon's log file, written by a subscriber that is the default only during the daemon's calls; nothing global is installed |
+| single-instance lock | the lock of `amdaemon.exe`; while another process holds it, `start` returns `Client::connect()` and a daemon with `Status::External` |
+| end of the daemon | its loop finishing or a fatal condition destroys the App and releases the lock; the client then sees a daemon that is gone, as after a process exit |
+
+What the daemon blocks on, it blocks the game's frame on: libam flushes each NVRAM record write to disk in the tick
+that makes it, and its two `process::abort` calls (an out-of-range error resource, an oversized ICF record count) end
+the game's process.
+
+## Distros
+
+amcraft is an SDK: the libraries, the two hosts and the plain `amdaemon` executable. A distro is a separate Cargo
+project that depends on these crates and builds something runnable: a daemon on an emulated cabinet, a game with the
+daemon inside, a packaged release. It extends the daemon in ordinary Rust, compiled in; amcraft loads no extension at
+run time.
+
+| a distro chooses | how |
+|---|---|
+| the machine | a `Backend`: `Backend::default()` with fields replaced or wrapped, returned from the `machine` closure its host calls |
+| the exchange | the transport it passes to its host, matching the game side's (see [Transports](#transports)); `amdipc` on `ipc::native()`, or on `with_account(..)` of it where the game side opens its IPC objects for another account |
+| libam's facades | `libam::Ports` with ports wrapped before `AppServices::with_ports`, in its own composition over `run_process` (a process) or `compose` (a host that steps the App) |
+| the daemon's own services | `SystemServices`: `amdaemon_bin::system_services()`, or its own clock, window, console and fatal policy |
+
+What a daemon's distro changes, and where the game side gets the same part:
+
+| part | the distro can change it | the game side gets it from |
+|---|---|---|
+| the exchange and its IPC objects | only together with the game side | its own host, matching the daemon's (see [Transports](#transports)) |
+| the clock | yes | its own process |
+| the rest of the machine, and libam's facades | yes | the daemon, through the exchange |
+
+The client reads the clock of the process it runs in, as the original does. The exchange reads no clock, and the
+times the daemon produces reach the game as finished values, so the two clocks need not agree. A clock a distro gives
+the daemon does not reach a separate game process: that process's clock is its host's, or a hook DLL's inside it.
+
+## Transports
+
+The swap point is the exchange, not `backend`'s `IpcPlatform`: the original's exchange shares memory sections that a
+remote peer cannot map. Each end takes a bundle of the image exchange and the Backup records (`ServerTransport`,
+`ClientTransport`); the daemon's App and the client's controllers see only the traits.
+
+| transport | status |
+|---|---|
+| `amdipc` (relation table, Messengers over named pipes, ServerIO and Backup sections) | built; the only one an original `chusanApp.exe` speaks |
+| socket | not built |
+| direct (in-process function calls) | not built; an optimisation to build only if profiling asks for it |
+
+Where each part lives:
+
+| part | place |
+|---|---|
+| the exchange traits | `amdaemon_proto::transport` |
+| built-in transports | `amdaemon_proto::transport::<name>`, each its own Cargo feature once there is a second one: they share the crate's protocol internals (Messenger, framing, streams, the hello version check), and a wasm32 client drops the ones it cannot run |
+| their OS objects | `backend`: `ipc` for `amdipc` (`ipc::native()` between processes, one `ipc::LoopbackPlatform` inside a process), a socket interface for a socket transport, none for direct |
+| other transports | any crate implementing the traits |
+| the daemon's choice | the daemon host: `amdaemon_bin::run(machine, transport)`; the plain executable passes `amdaemon_bin::amdipc`, which is `amdipc` on `backend::ipc::native()` |
+| the game's choice | the game-side host: `Client::new(&backend, transport)`; `Client::connect()` is `amdipc` |
+| direct | the embedded host, which builds both ends as one pair and hands one to each end |
+
+The transport and its OS objects are chosen by the hosts of the two ends: a pair only works when both ends use the
+same transport on matching objects. A transport selectable at run time (socket) is read by both ends from one setting
+through one parser in `amdaemon-proto`, so the same text means the same transport on both sides; a mismatched pair
+never connects, which looks like a missing daemon. The setting is not a command-line option, because the original
+parser prints its usage on an unknown option and continues with the defaults. Where the setting lives is undecided.
+
+## Scenarios
+
+| scenario | status |
+|---|---|
+| 1. `amdaemon.exe` beside the game, on a cabinet or under a hook stack | built: the plain `amdaemon` executable, the original's imports |
+| 2. a daemon on an emulated cabinet instead of the hooks | a distro: it composes the emulation as its machine and passes it to `amdaemon_bin::run` |
+| 3. one battery-included executable | a distro with everything it needs compiled in |
+| 4. a swappable transport | the seam is built and chosen by the hosts; `amdipc` is its only implementation |
+| 5. the daemon in the game process (embedded) | built: `amdaemon-embed` (see [Composition](#composition)) |
+
+Not built for the embedded host: `amdaemon-api` as a library with the exports plus a thin package producing
+`amdaemon_api.dll`, which a game that calls the C exports needs to link the exports and the daemon together; and the
+direct transport.
+
+## CI
+
+TBD.
