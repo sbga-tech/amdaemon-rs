@@ -7,5 +7,5 @@
 #![windows_subsystem = "windows"]
 
 fn main() {
-    std::process::exit(amdaemon_bin::run(amdaemon_bin::amdipc));
+    std::process::exit(amdaemon_bin::run(|| Ok(backend::Backend::default()), amdaemon_bin::amdipc));
 }

@@ -1,5 +1,6 @@
 //! The process host of the `amdaemon` executable: the platform implementations of the daemon's own services, which
-//! the daemon library (`amdaemon-server`) only knows as seams, and [`run`], the process.
+//! the daemon library (`amdaemon-server`) only knows as seams, and [`run`], the daemon process on the machine its
+//! caller composes.
 //!
 //! | seam | Windows | elsewhere |
 //! |---|---|---|
@@ -8,7 +9,7 @@
 //! | [`FatalPolicy`](amdaemon_server::manager::FatalPolicy) | breakpoint, then abort | `StopDaemon` |
 //! | [`InstanceLock`](amdaemon_server::daemon::InstanceLock) | [`launch::LaunchChecker`]: the session-local `AM Daemon` mutex | a `named-lock` lock |
 //!
-//! Another host of the daemon library picks its own window, console and fatal policy but takes the same
+//! A host that embeds the daemon picks its own window, console and fatal policy but takes the same
 //! [`launch::LaunchChecker`], so two daemons never drive one cabinet. Every `unsafe` block of the crate is in the
 //! Win32 files, each with a `// SAFETY:` comment.
 
@@ -24,8 +25,6 @@ pub mod launch;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod window;
-
-use std::rc::Rc;
 
 use amdaemon_proto::transport::{ServerTransport, amdipc};
 use amdaemon_server::daemon::app::{AppServices, SystemServices};
@@ -62,27 +61,37 @@ pub fn system_services() -> SystemServices {
     }
 }
 
-/// The original's exchange with the game, `amdipc`, on `backend`'s IPC objects, for [`run`].
-pub fn amdipc(backend: &Backend) -> ServerTransport {
-    amdipc::server(Rc::clone(&backend.ipc))
+/// The original's exchange with the game, `amdipc`, on the platform's IPC objects for the current user: the
+/// transport of the `amdaemon` executable, for [`run`].
+pub fn amdipc() -> ServerTransport {
+    amdipc::server(backend::ipc::native())
 }
 
-/// The daemon process (`wWinMain`) on the platform's backend, exchanging with the game over what `transport` builds
-/// on that backend; returns the exit status.
+/// The daemon process (`wWinMain`) on the machine `machine` composes, exchanging with the game over what `transport`
+/// builds; returns the exit status.
 ///
-/// The `tracing` subscriber that writes the log is installed first. `transport`, libam and the controllers are built
-/// behind the single-instance lock, where the original builds its IPC server and libam. With [`amdipc`] this is the
-/// original's process.
-pub fn run(transport: impl FnOnce(&Backend) -> ServerTransport) -> i32 {
+/// The `tracing` subscriber that writes the log is installed first. `machine` then runs, where an injected hook DLL
+/// installs its hooks before the entry point; a failure ends the process with status 1 before the daemon starts.
+/// `transport` runs behind the single-instance lock, where the daemon builds its IPC server and libam. On
+/// [`Backend::default`] and with [`amdipc()`] this is the original's process.
+pub fn run(
+    machine: impl FnOnce() -> Result<Backend, Box<dyn std::error::Error>>,
+    transport: impl FnOnce() -> ServerTransport,
+) -> i32 {
     let environment = ProcessEnvironment::current();
     let log = LogPath::new(&environment.module_path);
     // The only subscriber of the process; installing it cannot fail.
     let _ = tracing::subscriber::set_global_default(log::subscriber(log.clone()));
-    // On Windows the default backend's normal PE imports are prerequisites even for a second process.
-    let backend = Backend::default();
+    let backend = match machine() {
+        Ok(backend) => backend,
+        Err(error) => {
+            tracing::error!(%error, "the machine cannot be composed");
+            return 1;
+        }
+    };
     run_process(environment, LaunchChecker::new, move || {
-        let transport = transport(&backend);
+        let transport = transport();
         let libam = libam::Libam::new(backend);
-        AppServices::with_ports(system_services(), transport, libam.ports(), log)
+        Ok(AppServices::with_ports(system_services(), transport, libam.ports(), log))
     })
 }

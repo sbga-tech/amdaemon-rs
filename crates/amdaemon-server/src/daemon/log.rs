@@ -169,11 +169,19 @@ impl<'a> MakeWriter<'a> for LogPath {
 /// file `log` names and printed to stdout, which the console opened by `-w` or a developer dongle shows.
 /// Timestamps are local time.
 pub fn subscriber(log: LogPath) -> impl Subscriber + Send + Sync {
+    layered(log, true)
+}
+
+pub fn file_subscriber(log: LogPath) -> impl Subscriber + Send + Sync {
+    layered(log, false)
+}
+
+fn layered(log: LogPath, stdout: bool) -> impl Subscriber + Send + Sync {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
     tracing_subscriber::registry()
         .with(filter)
         .with(fmt::layer().with_timer(ChronoLocal::rfc_3339()).with_writer(log))
-        .with(fmt::layer().with_timer(ChronoLocal::rfc_3339()).with_writer(io::stdout))
+        .with(stdout.then(|| fmt::layer().with_timer(ChronoLocal::rfc_3339()).with_writer(io::stdout)))
 }
 
 /// `GetFullPathNameW`; empty when the call fails.

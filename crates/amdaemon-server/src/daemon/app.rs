@@ -145,6 +145,7 @@ pub struct App {
     frame_high: bool,
     /// A fatal condition ended the process in the original; nothing runs after it.
     crashed: bool,
+    last_tick: Option<i64>,
 }
 
 impl fmt::Debug for App {
@@ -205,6 +206,7 @@ impl App {
             window,
             frame_high: false,
             crashed: false,
+            last_tick: None,
         })
     }
 
@@ -252,14 +254,31 @@ impl App {
         Ok(())
     }
 
-    /// One unpaced pass of the main loop without the message pump: the loop's stop checks, then one tick. After
-    /// [`Step::Finished`] the host runs [`Self::shutdown`]; after [`Step::Crashed`] nothing runs.
+    /// One pass of the main loop without the message pump and the sleep: the loop's stop checks, then one tick when
+    /// the frame period has passed since the last one. After [`Step::Finished`] the host runs [`Self::shutdown`];
+    /// after [`Step::Crashed`] nothing runs.
     pub fn step(&mut self) -> Step {
         if let Some(end) = self.end_of_loop(false) {
             return end;
         }
+        let (_, period) = self.pace();
+        self.tick_when_due(period);
+        Step::Running
+    }
+
+    fn pace(&self) -> (i64, i64) {
+        let frequency = self.clock.frequency();
+        (frequency, frequency / if self.frame_high { FRAME_RATE_HIGH } else { FRAME_RATE })
+    }
+
+    fn tick_when_due(&mut self, period: i64) -> Option<i64> {
+        let now = self.clock.now();
+        if self.last_tick.is_some_and(|last| now.saturating_sub(last) < period) {
+            return None;
+        }
         self.tick();
-        Step::Ran
+        self.last_tick = Some(now);
+        Some(now)
     }
 
     /// The loop's exit checks, in the original's order: a fatal condition, then the continue predicate, then a
@@ -295,11 +314,7 @@ impl App {
 
     /// `App::execute` (`0x1400025C0`): the main loop.
     fn execute(&mut self) {
-        let frequency = self.clock.frequency();
-        let period = frequency / if self.frame_high { FRAME_RATE_HIGH } else { FRAME_RATE };
-        // The native clock is already running at entry; a host-relative epoch must not delay frame 1.
-        let mut last_tick = None;
-        let mut sleep_ms = 0_u32;
+        let (frequency, period) = self.pace();
         let mut quit = false;
         loop {
             if self.end_of_loop(quit).is_some() {
@@ -308,19 +323,19 @@ impl App {
             if self.window.pump() == MessagePump::Quit {
                 quit = true;
             }
-            let now = self.clock.now();
-            let due = last_tick.is_none_or(|last| now.saturating_sub(last) >= period);
-            if due {
-                self.tick();
-                last_tick = Some(now);
-                let after = self.clock.now();
-                let remaining = span_micros(now.saturating_add(period), after, frequency).unwrap_or_else(|| {
-                    tracing::error!(frequency, "the clock span of the frame does not fit in microseconds");
-                    0
-                });
-                sleep_ms = u32::try_from((remaining / 1000).max(1)).unwrap_or(u32::MAX);
-            }
-            self.clock.sleep(if due { sleep_ms } else { 0 });
+            let sleep_ms = match self.tick_when_due(period) {
+                Some(started) => {
+                    let after = self.clock.now();
+                    let remaining =
+                        span_micros(started.saturating_add(period), after, frequency).unwrap_or_else(|| {
+                            tracing::error!(frequency, "the clock span of the frame does not fit in microseconds");
+                            0
+                        });
+                    u32::try_from((remaining / 1000).max(1)).unwrap_or(u32::MAX)
+                }
+                None => 0,
+            };
+            self.clock.sleep(sleep_ms);
         }
     }
 
@@ -380,8 +395,8 @@ impl App {
 /// What one [`App::step`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
-    /// One tick ran; the loop continues.
-    Ran,
+    /// The loop continues.
+    Running,
     /// The loop's continue predicate ended it; the host runs [`App::shutdown`].
     Finished,
     /// A fatal condition stopped the daemon; nothing more runs.

@@ -1,6 +1,6 @@
 [package]
 name = "amdaemon-bin"
-description = "The amdaemon executable: the daemon library on the platform's process services and backend"
+description = "The amdaemon process host and executable: the daemon library on the platform's process services and backend"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -20,7 +20,7 @@ mod stdio;
 
 use std::ffi::OsString;
 
-use crate::daemon::app::{App, AppServices};
+use crate::daemon::app::{App, AppServices, RegistryError};
 use crate::daemon::args::{ArgumentsParser, USAGE};
 
 /// Session-local single-instance mutex name (`0x1405BCB70`), without a namespace prefix.
@@ -65,6 +65,27 @@ impl ProcessEnvironment {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ComposeError {
+    #[error("the daemon cannot be composed")]
+    Build(#[source] Box<dyn std::error::Error>),
+    #[error(transparent)]
+    Registry(#[from] RegistryError),
+}
+
+pub fn compose(
+    argv: &[OsString],
+    module_path: &str,
+    build: impl FnOnce() -> Result<AppServices, Box<dyn std::error::Error>>,
+) -> Result<(App, ArgumentsParser), ComposeError> {
+    let mut parser = ArgumentsParser::new();
+    if parser.parse(argv, module_path).is_err() {
+        stdio::print_stderr(USAGE);
+    }
+    let app = App::new(build().map_err(ComposeError::Build)?)?;
+    Ok((app, parser))
+}
+
 /// `wWinMain` (`0x140013360`).
 ///
 /// 1. The launch guard: `lock` opens the lock named by the environment; when it is not acquired the result is
@@ -75,34 +96,33 @@ impl ProcessEnvironment {
 ///    destroyed (its shutdown sequence runs a second time here).
 /// 4. The result is 0 whatever [`App::run`] returned.
 ///
-/// The only other result, 1, is reported when `build` returns controllers that are not the 27 of the registry in
-/// registry order (a construction bug that the original cannot have).
+/// The only other result, 1, is reported when `build` fails (the host's composition) or
+/// returns controllers that are not the 27 of the registry in registry order (a construction bug that the original
+/// cannot have).
 pub fn run_process<L: InstanceLock>(
     env: ProcessEnvironment,
     lock: impl FnOnce(&str) -> L,
-    build: impl FnOnce() -> AppServices,
+    build: impl FnOnce() -> Result<AppServices, Box<dyn std::error::Error>>,
 ) -> i32 {
     let ProcessEnvironment { argv, module_path, instance_name } = env;
     let guard = lock(&instance_name);
     if !guard.is_first() {
         return EXIT_ALREADY_RUNNING;
     }
-
-    let mut parser = ArgumentsParser::new();
-    if parser.parse(&argv, &module_path).is_err() {
-        stdio::print_stderr(USAGE);
-    }
-
-    match App::new(build()) {
-        Ok(mut app) => {
+    match compose(&argv, &module_path, build) {
+        Ok((mut app, parser)) => {
             let _ = app.run(&parser);
+            0
         }
-        Err(error) => {
+        Err(ComposeError::Build(error)) => {
+            tracing::error!(%error, "the daemon cannot be composed");
+            1
+        }
+        Err(ComposeError::Registry(error)) => {
             stdio::print_stderr(&format!("{error}\n"));
-            return 1;
+            1
         }
     }
-    0
 }
 
 #[cfg(test)]
@@ -140,7 +160,7 @@ mod tests {
             },
             move || {
                 *flag.borrow_mut() = true;
-                Fixture::new().into_services()
+                Ok(Fixture::new().into_services())
             },
         );
         assert_eq!(code, EXIT_ALREADY_RUNNING);
@@ -152,7 +172,7 @@ mod tests {
         let mut fixture = Fixture::new();
         fixture.window.creatable = false;
         let trace = fixture.trace.clone();
-        let code = run_process(environment(&[]), |_| Lock(true), move || fixture.into_services());
+        let code = run_process(environment(&[]), |_| Lock(true), move || Ok(fixture.into_services()));
         assert_eq!(code, 0, "App::run returned 1 (window creation failed) but wWinMain still returns 0");
         let lines = mock::lines(&trace);
         assert_eq!(lines.iter().filter(|line| *line == "window.create").count(), 1);
@@ -177,7 +197,8 @@ mod tests {
         fixture.interface.init = Some(Ok(vec![LibamEvent::ChangeState(ProcessState(3))]));
         fixture.window.pump = [MessagePump::Idle, MessagePump::Idle, MessagePump::Quit].into();
         let trace = fixture.trace.clone();
-        let code = run_process(environment(&["-w", "maybe", "-f"]), |_| Lock(true), move || fixture.into_services());
+        let code =
+            run_process(environment(&["-w", "maybe", "-f"]), |_| Lock(true), move || Ok(fixture.into_services()));
         assert_eq!(code, 0);
         let ticks = mock::lines(&trace).iter().filter(|line| *line == "am.execute").count();
         assert_eq!(ticks, 1, "a failed parse assigns nothing, so -f is not applied and the loop runs at 66 Hz");
