@@ -1,0 +1,25 @@
+[package]
+name = "amdaemon-embed"
+description = "The amdaemon daemon inside a game process: one machine for both ends, stepped in the game's frame"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+amdaemon-server.workspace = true
+amdaemon-bin.workspace = true
+amdaemon-proto.workspace = true
+amdaemon-client.workspace = true
+backend = { workspace = true, features = ["clock", "ipc"] }
+libam.workspace = true
+thiserror = "2"
+tracing.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

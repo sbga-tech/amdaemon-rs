@@ -94,6 +94,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "amdaemon-embed"
+version = "0.1.0"
+dependencies = [
+ "amdaemon-bin",
+ "amdaemon-client",
+ "amdaemon-proto",
+ "amdaemon-server",
+ "backend",
+ "libam",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "amdaemon-proto"
 version = "0.1.0"
 dependencies = [

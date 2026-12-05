@@ -1,0 +1,148 @@
+use std::ffi::OsString;
+use std::rc::Rc;
+
+use amdaemon_bin::launch::LaunchChecker;
+use amdaemon_client::Client;
+use amdaemon_proto::transport::amdipc;
+use amdaemon_server::daemon::app::{App, AppServices, Step, SystemServices};
+use amdaemon_server::daemon::arcade::InitializeFailed;
+use amdaemon_server::daemon::clock::StdClock;
+use amdaemon_server::daemon::console::NoConsole;
+use amdaemon_server::daemon::log::{self, LogPath};
+use amdaemon_server::daemon::window::{MessagePump, MessageWindow};
+use amdaemon_server::daemon::{ComposeError, InstanceLock, MUTEX_NAME, compose};
+use amdaemon_server::manager::StopDaemon;
+use backend::Backend;
+use backend::clock::Clock;
+use backend::ipc::{IpcPlatform, LoopbackPlatform};
+use tracing::Dispatch;
+use tracing::dispatcher::with_default;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("the machine cannot be composed")]
+    Machine(#[source] Box<dyn std::error::Error>),
+    #[error(transparent)]
+    Compose(#[from] ComposeError),
+    #[error(transparent)]
+    Initialize(#[from] InitializeFailed),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Running,
+    Finished,
+    Crashed,
+    External,
+}
+
+#[derive(Debug)]
+pub struct Embedded {
+    pub daemon: Daemon,
+    pub client: Client,
+}
+
+#[derive(Debug)]
+pub struct Daemon {
+    running: Option<Running>,
+    status: Status,
+}
+
+#[derive(Debug)]
+struct Running {
+    app: App,
+    log: Dispatch,
+    lock: LaunchChecker,
+}
+
+#[derive(Debug)]
+struct Windowless;
+
+impl MessageWindow for Windowless {
+    fn create_hidden(&mut self, _class_name: &str, _title: &str) -> bool {
+        true
+    }
+
+    fn pump(&mut self) -> MessagePump {
+        MessagePump::Idle
+    }
+}
+
+pub fn start<A>(
+    machine: impl FnOnce() -> Result<Backend, Box<dyn std::error::Error>>,
+    module_path: &str,
+    arguments: A,
+) -> Result<Embedded, StartError>
+where
+    A: IntoIterator,
+    A::Item: Into<OsString>,
+{
+    let lock = LaunchChecker::new(MUTEX_NAME);
+    if !lock.is_first() {
+        return Ok(Embedded { daemon: Daemon { running: None, status: Status::External }, client: Client::connect() });
+    }
+    let argv: Vec<OsString> =
+        std::iter::once(OsString::from(module_path)).chain(arguments.into_iter().map(Into::into)).collect();
+    let path = LogPath::new(module_path);
+    let log = Dispatch::new(log::file_subscriber(path.clone()));
+    let backend = with_default(&log, machine).map_err(StartError::Machine)?;
+    calibrate_counter(&*backend.clock);
+    let ipc: Rc<dyn IpcPlatform> = Rc::new(LoopbackPlatform::new());
+    let client = Client::new(&backend, amdipc::client(Rc::clone(&ipc)));
+    let app = with_default(&log, || {
+        let (mut app, arguments) = compose(&argv, module_path, move || {
+            let transport = amdipc::server(ipc);
+            let libam = libam::Libam::new(backend);
+            let system = SystemServices {
+                clock: Box::new(StdClock),
+                window: Box::new(Windowless),
+                console: Box::new(NoConsole),
+                fatal: Box::new(StopDaemon),
+            };
+            Ok(AppServices::with_ports(system, transport, libam.ports(), path))
+        })?;
+        app.start(&arguments)?;
+        Ok::<_, StartError>(app)
+    })?;
+    Ok(Embedded { daemon: Daemon { running: Some(Running { app, log, lock }), status: Status::Running }, client })
+}
+
+fn calibrate_counter(clock: &dyn Clock) {
+    let _ = clock.performance_counter();
+}
+
+impl Daemon {
+    pub fn status(&self) -> Status {
+        self.status
+    }
+
+    pub fn step(&mut self) -> Status {
+        let Some(Running { app, log, .. }) = &mut self.running else { return self.status };
+        self.status = with_default(log, || match app.step() {
+            Step::Running => Status::Running,
+            Step::Finished => Status::Finished,
+            Step::Crashed => Status::Crashed,
+        });
+        if self.status != Status::Running {
+            self.end();
+        }
+        self.status
+    }
+
+    fn end(&mut self) {
+        let Some(Running { mut app, log, lock }) = self.running.take() else { return };
+        with_default(&log, || {
+            if self.status != Status::Crashed {
+                app.shutdown();
+            }
+            drop(app);
+        });
+        drop(lock);
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
