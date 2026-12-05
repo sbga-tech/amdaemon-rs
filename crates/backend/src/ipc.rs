@@ -4,7 +4,7 @@
 //!
 //! | file | interface | Win32 object |
 //! |---|---|---|
-//! | this module | [`IpcPlatform`], [`Services`] | factory of the objects below |
+//! | this module | [`IpcPlatform`], [`Services`] | factory of the objects below, account selection |
 //! | [`pipe`] | [`PipeEndpoint`] | one overlapped named-pipe endpoint |
 //! | [`section`] | [`Section`] | a mapped named section |
 //! | [`mutex`] | [`NamedMutex`] | a named mutex |
@@ -12,8 +12,10 @@
 //!
 //! [`native`] selects the implementation: the Win32 objects on Windows; elsewhere [`Unsupported`], because the
 //! objects are Win32 kernel objects shared with another process and there are none to share, so no object opens and
-//! no peer is ever reached. The in-process double is `mock::ipc::LoopbackPlatform`.
+//! no peer is ever reached. [`LoopbackPlatform`] holds the same objects inside one process, for a daemon and a game
+//! that share it.
 
+mod loopback;
 pub mod mutex;
 pub mod pipe;
 pub mod protector;
@@ -23,11 +25,24 @@ use std::fmt::Debug;
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub use loopback::LoopbackPlatform;
+
 use crate::Unsupported;
 use crate::ipc::mutex::NamedMutex;
 use crate::ipc::pipe::{PipeEndpoint, PipeRole, WaitResult};
 use crate::ipc::protector::MemoryProtector;
 use crate::ipc::section::Section;
+
+/// Account-name selection for named-object SID lookup, scoped to one IPC factory.
+/// Ordinary IPC uses the real user; an injected game hook can supply a fixed name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AccountName {
+    /// Call the native `GetUserNameW` entry point.
+    #[default]
+    CurrentUser,
+    /// Resolve this local account name instead; lookup failure remains a creation failure.
+    Fixed(&'static str),
+}
 
 /// Process-wide memory protector every IPC object needs after construction.
 #[derive(Debug, Clone)]
@@ -56,6 +71,10 @@ impl Services {
 pub trait IpcPlatform: Debug {
     /// Process-wide memory protector.
     fn services(&self) -> Services;
+
+    /// The same platform creating its objects for `account` (DACLs and SID lookups). No global state changes; an
+    /// unresolved account makes object creation fail.
+    fn with_account(&self, account: AccountName) -> Rc<dyn IpcPlatform>;
 
     /// `OpenMutexW(0x1F0001, FALSE, name)` falling back to `CreateMutexW(NULL, FALSE, name)`;
     /// `None` for the name creates an anonymous mutex. The mutex is not initially owned.
@@ -101,6 +120,10 @@ pub fn native() -> Rc<dyn IpcPlatform> {
 impl IpcPlatform for Unsupported {
     fn services(&self) -> Services {
         Services::new(Arc::new(Unsupported))
+    }
+
+    fn with_account(&self, _account: AccountName) -> Rc<dyn IpcPlatform> {
+        Rc::new(Unsupported)
     }
 
     fn open_mutex(&self, _name: Option<&str>) -> Option<Box<dyn NamedMutex>> {

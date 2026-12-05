@@ -7,6 +7,7 @@ use amdaemon_client::Client;
 use amdaemon_proto::schema::shared::Completion;
 use amdaemon_proto::transport::amdipc::{self, Server};
 use backend::ipc::IpcPlatform;
+use backend::ipc::LoopbackPlatform;
 
 /// The daemon side of the test: the real IPC server plus the Process controller's answer to every request.
 struct Daemon {
@@ -53,8 +54,9 @@ fn run_until(daemon: &mut Daemon, client: &mut Client, what: &str, done: impl Fn
 fn a_client_becomes_ready_gets_answers_and_follows_a_daemon_restart() {
     let root = tempfile::tempdir().expect("temporary directory");
     let backend = backend::mock::machine(root.path());
-    let mut daemon = Daemon::start(&*backend.ipc, 1);
-    let mut client = Client::new(&backend, amdipc::client(Rc::clone(&backend.ipc)));
+    let ipc: Rc<dyn IpcPlatform> = Rc::new(LoopbackPlatform::new());
+    let mut daemon = Daemon::start(&*ipc, 1);
+    let mut client = Client::new(&backend, amdipc::client(Rc::clone(&ipc)));
     assert_eq!(client.relation_index(), Some(0), "the first client takes index 0, where the daemon waits");
     assert!(!client.is_ready());
 
@@ -71,7 +73,7 @@ fn a_client_becomes_ready_gets_answers_and_follows_a_daemon_restart() {
 
     // The daemon restarts: a new boot clock resets the client, which becomes ready again on the new session.
     drop(daemon);
-    let mut daemon = Daemon::start(&*backend.ipc, 2);
+    let mut daemon = Daemon::start(&*ipc, 2);
     run_until(&mut daemon, &mut client, "the restart reset", |client| !client.is_ready());
     run_until(&mut daemon, &mut client, "readiness after the restart", Client::is_ready);
     assert!(!client.preload_data_section().is_valid(), "the preload latch survives a daemon restart");

@@ -226,7 +226,7 @@ impl Drop for SerialisationLock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use backend::mock::ipc::LoopbackPlatform;
+    use backend::ipc::LoopbackPlatform;
 
     fn raw(platform: &LoopbackPlatform, name: &str) -> Vec<u8> {
         let section = platform.open_section(&section_name(name)).unwrap();

@@ -22,7 +22,7 @@ arrayvec = { version = "0.7", default-features = false }
 tracing.workspace = true
 
 [dev-dependencies]
-# The daemon end of the integration test, on the in-process IPC hub.
+# The simulated machine of the integration tests.
 backend = { workspace = true, features = ["mock"] }
 amdaemon-server.workspace = true
 # The daemon's libam on a simulated healthy cabinet, and its temporary directories.

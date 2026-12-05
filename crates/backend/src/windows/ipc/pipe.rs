@@ -19,6 +19,7 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW};
 use windows_sys::Win32::System::Threading::{ResetEvent, WaitForSingleObject, WaitForSingleObjectEx};
 
+use crate::ipc::AccountName;
 use crate::ipc::pipe::{PipeEndpoint, PipeRole, WaitResult};
 use crate::windows::ipc::security::{EVENT_ACCESS_MASK, OBJECT_ACCESS_MASK, SecurityHelper, create_event};
 use crate::windows::ipc::util::{last_error, own_or_invalid};
@@ -170,8 +171,9 @@ impl WindowsPipe {
     /// A server creates its pipe instance and issues the first `ConnectNamedPipe`; a client makes one connect
     /// attempt. The endpoint is boxed before the first overlapped call so that every address the kernel keeps is
     /// final.
-    pub(super) fn open(resource_name: &str, role: PipeRole, is_reader: bool) -> Box<Self> {
-        let event_security = if resource_name.is_empty() { None } else { SecurityHelper::new(EVENT_ACCESS_MASK) };
+    pub(super) fn open(resource_name: &str, role: PipeRole, is_reader: bool, account: AccountName) -> Box<Self> {
+        let event_security =
+            if resource_name.is_empty() { None } else { SecurityHelper::new(EVENT_ACCESS_MASK, account) };
         let io_event = event_security.as_ref().and_then(create_event);
         let name_valid = io_event.is_some();
         let name = if name_valid {
@@ -194,7 +196,7 @@ impl WindowsPipe {
         });
         if let Some(security) = event_security.filter(|_| name_valid) {
             match role {
-                PipeRole::Server => pipe.create_server(&security),
+                PipeRole::Server => pipe.create_server(&security, account),
                 PipeRole::Client => {
                     pipe.pump();
                 }
@@ -207,8 +209,8 @@ impl WindowsPipe {
     ///
     /// `ERROR_ACCESS_DENIED` (the first instance belongs to another process) and every other failure leave the
     /// endpoint without a handle, which makes it invalid.
-    fn create_server(&mut self, event_security: &SecurityHelper) {
-        let Some(pipe_security) = SecurityHelper::new(OBJECT_ACCESS_MASK) else {
+    fn create_server(&mut self, event_security: &SecurityHelper, account: AccountName) {
+        let Some(pipe_security) = SecurityHelper::new(OBJECT_ACCESS_MASK, account) else {
             return;
         };
         let Some(connect_event) = create_event(event_security) else {

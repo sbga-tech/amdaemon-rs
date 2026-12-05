@@ -1,10 +1,10 @@
-//! [`PipeEndpoint`] double.
+//! The in-process [`PipeEndpoint`].
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::ipc::loopback::hub::{Hub, locked};
 use crate::ipc::pipe::{PipeEndpoint, PipeRole, WaitResult};
-use crate::mock::ipc::hub::{Hub, locked};
 
 /// State of one named pipe shared by its server and client endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

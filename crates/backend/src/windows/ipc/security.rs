@@ -1,4 +1,4 @@
-//! Current-user DACLs of named objects (`SecurityHelper`, `spec/ipc/transport.md` §2.4).
+//! Selected-account DACLs of named objects (`SecurityHelper`, `spec/ipc/transport.md` §2.4).
 
 use std::cell::UnsafeCell;
 use std::fmt;
@@ -14,6 +14,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Threading::CreateEventW;
 use windows_sys::Win32::System::WindowsProgramming::GetUserNameW;
 
+use crate::ipc::AccountName;
 use crate::windows::ipc::util::own_or_null;
 
 /// DACL mask of named pipes and file mappings: `GENERIC_READ` plus `0x2` (`FILE_WRITE_DATA` / `SECTION_MAP_WRITE`).
@@ -25,7 +26,7 @@ const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 /// Capacity of the `GetUserNameW` buffer, in UTF-16 units including the terminator.
 const USER_NAME_CAPACITY: usize = 257;
 
-/// Security attributes granting exactly one access mask to the current user (`SecurityHelper`, spec §2.4).
+/// Security attributes granting exactly one access mask to the selected account (`SecurityHelper`, spec §2.4).
 ///
 /// The SID, the ACL and the descriptor live in separate heap allocations, so the pointers stored inside the
 /// descriptor and in the attributes stay valid when the helper itself is moved.
@@ -38,10 +39,10 @@ pub(super) struct SecurityHelper {
 
 impl SecurityHelper {
     /// Builds the helper for `mask`; `None` when the user SID, the ACL or the descriptor cannot be built.
-    pub(super) fn new(mask: u32) -> Option<Self> {
-        let mut sid = user_sid()?;
+    pub(super) fn new(mask: u32, account: AccountName) -> Option<Self> {
+        let mut sid = account_sid(account)?;
         let sid_ptr: PSID = sid.as_mut_ptr().cast();
-        // SAFETY: `sid_ptr` points to the valid SID filled in by `user_sid`.
+        // SAFETY: `sid_ptr` points to the valid SID filled in by `account_sid`.
         let acl_len = unsafe { GetLengthSid(sid_ptr) }.checked_add(16)?;
         let mut acl = vec![0u32; (acl_len as usize).div_ceil(4)];
         let acl_ptr: *mut ACL = acl.as_mut_ptr().cast();
@@ -91,13 +92,25 @@ impl fmt::Debug for SecurityHelper {
     }
 }
 
-/// SID of the current user (`GetUserNameW` + `LookupAccountNameW`, spec §2.4 step 1).
-fn user_sid() -> Option<Vec<u32>> {
+/// SID from the composition-selected name (`GetUserNameW` + `LookupAccountNameW`, spec §2.4 step 1).
+fn account_sid(account: AccountName) -> Option<Vec<u32>> {
     let mut name = [0u16; USER_NAME_CAPACITY];
-    let mut name_len = USER_NAME_CAPACITY as u32;
-    // SAFETY: `name` provides `name_len` writable UTF-16 units.
-    if unsafe { GetUserNameW(name.as_mut_ptr(), &mut name_len) } == 0 {
-        return None;
+    match account {
+        AccountName::CurrentUser => {
+            let mut name_len = USER_NAME_CAPACITY as u32;
+            // SAFETY: `name` provides `name_len` writable UTF-16 units.
+            if unsafe { GetUserNameW(name.as_mut_ptr(), &mut name_len) } == 0 {
+                return None;
+            }
+        }
+        AccountName::Fixed(account) => {
+            for (i, unit) in account.encode_utf16().enumerate() {
+                if i >= USER_NAME_CAPACITY - 1 {
+                    return None;
+                }
+                name[i] = unit;
+            }
+        }
     }
     let mut sid_len = 0u32;
     let mut domain_len = 0u32;

@@ -335,8 +335,9 @@ mod tests {
 
     use super::*;
     use backend::ipc::IpcPlatform;
+    use backend::ipc::LoopbackPlatform;
+    use backend::mock::ipc::ScriptedPipe;
     use backend::mock::ipc::protector::XorProtector;
-    use backend::mock::ipc::{LoopbackPlatform, ScriptedPipe};
 
     const KEY: u8 = 0xA5;
 

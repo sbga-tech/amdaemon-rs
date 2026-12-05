@@ -39,7 +39,7 @@ tracing.workspace = true
 rand_core = { version = "0.6", features = ["getrandom"] }
 
 [dev-dependencies]
-# The in-process IPC hub both ends of a connection meet in.
+# The scripted pipe and the memory protector the tests can observe.
 backend = { workspace = true, features = ["mock"] }
 
 [lints.rust]

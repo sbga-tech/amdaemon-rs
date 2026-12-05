@@ -145,7 +145,7 @@ mod tests {
 
         let cabinet = root.path().join("cabinet");
         let (backend, _) = libam::mock::SimBackend::new(&cabinet);
-        let transport = amdipc::server(Rc::clone(&backend.ipc));
+        let transport = amdipc::server(Rc::new(backend::ipc::LoopbackPlatform::new()));
         let libam = libam::Libam::new(backend);
         let events = Rc::new(RefCell::new(Vec::new()));
         let mut ports = libam.ports();

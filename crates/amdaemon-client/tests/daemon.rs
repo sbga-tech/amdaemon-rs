@@ -15,6 +15,8 @@ use amdaemon_server::daemon::console::Console;
 use amdaemon_server::daemon::log::LogPath;
 use amdaemon_server::daemon::window::{MessagePump, MessageWindow};
 use amdaemon_server::manager::StopDaemon;
+use backend::ipc::IpcPlatform;
+use backend::ipc::LoopbackPlatform;
 
 /// A frame clock that never waits.
 #[derive(Debug, Default)]
@@ -116,9 +118,10 @@ fn the_client_stores_and_reloads_a_backup_record_through_the_daemon() {
 
     let step = Rc::new(RefCell::new(Step::Connect));
     let (first, second) = (Store::default(), Store::default());
-    // One machine for both ends: the client reads the cabinet's clock and meets the daemon on its IPC hub.
-    let mut client = Client::new(&backend, amdipc::client(Rc::clone(&backend.ipc)));
-    let transport = amdipc::server(Rc::clone(&backend.ipc));
+    // The client reads the cabinet's clock and meets the daemon on one IPC hub.
+    let ipc: Rc<dyn IpcPlatform> = Rc::new(LoopbackPlatform::new());
+    let mut client = Client::new(&backend, amdipc::client(Rc::clone(&ipc)));
+    let transport = amdipc::server(ipc);
     let libam = libam::Libam::new(backend);
     let game_step = Rc::clone(&step);
     let (game_first, game_second) = (first.clone(), second.clone());

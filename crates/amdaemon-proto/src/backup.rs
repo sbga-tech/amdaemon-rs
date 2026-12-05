@@ -342,7 +342,7 @@ mod tests {
     use crate::schema::backup::BackupDevice;
 
     use super::*;
-    use backend::mock::ipc::LoopbackPlatform;
+    use backend::ipc::LoopbackPlatform;
     use backend::mock::ipc::protector::XorProtector;
 
     const KEY: u8 = 0x3C;

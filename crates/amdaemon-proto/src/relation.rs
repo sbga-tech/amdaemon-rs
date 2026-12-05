@@ -215,7 +215,7 @@ fn browser_messenger(platform: &dyn IpcPlatform, index: u32, is_server: bool) ->
 mod tests {
     use super::*;
     use crate::messenger::State;
-    use backend::mock::ipc::LoopbackPlatform;
+    use backend::ipc::LoopbackPlatform;
 
     /// Keeps the table section alive and gives raw access to the two masks.
     struct Table(SharedMemory);

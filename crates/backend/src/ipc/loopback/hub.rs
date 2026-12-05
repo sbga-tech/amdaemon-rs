@@ -1,11 +1,10 @@
-//! The shared registry of named objects behind every [`LoopbackPlatform`](crate::mock::ipc::LoopbackPlatform)
-//! handle.
+//! The shared registry of named objects behind every [`LoopbackPlatform`](crate::ipc::LoopbackPlatform) handle.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
 
-use crate::mock::ipc::mutex::MutexState;
-use crate::mock::ipc::pipe::PipeCore;
+use crate::ipc::loopback::mutex::MutexState;
+use crate::ipc::loopback::pipe::PipeCore;
 
 /// Locks an internal mutex, ignoring poisoning (the guarded state stays consistent).
 pub(super) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

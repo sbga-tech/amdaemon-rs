@@ -53,7 +53,7 @@
 //! | file (feature) | interface | other side | default (any OS) | `windows` | `unix` (Linux, macOS) |
 //! |---|---|---|---|---|---|
 //! | `clock` | `Clock` | the OS: monotonic counters, wall clock, its zone, sleep | `NativeClock` (`std`, `quanta`, chrono) | Win32 reads; the CRT's conversions modelled over `GetTimeZoneInformation` | - |
-//! | `ipc` | `IpcPlatform` | the game process: named pipes, sections, mutexes, memory protection | `Unsupported` | `WindowsIpcPlatform` | - |
+//! | `ipc` | `IpcPlatform` | the game process: named pipes, sections, mutexes, memory protection | `Unsupported`; `LoopbackPlatform` for both ends in one process | `WindowsIpcPlatform` | - |
 //! | `registry` | `Registry` | the launcher and the platform: `HKLM` values and their named mutexes | `Unsupported` | `WindowsRegistry` | - |
 //! | `services` | `ServiceControl` | Windows services: user control codes | `Unsupported` | `WindowsServices` | - |
 //! | `system` | `SystemActions` | the OS: reboot, clock/zone setters, computer name, environment | `Unsupported` (environment from `std`) | `WindowsSystem` | `UnixSystem` (computer name) |
@@ -74,11 +74,13 @@
 //! | `video` | `VideoDriver` | the vendor display DLL | `Unsupported` | `WindowsVideoDriver` | - |
 //! | `thinca` | `ThincaSdk` | `ThincaPayment.dll` | `Unsupported` | `WindowsThinca` | - |
 //!
-//! [`Backend`] holds one public field per enabled interface; it is `#[non_exhaustive]` because the fields depend on
-//! the features, so it is built from [`Backend::default`] (or `mock::machine`) and fields are replaced.
-//! [`Backend::default`] picks every field at compile time, in that one place: the platform's own implementation
-//! where the target has one, else the portable one, else [`Unsupported`]. Where a crate needs one interface without
-//! a whole backend, the interface's `native()` is that same selection.
+//! [`Backend`] holds one public field per enabled interface of the machine; it is `#[non_exhaustive]` because the
+//! fields depend on the features, so it is built from [`Backend::default`] (or `mock::machine`) and fields are
+//! replaced. [`Backend::default`] picks every field at compile time, in that one place: the platform's own
+//! implementation where the target has one, else the portable one, else [`Unsupported`]. Where a crate needs one
+//! interface without a whole backend, the interface's `native()` is that same selection. The IPC objects are no
+//! field: the hosts of the two ends of a connection pass matching ones to its transport ([`ipc::native`], or one
+//! [`ipc::LoopbackPlatform`] when both ends share a process).
 //!
 //! # Platform folders
 //!
@@ -170,7 +172,7 @@ mod windows;
 #[cfg(feature = "wlan")]
 pub mod wlan;
 
-#[cfg(any(feature = "clock", feature = "ipc", feature = "serial"))]
+#[cfg(any(feature = "clock", feature = "serial"))]
 use std::rc::Rc;
 #[cfg(any(feature = "adapters", feature = "aime_db", feature = "dns", feature = "icmp", feature = "lan"))]
 use std::sync::Arc;
@@ -229,7 +231,7 @@ pub use video::{DisplayMode, DisplayRequest, VideoDriver, VideoError, VideoSessi
 #[cfg(feature = "wlan")]
 pub use wlan::WlanSocket;
 
-/// The external interfaces, one public field per enabled interface.
+/// The external interfaces of the machine, one public field per enabled interface but `ipc`.
 #[non_exhaustive]
 pub struct Backend {
     // Operating system.
@@ -251,9 +253,6 @@ pub struct Backend {
     /// The page-in worker behind `CommonPort::preload`.
     #[cfg(feature = "preload")]
     pub preload: Box<dyn Preloader>,
-    /// The IPC objects shared with the game process: named pipes, sections and mutexes.
-    #[cfg(feature = "ipc")]
-    pub ipc: Rc<dyn IpcPlatform>,
 
     // Network.
     /// Blocking HTTP client.
@@ -354,9 +353,6 @@ impl Default for Backend {
             preload: Box::new(linux::preload::LinuxPreloader),
             #[cfg(all(feature = "preload", not(any(windows, target_os = "linux"))))]
             preload: Box::new(Unsupported),
-
-            #[cfg(feature = "ipc")]
-            ipc: ipc::native(),
 
             #[cfg(feature = "http")]
             http: Box::new(http::UreqHttp::new()),

@@ -9,6 +9,7 @@ use windows_sys::Win32::System::Memory::{
     OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile, VirtualQuery,
 };
 
+use crate::ipc::AccountName;
 use crate::ipc::section::Section;
 use crate::windows::ipc::security::{OBJECT_ACCESS_MASK, SecurityHelper};
 use crate::windows::ipc::util::{last_error, own_or_null, wide};
@@ -26,9 +27,9 @@ pub(super) struct WindowsSection {
 
 impl WindowsSection {
     /// `createMemoryMap` primitive (`0x140077440`): opens the section `name` or creates it with `mapping_len`
-    /// bytes and a current-user DACL, then maps `mapping_len` bytes. Also returns whether this call created it.
-    pub(super) fn create(name: &str, mapping_len: usize) -> Option<(Self, bool)> {
-        let security = SecurityHelper::new(OBJECT_ACCESS_MASK)?;
+    /// bytes and a selected-account DACL, then maps `mapping_len` bytes. Also returns whether this call created it.
+    pub(super) fn create(name: &str, mapping_len: usize, account: AccountName) -> Option<(Self, bool)> {
+        let security = SecurityHelper::new(OBJECT_ACCESS_MASK, account)?;
         let wide_name = wide(name);
         // SAFETY: `wide_name` is NUL-terminated and outlives the call; the result is NULL or a fresh handle.
         let existing = unsafe { own_or_null(OpenFileMappingW(FILE_MAP_WRITE, FALSE, wide_name.as_ptr())) };

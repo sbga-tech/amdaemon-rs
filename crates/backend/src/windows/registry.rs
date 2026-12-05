@@ -223,6 +223,19 @@ impl Registry for WindowsRegistry {
         *cache
     }
 
+    fn guard_value(
+        &mut self,
+        key: &str,
+        name: &str,
+        guard: RegistryGuard,
+    ) -> Result<RegistryValueGuard, RegistryError> {
+        acquire_guard(guard, key, name)
+    }
+
+    fn open_virtual_backing(&mut self) -> Result<(), RegistryError> {
+        open_key("SOFTWARE", KeyMode::Open, RegistryAccess::Read).map(drop)
+    }
+
     fn write(&mut self, key: &str, mode: KeyMode, name: &str, value: &RegValue) -> Result<(), RegistryError> {
         let access = if mode == KeyMode::Open { RegistryAccess::Write } else { RegistryAccess::ReadWrite };
         let handle = open_key(key, mode, access)?;

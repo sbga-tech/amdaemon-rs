@@ -35,7 +35,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 tempfile = "3"
 # Checksums of the published ServerIO packets the server test verifies.
 crc32fast = "1"
-# The in-process IPC hub and doubles of external interfaces, compiled for tests only.
+# Doubles of external interfaces, compiled for tests only.
 backend = { workspace = true, features = ["mock"] }
 # libam protocol emulators and healthy-cabinet assembly for the daemon-through-libam test.
 libam = { workspace = true, features = ["mock"] }

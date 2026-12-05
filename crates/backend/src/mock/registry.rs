@@ -6,7 +6,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::{KeyMode, RawRegValue, RegValue, Registry, RegistryError, RegistryOptions};
+use crate::{
+    KeyMode, RawRegValue, RegValue, Registry, RegistryError, RegistryGuard, RegistryOptions, RegistryValueGuard,
+};
 
 #[derive(Debug, Default)]
 struct SimRegistryState {
@@ -133,6 +135,19 @@ impl Registry for SimRegistry {
             }
         }
         state.os_version
+    }
+
+    fn guard_value(
+        &mut self,
+        _key: &str,
+        _name: &str,
+        _guard: RegistryGuard,
+    ) -> Result<RegistryValueGuard, RegistryError> {
+        Ok(RegistryValueGuard::default())
+    }
+
+    fn open_virtual_backing(&mut self) -> Result<(), RegistryError> {
+        Ok(())
     }
 
     fn write(&mut self, key: &str, mode: KeyMode, name: &str, value: &RegValue) -> Result<(), RegistryError> {

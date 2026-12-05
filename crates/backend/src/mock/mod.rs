@@ -2,8 +2,7 @@
 //!
 //! One double per interface, named `Sim<Interface>`: a scripted or recording implementation whose clones
 //! share state, so a test keeps one clone as the handle it scripts and inspects and hands the other to the
-//! [`Backend`]. The IPC double is [`LoopbackPlatform`]: one in-process hub in which both ends of the connection find
-//! each other's named objects. [`machine`] assembles a backend of them.
+//! [`Backend`]. [`machine`] assembles a backend of them.
 //!
 //! Emulators of the specific devices and servers libam talks to (Aime readers, the coin selector, the VFD, the
 //! keychip, the Aime DB server) reuse libam's protocol code and are libam's own `mock` module, which also assembles
@@ -62,8 +61,6 @@ pub use http::SimHttp;
 pub use hwm::SimHwMonitor;
 #[cfg(feature = "icmp")]
 pub use icmp::SimIcmp;
-#[cfg(feature = "ipc")]
-pub use ipc::LoopbackPlatform;
 #[cfg(feature = "lan")]
 pub use lan::SimLan;
 #[cfg(feature = "preload")]
@@ -83,7 +80,7 @@ pub use video::SimVideoDriver;
 #[cfg(feature = "wlan")]
 pub use wlan::SimWlan;
 
-#[cfg(any(feature = "clock", feature = "ipc", feature = "serial"))]
+#[cfg(any(feature = "clock", feature = "serial"))]
 use std::rc::Rc;
 #[cfg(any(feature = "adapters", feature = "aime_db", feature = "dns", feature = "icmp", feature = "lan"))]
 use std::sync::Arc;
@@ -92,7 +89,7 @@ use std::sync::Arc;
 use crate::{Backend, Unsupported};
 
 /// A machine of doubles with nothing scripted, every cabinet drive below `root`: the simulated clock, an empty
-/// registry, a fresh IPC hub, and [`Unsupported`] where the double is libam's emulator (keychip, COM ports, Aime DB).
+/// registry, and [`Unsupported`] where the double is libam's emulator (keychip, COM ports, Aime DB).
 /// A test replaces the fields it scripts.
 #[allow(unused_variables)]
 pub fn machine(root: impl Into<std::path::PathBuf>) -> Backend {
@@ -109,8 +106,6 @@ pub fn machine(root: impl Into<std::path::PathBuf>) -> Backend {
         fs: Box::new(SimFs::new(root.into())),
         #[cfg(feature = "preload")]
         preload: Box::new(SimPreloader::new()),
-        #[cfg(feature = "ipc")]
-        ipc: Rc::new(LoopbackPlatform::new()),
         #[cfg(feature = "http")]
         http: Box::new(SimHttp::new()),
         #[cfg(feature = "http")]

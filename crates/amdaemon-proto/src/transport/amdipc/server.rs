@@ -178,7 +178,7 @@ mod tests {
     use crate::header::{HELLO_TOKEN, Header, Kind, decode_into};
     use crate::messenger::Messenger;
     use crate::stream::{ClientPhase, ClientStream};
-    use backend::mock::LoopbackPlatform;
+    use backend::ipc::LoopbackPlatform;
     use backend::mock::ipc::protector::XorProtector;
 
     /// Writes the accounting `mode` (`ServerData+0x0C`) through its checked block: a change near the start.

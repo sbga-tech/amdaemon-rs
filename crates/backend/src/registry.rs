@@ -146,6 +146,7 @@ pub enum RegistryGuard {
 }
 
 /// An owned amy value guard; dropping releases its native mutex. A direct operation has no handle.
+/// This concrete token lets virtual registry providers share native locking without a heap allocation.
 #[derive(Debug, Default)]
 pub struct RegistryValueGuard {
     #[cfg(windows)]
@@ -237,6 +238,13 @@ pub trait Registry {
     /// Query/open status is ignored; a nonzero first byte prevents all subsequent queries.
     fn os_version(&mut self) -> [u8; 12];
 
+    /// Acquires one amy phase guard using this operation's retries; Direct returns an empty token.
+    fn guard_value(&mut self, key: &str, name: &str, guard: RegistryGuard)
+    -> Result<RegistryValueGuard, RegistryError>;
+
+    /// The open a virtual registry layered in front makes first: existing HKLM SOFTWARE with KEY_READ.
+    fn open_virtual_backing(&mut self) -> Result<(), RegistryError>;
+
     /// Writes a value using the ordinary amy retry-5 wrapper.
     fn write(&mut self, key: &str, mode: KeyMode, name: &str, value: &RegValue) -> Result<(), RegistryError>;
 }
@@ -256,6 +264,22 @@ impl Registry for Unsupported {
 
     fn os_version(&mut self) -> [u8; 12] {
         [0; 12]
+    }
+
+    fn guard_value(
+        &mut self,
+        _key: &str,
+        _name: &str,
+        guard: RegistryGuard,
+    ) -> Result<RegistryValueGuard, RegistryError> {
+        match guard {
+            RegistryGuard::Direct => Ok(RegistryValueGuard::default()),
+            RegistryGuard::Amy { .. } => Err(RegistryError::NotFound),
+        }
+    }
+
+    fn open_virtual_backing(&mut self) -> Result<(), RegistryError> {
+        Err(RegistryError::NotFound)
     }
 
     fn write(&mut self, _key: &str, _mode: KeyMode, _name: &str, _value: &RegValue) -> Result<(), RegistryError> {

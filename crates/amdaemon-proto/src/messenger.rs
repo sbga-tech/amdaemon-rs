@@ -439,7 +439,7 @@ fn resource_name(name: &str, is_server: bool, is_reader: bool) -> String {
 mod tests {
     use super::*;
     use crate::frame::FrameHeader;
-    use backend::mock::ipc::LoopbackPlatform;
+    use backend::ipc::LoopbackPlatform;
 
     /// Records callbacks and optionally publishes queued mentions when idle.
     #[derive(Default)]

@@ -1,9 +1,9 @@
-//! [`NamedMutex`] double.
+//! The in-process [`NamedMutex`].
 
 use std::sync::{Arc, Mutex};
 
+use crate::ipc::loopback::hub::locked;
 use crate::ipc::mutex::NamedMutex;
-use crate::mock::ipc::hub::locked;
 
 #[derive(Debug, Default)]
 pub(super) struct MutexState {

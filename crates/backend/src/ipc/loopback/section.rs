@@ -1,9 +1,9 @@
-//! [`Section`] double.
+//! The in-process [`Section`].
 
 use std::sync::{Arc, Mutex};
 
+use crate::ipc::loopback::hub::locked;
 use crate::ipc::section::Section;
-use crate::mock::ipc::hub::locked;
 
 #[derive(Debug)]
 pub(super) struct LoopbackSection {
