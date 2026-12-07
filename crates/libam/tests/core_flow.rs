@@ -402,8 +402,8 @@ fn raw_request(
 
 #[test]
 fn resource_probe_size_is_process_fatal_for_json_and_dll() {
-    const CHILD_SIZE: &str = "AMCRAFT_RESOURCE_PROBE_SIZE";
-    const CHILD_EXT: &str = "AMCRAFT_RESOURCE_PROBE_EXTENSION";
+    const CHILD_SIZE: &str = "AMDAEMON_RS_RESOURCE_PROBE_SIZE";
+    const CHILD_EXT: &str = "AMDAEMON_RS_RESOURCE_PROBE_EXTENSION";
     if let Ok(size) = std::env::var(CHILD_SIZE) {
         let size: usize = size.parse().expect("child size");
         let extension = std::env::var(CHILD_EXT).expect("child extension");

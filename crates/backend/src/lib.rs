@@ -4,7 +4,7 @@
 //! # What belongs here
 //!
 //! Decide by state, not by system call: whether an answer depends on state the daemon does not own, not whether the
-//! original makes a Win32 call for it. Every amcraft crate that reads such state (the daemon, libam, the game-side
+//! original makes a Win32 call for it. Every amdaemon-rs crate that reads such state (the daemon, libam, the game-side
 //! library) reads it through here, enabling only the interfaces it uses; none keeps a private seam for one of them.
 //!
 //! 1. **A fixed function stays pure** in the crate that uses it, through a crate where one serves, even when the

@@ -163,7 +163,7 @@ fn tailed_icfs_load_and_preserve_opaque_header_bytes_on_rewrite() {
 
 #[test]
 fn oversized_valid_size_icf_is_terminal_without_backup_recovery() {
-    const CHILD: &str = "AMCRAFT_TEST_OVERSIZED_ICF";
+    const CHILD: &str = "AMDAEMON_RS_TEST_OVERSIZED_ICF";
     if std::env::var_os(CHILD).is_some() {
         let mut rig = rig();
         rig.write_icf(&build(&vec![record(2, 1, 1, [3, 2, 1, 0], TIME); 513]));

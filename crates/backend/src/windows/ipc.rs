@@ -106,7 +106,7 @@ mod tests {
             "a"
         );
         let selected = WindowsIpcPlatform::new().with_account(AccountName::Fixed(MISSING));
-        let name = format!("amcraft_account_policy_{}", std::process::id());
+        let name = format!("amdaemon_rs_account_policy_{}", std::process::id());
         assert!(selected.create_section(&name, 4096).is_none());
         assert!(!selected.open_pipe(&name, PipeRole::Server, true).is_valid());
         let ordinary = WindowsIpcPlatform::new();

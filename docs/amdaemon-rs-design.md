@@ -1,14 +1,14 @@
-# amcraft design: crates, composition, distros and transports
+# amdaemon-rs design: crates, composition, distros and transports
 
-How amcraft's crates fit together, how a host composes the daemon or the game-side library from them, how a distro
-builds something runnable on them, and where transports plug in. The original's behaviour is specified in `spec/`;
-this document covers amcraft's own structure only.
+How amdaemon-rs's crates fit together, how a host composes the daemon or the game-side library from them, how a
+distro builds something runnable on them, and where transports plug in. The original's behaviour is specified in
+`spec/`; this document covers amdaemon-rs's own structure only.
 
 ## Crates
 
 | crate | role |
 |---|---|
-| `backend` | The external interfaces of every amcraft crate that reads state it does not own: one trait per interface, each a Cargo feature, gathered in `Backend` (one public field per enabled interface). |
+| `backend` | The external interfaces of every amdaemon-rs crate that reads state it does not own: one trait per interface, each a Cargo feature, gathered in `Backend` (one public field per enabled interface). |
 | `amdaemon-proto` | The protocol both ends share (images, schemas, Messenger crypto, framing, streams) and the exchange seam `transport`, with the original's exchange `transport::amdipc`. |
 | `libam` | The libam layer on `Backend`; `Libam::ports()` gives every facade the daemon is built against as one `Ports` value. |
 | `amdaemon-server` | The daemon as a library: the App, the 27 controllers, the Manager hub, `run_process` (`wWinMain`) and the seams of the daemon's own services. It owns no process. |
@@ -109,10 +109,10 @@ the game's process.
 
 ## Distros
 
-amcraft is an SDK: the libraries, the two hosts and the plain `amdaemon` executable. A distro is a separate Cargo
+amdaemon-rs is an SDK: the libraries, the two hosts and the plain `amdaemon` executable. A distro is a separate Cargo
 project that depends on these crates and builds something runnable: a daemon on an emulated cabinet, a game with the
-daemon inside, a packaged release. It extends the daemon in ordinary Rust, compiled in; amcraft loads no extension at
-run time.
+daemon inside, a packaged release. It extends the daemon in ordinary Rust, compiled in; amdaemon-rs loads no
+extension at run time.
 
 | a distro chooses | how |
 |---|---|
