@@ -37,10 +37,6 @@ pub(super) fn seed_healthy_registry(registry: &SimRegistry, system: &SimSystem) 
     registry.set(crate::registry_keys::MASTER_KEY, "AppLoaderCount", RegValue::Dword(1));
 }
 
-/// The folders and files of a working cabinet, created through `fs`: the AMFS and APPDATA mount folders and the
-/// English error and warning sets of [`SIMULATED_RESOURCE_PATH`]. A failure leaves the directory or file
-/// missing, which libam reports like a cabinet without it. A distro whose own [`Fs`] holds the cabinet's files
-/// calls this on it.
 pub fn seed_healthy_files(fs: &dyn Fs) {
     for dir in [r"C:\amfs", r"C:\appdata"] {
         let _ = fs.create_dir_all(&fs.map(dir));

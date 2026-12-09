@@ -168,8 +168,6 @@ pub trait AmInterface: Debug {
     /// daemon finds a folder libam names, such as the app root.
     fn host_path(&self, cabinet_path: &str) -> std::path::PathBuf;
 
-    /// Creates the folder `cabinet_path` maps to, with its parents, unless it exists already
-    /// ([`backend::Fs::metadata`] first, then [`backend::Fs::create_dir_all`] of libam's backend).
     fn ensure_folder(&self, cabinet_path: &str) -> std::io::Result<()>;
 }
 

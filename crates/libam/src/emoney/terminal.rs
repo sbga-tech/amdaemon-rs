@@ -73,14 +73,14 @@ impl Terminal {
     /// `0x140270C00`: the newest `*.p12` (greatest last-write time) of the directory; a stem of 31 or more
     /// characters leaves the id unchanged.
     fn scan(&mut self, paths: &dyn Fs) {
-        let Ok(entries) = std::fs::read_dir(paths.map(&self.dir)) else { return };
+        let Ok(entries) = paths.read_dir(&paths.map(&self.dir)) else { return };
         let mut newest: Option<(SystemTime, String)> = None;
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if !name.to_ascii_lowercase().ends_with(".p12") {
                 continue;
             }
-            let time = entry.metadata().and_then(|meta| meta.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+            let time = entry.metadata.ok().and_then(|meta| meta.modified).unwrap_or(SystemTime::UNIX_EPOCH);
             if newest.as_ref().is_none_or(|(best, _)| time > *best) {
                 newest = Some((time, name));
             }
@@ -117,7 +117,7 @@ impl Terminal {
     /// `0x140270A30`: deletes the certificate file and forgets its path.
     pub fn delete(&mut self, paths: &dyn Fs) {
         if !self.certificate.is_empty() {
-            let _ = std::fs::remove_file(paths.map(&self.certificate));
+            let _ = paths.remove_file(&paths.map(&self.certificate));
             self.certificate.clear();
         }
     }

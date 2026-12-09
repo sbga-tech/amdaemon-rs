@@ -234,8 +234,6 @@ pub trait Fs {
 
     fn attributes(&self, path: &Path) -> io::Result<Metadata>;
 
-    /// Like [`Fs::attributes`], without following a symbolic link or junction at the final component. A medium
-    /// without links answers as `attributes` does.
     fn link_metadata(&self, path: &Path) -> io::Result<Metadata> {
         self.attributes(path)
     }

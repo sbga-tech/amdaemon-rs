@@ -6,7 +6,6 @@
 //! `ReparseDataLength = SubstituteNameLength + 12`. Shared directory preconditions apply CP932 capacity to
 //! the cabinet link spelling before creation; other hosts replace the empty directory with a symbolic link.
 
-use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -47,7 +46,7 @@ pub fn link_log_folder(host_fs: &dyn Fs, paths: LinkPaths<'_>) -> Result<(), Lin
     if paths.link_cabinet.encode_utf16().count() >= 260 || paths.target_cabinet.encode_utf16().count() >= 260 {
         return Err(LinkError::PathLength);
     }
-    if !paths.target.is_dir() {
+    if !host_fs.is_dir(paths.target) {
         return Err(LinkError::NoTarget);
     }
     remove_existing(host_fs, paths.link).map_err(LinkError::Remove)?;
@@ -63,17 +62,18 @@ pub fn link_log_folder(host_fs: &dyn Fs, paths: LinkPaths<'_>) -> Result<(), Lin
 
 /// `RemoveDirectoryW`: removes an existing directory (empty) or link; nothing to do when absent.
 fn remove_existing(host_fs: &dyn Fs, link: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(link) {
+    match host_fs.link_metadata(link) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
-        Ok(meta) if meta.file_type().is_symlink() => host_fs.remove_dir_link(link),
-        Ok(_) => fs::remove_dir(link),
+        Ok(meta) if meta.is_link => host_fs.remove_dir_link(link),
+        Ok(_) => host_fs.remove_dir(link),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use backend::mock::SimFs;
 
     fn link_paths<'a>(link: &'a Path, target: &'a Path) -> LinkPaths<'a> {

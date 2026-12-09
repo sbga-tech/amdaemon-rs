@@ -13,7 +13,7 @@ distro builds something runnable on them, and where transports plug in. The orig
 | `libam` | The libam layer on `Backend`; `Libam::ports()` gives every facade the daemon is built against as one `Ports` value. |
 | `amdaemon-server` | The daemon as a library: the App, the 27 controllers, the Manager hub, `run_process` (`wWinMain`) and the seams of the daemon's own services. It owns no process. |
 | `amdaemon-bin` | The process host: the Win32 window, console, fatal policy and launch lock, `run(machine, transport)`, and the plain `amdaemon` executable. |
-| `amdaemon-embed` | The embedded host: `start(machine, module path, arguments)` puts the daemon into a game's process and returns it with a `Client` on the same machine; the game calls `Daemon::step` in its frame. |
+| `amdaemon-embed` | The embedded host: `start(machine, module path, arguments)` puts the daemon into a game's process and returns it with a `Client` on the same machine; the game calls `Daemon::step` in its frame. `start_with_log` also takes the `LogPath`, whose `with_files` gives the log file a file store of its own. |
 | `amdaemon-client` | The game-side library: `Client::new(&Backend, ClientTransport)`, `Client::connect()`. |
 | `amdaemon-api` | `amdaemon_api.dll`: the original DLL's exports over the client. |
 
@@ -47,7 +47,7 @@ JavaScript glue and no `wasm-bindgen`, `js-sys` or `web-sys` in the graph. The t
 | what | on wasm32 |
 |---|---|
 | portable implementations that need an operating system (`http`, `dns`, `icmp`, `lan`, `wlan`, `aime_db`, `serial`, TLS, the native clock) | not compiled; `Backend::default` takes `Unsupported`, and a distro supplies the interface through `Backend` like any other machine |
-| `fs` | `NativeFs` stays and reports `std`'s unsupported errors; disk space and directory links report `Unsupported` |
+| `fs` | every file, folder and directory listing of the daemon (NVRAM backup files, ICF, error resources, ABaaS, the log file) goes through `Fs`, whose methods use `backend::fs::File` (a boxed `FileHandle`) and `backend::fs::Metadata`, never `std::fs` types, so a distro answers them from any file store; `NativeFs` stays and reports `std`'s unsupported errors; disk space and directory links report `Unsupported` |
 | OpenSSL in `libam` | not built. `backend::tls::TrustStore` is an uninhabited type there, so no session has a certificate store and Auth 2.0 CMS verification refuses every object |
 | random bytes | none: the Auth 2.0 fallback packet fails like a failed generator, and Messenger session keys are not generated (`amdaemon-proto`) |
 | worker threads (Aime DB, ALL.Net exchange and billing report, LAN install, network engine) | the spawn fails and each site takes its existing failed-worker path; no job runs inline |

@@ -78,13 +78,25 @@ where
     A: IntoIterator,
     A::Item: Into<OsString>,
 {
+    start_with_log(machine, LogPath::new(module_path), module_path, arguments)
+}
+
+pub fn start_with_log<A>(
+    machine: impl FnOnce() -> Result<Backend, Box<dyn std::error::Error>>,
+    path: LogPath,
+    module_path: &str,
+    arguments: A,
+) -> Result<Embedded, StartError>
+where
+    A: IntoIterator,
+    A::Item: Into<OsString>,
+{
     let lock = LaunchChecker::new(MUTEX_NAME);
     if !lock.is_first() {
         return Ok(Embedded { daemon: Daemon { running: None, status: Status::External }, client: Client::connect() });
     }
     let argv: Vec<OsString> =
         std::iter::once(OsString::from(module_path)).chain(arguments.into_iter().map(Into::into)).collect();
-    let path = LogPath::new(module_path);
     let log = Dispatch::new(log::file_subscriber(path.clone()));
     let backend = with_default(&log, machine).map_err(StartError::Machine)?;
     calibrate_counter(&*backend.clock);
