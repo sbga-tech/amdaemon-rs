@@ -1,15 +1,16 @@
 //! The Aime DB client (`spec/libam/aime.md` B.1 to B.5): one TCP connection per request with a 5 s deadline,
 //! three immediate hard-connect reconnects (10 ms before and after reopening), then a separate request retry
-//! after 500 ms. Requests run on worker threads ([`spawn`]), keeping socket waits/retry sleeps off the frame loop.
+//! after 500 ms. Requests run as [`Workers`] tasks ([`start`]), keeping socket waits and pauses off the frame loop.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::time::Duration;
 
 use super::proto::{self, AimeReply, DbParams, cmd};
 use super::{InternalCode, LogEntry, RawCampaignClear, RawCampaignInfo, SingleLog, flags};
-use backend::aime_db::{AimeDbTransport, ServerAddr};
+use backend::aime_db::{AimeDbStream, AimeDbTransport, ServerAddr};
+use backend::{Step, Task, Turn, Worker, Workers};
 
 /// Overall deadline of one request (B.5, `client+32`).
 pub(super) const DEADLINE: Duration = Duration::from_millis(5000);
@@ -19,6 +20,10 @@ const RETRY_PAUSE: Duration = Duration::from_millis(500);
 const RECONNECT_PAUSE: Duration = Duration::from_millis(10);
 /// Receive slice: how often the abort flag and the deadline are looked at.
 const RECV_SLICE: Duration = Duration::from_millis(20);
+const RECONNECTS: u8 = 3;
+const RECONNECT_PAUSES: u8 = 2;
+const JOB_NAME: &str = "aime-db";
+const RESOLVE_NAME: &str = "aime-resolve";
 
 /// A request failed: `9` for a response with an unexpected command, `10` for everything else (B.5).
 type Failure = InternalCode;
@@ -40,10 +45,16 @@ const fn reply_of(request: u16) -> u16 {
     }
 }
 
+#[derive(Default)]
+struct Shared {
+    abort: AtomicBool,
+    inline: AtomicBool,
+}
+
 /// A finished or running background job.
 pub(super) struct Pending<T> {
     rx: Receiver<T>,
-    abort: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     done: Option<T>,
 }
 
@@ -70,13 +81,16 @@ impl<T> Pending<T> {
 
     /// Asks the worker to give up (`db+976`, `0x14034F6B0`).
     pub(super) fn abort(&self) {
-        self.abort.store(true, Ordering::Relaxed);
+        self.shared.abort.store(true, Ordering::Relaxed);
     }
 
     /// Waits for the result up to `timeout` (terminate, `0x140353440`).
     pub(super) fn wait(&mut self, timeout: Duration) -> bool {
         if self.done.is_some() {
             return true;
+        }
+        if self.shared.inline.load(Ordering::Relaxed) {
+            return self.is_done();
         }
         match self.rx.recv_timeout(timeout) {
             Ok(value) => {
@@ -89,143 +103,288 @@ impl<T> Pending<T> {
     }
 }
 
-/// Runs `job` on a worker thread.
-pub(super) fn spawn<T, F>(job: F) -> Pending<T>
-where
-    T: Send + 'static,
-    F: FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
-{
+fn channel<T>() -> (Sender<T>, Pending<T>) {
     let (tx, rx) = mpsc::channel();
-    let abort = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&abort);
-    let work = move || {
-        let _ = tx.send(job(flag));
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    std::thread::spawn(work);
-    #[cfg(target_arch = "wasm32")]
-    let _ = std::thread::Builder::new().spawn(work);
-    Pending { rx, abort, done: None }
+    (tx, Pending { rx, shared: Arc::default(), done: None })
 }
 
 /// Name resolution of `aime.naominet.jp:22345` as a job (state 13, the worker threads' resolve step).
-pub(super) fn resolve(transport: &Arc<dyn AimeDbTransport>) -> Pending<Result<ServerAddr, InternalCode>> {
-    let t = Arc::clone(transport);
-    spawn(move |_| t.resolve(super::DB_HOST, super::DB_PORT).map_err(|_| InternalCode::RESOLVE_FAILED))
+pub(super) fn resolve(
+    workers: &dyn Workers,
+    transport: &Arc<dyn AimeDbTransport>,
+) -> Pending<Result<ServerAddr, InternalCode>> {
+    let (tx, pending) = channel();
+    let transport = Arc::clone(transport);
+    let _ = backend::workers::once(workers, RESOLVE_NAME, move || {
+        let _ = tx.send(transport.resolve(super::DB_HOST, super::DB_PORT).map_err(|_| InternalCode::RESOLVE_FAILED));
+    });
+    pending
 }
 
-/// A connected-per-request client for one server record.
-pub(super) struct Conn {
-    transport: Arc<dyn AimeDbTransport>,
-    server: ServerAddr,
-    params: DbParams,
-    abort: Arc<AtomicBool>,
+struct Call {
+    command: u16,
+    request: Vec<u8>,
 }
 
-impl Conn {
-    pub(super) fn new(
-        transport: Arc<dyn AimeDbTransport>,
-        server: ServerAddr,
-        params: DbParams,
-        abort: Arc<AtomicBool>,
-    ) -> Self {
-        Self { transport, server, params, abort }
+impl Call {
+    fn new(params: &DbParams, command: u16, payload: &[u8]) -> Self {
+        Self { command, request: proto::encrypt(&proto::build_frame(params, command, 0, payload)) }
+    }
+}
+
+struct Link {
+    stream: Box<dyn AimeDbStream>,
+    data: Vec<u8>,
+    size: Option<usize>,
+}
+
+enum Received {
+    More,
+    Failed,
+    Complete,
+}
+
+impl Link {
+    fn receive(&mut self, slice: Duration) -> Received {
+        let mut chunk = [0u8; proto::RECV_BUFFER - 1];
+        let room = chunk.len() - self.data.len();
+        if room == 0 {
+            return Received::Failed;
+        }
+        match self.stream.recv(&mut chunk[..room], slice) {
+            Ok(0) => return Received::Failed,
+            Ok(count) => self.data.extend_from_slice(&chunk[..count]),
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(_) => return Received::Failed,
+        }
+        if self.size.is_none() && self.data.len() >= 16 {
+            let mut first = [0u8; 16];
+            first.copy_from_slice(&self.data[..16]);
+            proto::decrypt(&mut first);
+            self.size = Some(proto::frame_size(u16::from_le_bytes([first[4], first[5]])));
+        }
+        // A parsed unknown command has size zero and completes with the bytes received, unlike an
+        // unparsed first block. The operation then retains its unexpected-command result (usually 9).
+        if self.size.is_some_and(|size| self.data.len() >= size) {
+            proto::decrypt(&mut self.data);
+            Received::Complete
+        } else {
+            Received::More
+        }
     }
 
+    fn goodbye(&mut self) {
+        let _ = self.stream.send(&proto::encrypt(&proto::goodbye()));
+    }
+}
+
+#[derive(Default)]
+enum Stage {
+    #[default]
+    Begin,
+    Open {
+        reconnect: u8,
+    },
+    Settle {
+        reconnect: u8,
+        pauses: u8,
+    },
+    Receive(Link),
+    Decide,
+}
+
+enum Flow {
+    Go(Stage),
+    Yield(Stage),
+    Pause(Stage, Duration),
+    Finish(DbOutput),
+}
+
+struct Job {
+    transport: Arc<dyn AimeDbTransport>,
+    params: DbParams,
+    op: DbOp,
+    server: Option<ServerAddr>,
+    resolved: Option<ServerAddr>,
+    shared: Arc<Shared>,
+    result: Sender<DbOutput>,
+    call: Call,
+    deadline: Duration,
+    attempt: u8,
+    wake: Duration,
+    stage: Stage,
+}
+
+/// A worker job: resolve when `server` is `None`, then run `op`.
+pub(super) fn start(
+    workers: &dyn Workers,
+    transport: Arc<dyn AimeDbTransport>,
+    server: Option<ServerAddr>,
+    params: DbParams,
+    op: DbOp,
+) -> Pending<DbOutput> {
+    let (result, pending) = channel();
+    let call = first(&op, &params);
+    let job = Job {
+        transport,
+        params,
+        op,
+        server,
+        resolved: None,
+        shared: Arc::clone(&pending.shared),
+        result,
+        call,
+        deadline: Duration::ZERO,
+        attempt: 0,
+        wake: Duration::ZERO,
+        stage: Stage::default(),
+    };
+    let _ = workers.start(JOB_NAME, Box::new(job)).map(Worker::detach);
+    pending
+}
+
+impl Task for Job {
+    fn step(&mut self, turn: Turn) -> Step {
+        self.shared.inline.store(!turn.blocking, Ordering::Relaxed);
+        if turn.now < self.wake {
+            return Step::Wait(self.wake - turn.now);
+        }
+        let Some(server) = self.server else { return self.resolve() };
+        let mut stage = std::mem::take(&mut self.stage);
+        loop {
+            match self.advance(stage, server, turn) {
+                Flow::Go(next) => stage = next,
+                Flow::Yield(next) => {
+                    self.stage = next;
+                    return Step::Wait(Duration::ZERO);
+                }
+                Flow::Pause(next, pause) => {
+                    self.stage = next;
+                    self.wake = turn.now + pause;
+                    return Step::Wait(pause);
+                }
+                Flow::Finish(output) => return self.finish(output),
+            }
+        }
+    }
+}
+
+impl Job {
     fn aborted(&self) -> bool {
-        self.abort.load(Ordering::Relaxed)
+        self.shared.abort.load(Ordering::Relaxed)
+    }
+
+    fn finish(&mut self, mut output: DbOutput) -> Step {
+        output.resolved = self.resolved;
+        let _ = self.result.send(output);
+        Step::Done
+    }
+
+    fn resolve(&mut self) -> Step {
+        match self.transport.resolve(super::DB_HOST, super::DB_PORT) {
+            Ok(addr) => {
+                self.server = Some(addr);
+                self.resolved = Some(addr);
+                Step::Wait(Duration::ZERO)
+            }
+            Err(_) => self.finish(DbOutput::failed(InternalCode::RESOLVE_FAILED)),
+        }
+    }
+
+    fn advance(&mut self, stage: Stage, server: ServerAddr, turn: Turn) -> Flow {
+        match stage {
+            Stage::Begin => {
+                self.deadline = turn.now + DEADLINE;
+                self.attempt = 0;
+                Flow::Go(Stage::Open { reconnect: 0 })
+            }
+            Stage::Open { reconnect } => self.open(server, turn.now, reconnect),
+            Stage::Settle { reconnect, pauses } => {
+                let next = if pauses > 1 {
+                    Stage::Settle { reconnect, pauses: pauses - 1 }
+                } else {
+                    Stage::Open { reconnect }
+                };
+                Flow::Pause(next, RECONNECT_PAUSE)
+            }
+            Stage::Receive(link) => self.receive(link, turn),
+            Stage::Decide => self.decide(turn.now),
+        }
     }
 
     /// Each transport connect waits through pending-connect handling on one socket. Only hard failures consume
     /// the three immediate reconnects; a pending-connect timeout belongs to the overall request deadline.
-    fn connect(&self, deadline: Instant) -> Result<Box<dyn backend::aime_db::AimeDbStream>, ()> {
-        for reconnect in 0..=3 {
-            if self.aborted() || Instant::now() >= deadline {
-                return Err(());
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match self.transport.connect(self.server, remaining) {
-                Ok(stream) => return Ok(stream),
-                Err(error)
-                    if reconnect < 3
-                        && !matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) =>
-                {
-                    // The failed socket is closed by the transport before returning. Keep both native pauses
-                    // distinct from the 500 ms request retry, even though socket creation is transport-owned.
-                    std::thread::sleep(RECONNECT_PAUSE);
-                    std::thread::sleep(RECONNECT_PAUSE);
-                }
-                Err(_) => return Err(()),
-            }
+    fn open(&mut self, server: ServerAddr, now: Duration, reconnect: u8) -> Flow {
+        if self.aborted() || now >= self.deadline {
+            return Flow::Go(Stage::Decide);
         }
-        Err(())
+        match self.transport.connect(server, self.deadline.saturating_sub(now)) {
+            Ok(mut stream) => match stream.send(&self.call.request) {
+                Ok(()) => Flow::Yield(Stage::Receive(Link {
+                    stream,
+                    data: Vec::with_capacity(proto::RECV_BUFFER),
+                    size: None,
+                })),
+                Err(_) => Flow::Yield(Stage::Decide),
+            },
+            // The failed socket is closed by the transport before returning. Keep both native pauses
+            // distinct from the 500 ms request retry, even though socket creation is transport-owned.
+            Err(error)
+                if reconnect < RECONNECTS
+                    && !matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) =>
+            {
+                Flow::Yield(Stage::Settle { reconnect: reconnect + 1, pauses: RECONNECT_PAUSES })
+            }
+            Err(_) => Flow::Yield(Stage::Decide),
+        }
     }
 
-    /// One request/response exchange with the retry rule of B.5; returns the decrypted response frame of the
-    /// command that answers `command`.
-    fn exchange(&mut self, command: u16, payload: &[u8]) -> Result<Vec<u8>, Failure> {
-        let request = proto::encrypt(&proto::build_frame(&self.params, command, 0, payload));
-        let deadline = Instant::now() + DEADLINE;
-        for attempt in 0..2 {
-            match self.once(&request, deadline) {
-                Ok(frame) => {
-                    let header = proto::Header::parse(&frame).ok_or(InternalCode::SERVER_ERROR)?;
-                    if header.status == 0 {
-                        return Err(InternalCode::SERVER_ERROR);
-                    }
-                    if header.cmd != reply_of(command) {
-                        return Err(InternalCode::SERVER_TIMEOUT);
-                    }
-                    return Ok(frame);
-                }
-                Err(()) if attempt == 0 && !self.aborted() && Instant::now() + RETRY_PAUSE < deadline => {
-                    std::thread::sleep(RETRY_PAUSE);
-                }
-                Err(()) => break,
+    fn receive(&mut self, mut link: Link, turn: Turn) -> Flow {
+        let slice = if turn.blocking { RECV_SLICE } else { Duration::ZERO };
+        let received = if self.aborted() || turn.now >= self.deadline { Received::Failed } else { link.receive(slice) };
+        match received {
+            Received::More => Flow::Yield(Stage::Receive(link)),
+            Received::Failed => {
+                link.goodbye();
+                Flow::Yield(Stage::Decide)
+            }
+            Received::Complete => {
+                link.goodbye();
+                let reply = check(self.call.command, link.data);
+                self.conclude(reply)
             }
         }
-        Err(InternalCode::SERVER_ERROR)
     }
 
-    /// Connect, send, receive one response, goodbye, close.
-    fn once(&mut self, request: &[u8], deadline: Instant) -> Result<Vec<u8>, ()> {
-        let mut stream = self.connect(deadline)?;
-        stream.send(request).map_err(|_| ())?;
-        let mut data: Vec<u8> = Vec::with_capacity(proto::RECV_BUFFER);
-        let mut expected = None;
-        let result = loop {
-            if self.aborted() || Instant::now() >= deadline {
-                break Err(());
-            }
-            let mut chunk = [0u8; proto::RECV_BUFFER - 1];
-            let room = (proto::RECV_BUFFER - 1 - data.len()).min(chunk.len());
-            if room == 0 {
-                break Err(());
-            }
-            match stream.recv(&mut chunk[..room], RECV_SLICE) {
-                Ok(0) => break Err(()),
-                Ok(count) => data.extend_from_slice(&chunk[..count]),
-                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                }
-                Err(_) => break Err(()),
-            }
-            if expected.is_none() && data.len() >= 16 {
-                let mut first = [0u8; 16];
-                first.copy_from_slice(&data[..16]);
-                proto::decrypt(&mut first);
-                expected = Some(proto::frame_size(u16::from_le_bytes([first[4], first[5]])));
-            }
-            // A parsed unknown command has size zero and completes with the bytes received, unlike an
-            // unparsed first block. The operation then retains its unexpected-command result (usually 9).
-            if expected.is_some_and(|size| data.len() >= size) {
-                proto::decrypt(&mut data);
-                break Ok(data);
-            }
-        };
-        let goodbye = proto::encrypt(&proto::goodbye());
-        let _ = stream.send(&goodbye);
-        result
+    fn decide(&mut self, now: Duration) -> Flow {
+        if self.attempt == 0 && !self.aborted() && now + RETRY_PAUSE < self.deadline {
+            self.attempt = 1;
+            Flow::Pause(Stage::Open { reconnect: 0 }, RETRY_PAUSE)
+        } else {
+            self.conclude(Err(InternalCode::SERVER_ERROR))
+        }
     }
+
+    fn conclude(&mut self, reply: Result<Vec<u8>, Failure>) -> Flow {
+        match then(&self.op, &self.params, self.call.command, reply) {
+            Next::Done(output) => Flow::Finish(output),
+            Next::Call(call) => {
+                self.call = call;
+                Flow::Yield(Stage::Begin)
+            }
+        }
+    }
+}
+
+fn check(command: u16, frame: Vec<u8>) -> Result<Vec<u8>, Failure> {
+    let header = proto::Header::parse(&frame).ok_or(InternalCode::SERVER_ERROR)?;
+    if header.status == 0 {
+        return Err(InternalCode::SERVER_ERROR);
+    }
+    if header.cmd != reply_of(command) {
+        return Err(InternalCode::SERVER_TIMEOUT);
+    }
+    Ok(frame)
 }
 
 /// What an operation brings back; the core applies it to `R` (C 6.4).
@@ -316,36 +475,22 @@ fn felica_output((code, access): (InternalCode, Option<[u8; 10]>), flags_set: u3
     DbOutput { code, access_code: access, flags: flags_set, ..DbOutput::default() }
 }
 
-/// Runs `op` on `conn`. A transport failure is code 10 (9 for a wrong response command), except the alive check
-/// which maps both to 10.
-pub(super) fn run(conn: &mut Conn, op: &DbOp, fw_kind: u8) -> DbOutput {
+enum Next {
+    Call(Call),
+    Done(DbOutput),
+}
+
+fn first(op: &DbOp, params: &DbParams) -> Call {
+    let fw_kind = params.fw_kind;
     match op {
-        DbOp::Alive => match conn.exchange(cmd::ALIVE, &[]) {
-            Ok(frame) => DbOutput::failed(proto::parse_alive(&frame)),
-            Err(_) => DbOutput::failed(InternalCode::SERVER_ERROR),
-        },
-        DbOp::CampaignInfo => match conn.exchange(cmd::CAMPAIGN_INFO, &[]) {
-            Ok(frame) => {
-                let (code, entries) = proto::parse_campaign_info(&frame);
-                DbOutput { code, campaign_info: Some(entries), ..DbOutput::default() }
-            }
-            Err(code) => DbOutput::failed(code),
-        },
-        DbOp::CampaignClear(id) => match conn.exchange(cmd::CAMPAIGN_CLEAR, &id.to_le_bytes()) {
-            Ok(frame) => {
-                let (code, entries) = proto::parse_campaign_clear(&frame);
-                DbOutput { code, campaign_clear: Some(entries), ..DbOutput::default() }
-            }
-            Err(code) => DbOutput::failed(code),
-        },
+        DbOp::Alive => Call::new(params, cmd::ALIVE, &[]),
+        DbOp::CampaignInfo => Call::new(params, cmd::CAMPAIGN_INFO, &[]),
+        DbOp::CampaignClear(id) => Call::new(params, cmd::CAMPAIGN_CLEAR, &id.to_le_bytes()),
         DbOp::LogStatus(a, b) => {
             let mut payload = [0u8; 8];
             payload[..4].copy_from_slice(&a.to_le_bytes());
             payload[4..].copy_from_slice(&b.to_le_bytes());
-            match conn.exchange(cmd::LOG_STATUS, &payload) {
-                Ok(frame) => DbOutput::failed(proto::parse_log_ack(&frame)),
-                Err(code) => DbOutput::failed(code),
-            }
+            Call::new(params, cmd::LOG_STATUS, &payload)
         }
         DbOp::SingleLog(log) => {
             let (a, b, c, d, e, f) = log.fields;
@@ -356,121 +501,91 @@ pub(super) fn run(conn: &mut Conn, op: &DbOp, fw_kind: u8) -> DbOutput {
             payload[16..20].copy_from_slice(&d.to_le_bytes());
             payload[20..24].copy_from_slice(&e.to_le_bytes());
             payload[24..28].copy_from_slice(&f.to_le_bytes());
-            match conn.exchange(cmd::SINGLE_LOG, &payload) {
-                Ok(frame) => DbOutput::failed(proto::parse_log_ack(&frame)),
-                Err(code) => DbOutput::failed(code),
-            }
+            Call::new(params, cmd::SINGLE_LOG, &payload)
         }
         DbOp::MultiLog(entries) => {
             let encoded: Vec<[u8; 48]> = entries.iter().take(20).map(LogEntry::encode).collect();
-            match conn.exchange(cmd::MULTI_LOG, &proto::multi_log_payload(&encoded)) {
-                Ok(frame) => {
-                    let (code, bytes) = proto::parse_multi_log(&frame, encoded.len());
-                    DbOutput { code, log_bytes: bytes, ..DbOutput::default() }
-                }
-                Err(code) => DbOutput::failed(code),
-            }
+            Call::new(params, cmd::MULTI_LOG, &proto::multi_log_payload(&encoded))
         }
-        DbOp::FelicaCheck { idm, pmm, register_missing } => {
-            let payload = proto::felica_payload(idm, pmm);
-            match conn.exchange(cmd::FELICA_LOOKUP, &payload) {
-                Ok(frame) => {
-                    let lookup = proto::parse_felica_lookup(&frame);
-                    if lookup.0 == InternalCode::FELICA_ID_NOT_FOUND && *register_missing {
-                        register_felica(conn, &payload)
-                    } else {
-                        felica_output(lookup, 0)
-                    }
-                }
-                Err(code) => DbOutput::failed(code),
-            }
+        DbOp::FelicaCheck { idm, pmm, .. } | DbOp::FelicaGet { idm, pmm } => {
+            Call::new(params, cmd::FELICA_LOOKUP, &proto::felica_payload(idm, pmm))
         }
-        DbOp::FelicaGet { idm, pmm } => match conn.exchange(cmd::FELICA_LOOKUP, &proto::felica_payload(idm, pmm)) {
-            Ok(frame) => felica_output(proto::parse_felica_lookup(&frame), 0),
-            Err(code) => DbOutput::failed(code),
-        },
-        DbOp::FelicaRegist { idm, pmm } => register_felica(conn, &proto::felica_payload(idm, pmm)),
-        DbOp::AimeCheck { req, register_missing } => {
-            let payload = aime_request(req, fw_kind);
-            match conn.exchange(cmd::AIME_LOOKUP, &payload) {
-                Ok(frame) => {
-                    let lookup = proto::parse_aime_lookup(&frame);
-                    if lookup.0 == InternalCode::AIME_ID_NOT_FOUND && *register_missing {
-                        register_aime(conn, &payload, flags::AIME_REGISTERED)
-                    } else {
-                        aime_output(lookup, 0)
-                    }
-                }
-                Err(code) => DbOutput::failed(code),
-            }
+        DbOp::FelicaRegist { idm, pmm } => Call::new(params, cmd::FELICA_REGISTER, &proto::felica_payload(idm, pmm)),
+        DbOp::AimeCheck { req, .. } | DbOp::AimeGetex(req) => {
+            Call::new(params, cmd::AIME_LOOKUP, &aime_request(req, fw_kind))
         }
-        DbOp::AimeGetex(req) => match conn.exchange(cmd::AIME_LOOKUP, &aime_request(req, fw_kind)) {
-            Ok(frame) => aime_output(proto::parse_aime_lookup(&frame), 0),
-            Err(code) => DbOutput::failed(code),
-        },
-        DbOp::AimeRegist(req) => register_aime(conn, &aime_request(req, fw_kind), 0),
-        DbOp::AimeGet(req) => match conn.exchange(cmd::AIME_LOOKUP2, &aime_request(req, fw_kind)) {
-            Ok(frame) => aime_output(proto::parse_aime_lookup2(&frame), 0),
-            Err(code) => DbOutput::failed(code),
-        },
+        DbOp::AimeRegist(req) => Call::new(params, cmd::AIME_REGISTER, &aime_request(req, fw_kind)),
+        DbOp::AimeGet(req) => Call::new(params, cmd::AIME_LOOKUP2, &aime_request(req, fw_kind)),
         DbOp::AimeGetS { extra, aux } => {
-            match conn.exchange(cmd::LITE_S_LOOKUP, &proto::lite_s_payload(extra, *aux, fw_kind)) {
-                Ok(frame) => aime_output(proto::parse_lite_s(&frame), 0),
-                Err(code) => DbOutput::failed(code),
-            }
+            Call::new(params, cmd::LITE_S_LOOKUP, &proto::lite_s_payload(extra, *aux, fw_kind))
         }
     }
+}
+
+/// What follows the answer to `answered`. A transport failure is code 10 (9 for a wrong response command),
+/// except the alive check which maps both to 10.
+fn then(op: &DbOp, params: &DbParams, answered: u16, reply: Result<Vec<u8>, Failure>) -> Next {
+    let frame = match reply {
+        Ok(frame) => frame,
+        Err(code) => {
+            let code = if matches!(op, DbOp::Alive) { InternalCode::SERVER_ERROR } else { code };
+            return Next::Done(DbOutput::failed(code));
+        }
+    };
+    let fw_kind = params.fw_kind;
+    let done = match op {
+        DbOp::Alive => DbOutput::failed(proto::parse_alive(&frame)),
+        DbOp::CampaignInfo => {
+            let (code, entries) = proto::parse_campaign_info(&frame);
+            DbOutput { code, campaign_info: Some(entries), ..DbOutput::default() }
+        }
+        DbOp::CampaignClear(_) => {
+            let (code, entries) = proto::parse_campaign_clear(&frame);
+            DbOutput { code, campaign_clear: Some(entries), ..DbOutput::default() }
+        }
+        DbOp::LogStatus(..) | DbOp::SingleLog(_) => DbOutput::failed(proto::parse_log_ack(&frame)),
+        DbOp::MultiLog(entries) => {
+            let (code, bytes) = proto::parse_multi_log(&frame, entries.len().min(20));
+            DbOutput { code, log_bytes: bytes, ..DbOutput::default() }
+        }
+        DbOp::FelicaCheck { idm, pmm, register_missing } if answered == cmd::FELICA_LOOKUP => {
+            let lookup = proto::parse_felica_lookup(&frame);
+            if lookup.0 == InternalCode::FELICA_ID_NOT_FOUND && *register_missing {
+                let payload = proto::felica_payload(idm, pmm);
+                return Next::Call(Call::new(params, cmd::FELICA_REGISTER, &payload));
+            }
+            felica_output(lookup, 0)
+        }
+        DbOp::FelicaCheck { .. } | DbOp::FelicaRegist { .. } => felica_registered(&frame),
+        DbOp::FelicaGet { .. } => felica_output(proto::parse_felica_lookup(&frame), 0),
+        DbOp::AimeCheck { req, register_missing } if answered == cmd::AIME_LOOKUP => {
+            let lookup = proto::parse_aime_lookup(&frame);
+            if lookup.0 == InternalCode::AIME_ID_NOT_FOUND && *register_missing {
+                return Next::Call(Call::new(params, cmd::AIME_REGISTER, &aime_request(req, fw_kind)));
+            }
+            aime_output(lookup, 0)
+        }
+        DbOp::AimeCheck { .. } => aime_registered(&frame, flags::AIME_REGISTERED),
+        DbOp::AimeRegist(_) => aime_registered(&frame, 0),
+        DbOp::AimeGetex(_) => aime_output(proto::parse_aime_lookup(&frame), 0),
+        DbOp::AimeGet(_) => aime_output(proto::parse_aime_lookup2(&frame), 0),
+        DbOp::AimeGetS { .. } => aime_output(proto::parse_lite_s(&frame), 0),
+    };
+    Next::Done(done)
 }
 
 fn aime_request(req: &AimeReq, fw_kind: u8) -> [u8; 16] {
     proto::aime_payload(&req.access_code, req.aux, fw_kind, req.card_code)
 }
 
-fn register_felica(conn: &mut Conn, payload: &[u8; 16]) -> DbOutput {
-    match conn.exchange(cmd::FELICA_REGISTER, payload) {
-        Ok(frame) => {
-            let result = proto::parse_felica_register(&frame);
-            let registered = if result.0.is_ok() { flags::FELICA_REGISTERED } else { 0 };
-            felica_output(result, registered)
-        }
-        Err(code) => DbOutput::failed(code),
-    }
+fn felica_registered(frame: &[u8]) -> DbOutput {
+    let result = proto::parse_felica_register(frame);
+    let registered = if result.0.is_ok() { flags::FELICA_REGISTERED } else { 0 };
+    felica_output(result, registered)
 }
 
-fn register_aime(conn: &mut Conn, payload: &[u8; 16], registered: u32) -> DbOutput {
-    match conn.exchange(cmd::AIME_REGISTER, payload) {
-        Ok(frame) => {
-            let result = proto::parse_aime_register(&frame);
-            let bits = if result.0.is_ok() { registered } else { 0 };
-            aime_output(result, bits)
-        }
-        Err(code) => DbOutput::failed(code),
-    }
-}
-
-/// A worker job: resolve when `server` is `None`, then run `op`.
-pub(super) fn job(
-    transport: Arc<dyn AimeDbTransport>,
-    server: Option<ServerAddr>,
-    params: DbParams,
-    op: DbOp,
-) -> impl FnOnce(Arc<AtomicBool>) -> DbOutput + Send + 'static {
-    move |abort| {
-        let mut resolved = None;
-        let addr = match server {
-            Some(addr) => addr,
-            None => match transport.resolve(super::DB_HOST, super::DB_PORT) {
-                Ok(addr) => {
-                    resolved = Some(addr);
-                    addr
-                }
-                Err(_) => return DbOutput::failed(InternalCode::RESOLVE_FAILED),
-            },
-        };
-        let fw_kind = params.fw_kind;
-        let mut conn = Conn::new(transport, addr, params, abort);
-        let mut output = run(&mut conn, &op, fw_kind);
-        output.resolved = resolved;
-        output
-    }
+fn aime_registered(frame: &[u8], registered: u32) -> DbOutput {
+    let result = proto::parse_aime_register(frame);
+    let bits = if result.0.is_ok() { registered } else { 0 };
+    aime_output(result, bits)
 }

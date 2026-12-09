@@ -17,6 +17,7 @@ use crate::aime::device::{
     CardKind, FelicaKind, FirmwareFiles, FirmwareStep, FollowUp, InitStep, LedFirmwareStep, PollStep, Reader,
 };
 use backend::Fs;
+use backend::Workers;
 use backend::aime_db::{AimeDbTransport, ServerAddr};
 
 /// Statuses used by the machine (`impl+2232`, C 6.2).
@@ -117,6 +118,7 @@ pub struct AimeLib {
     manager: LibManager,
     generation: u64,
     transport: Arc<dyn AimeDbTransport>,
+    workers: Arc<dyn Workers>,
     reader: Option<Reader>,
     mode: u32,
     status: u32,
@@ -172,6 +174,7 @@ impl AimeLib {
         config: LibConfig,
         manager: &LibManager,
         transport: &Arc<dyn AimeDbTransport>,
+        workers: &Arc<dyn Workers>,
         reader: Option<Reader>,
     ) -> Self {
         Self {
@@ -179,6 +182,7 @@ impl AimeLib {
             generation: manager.generation(),
             manager: manager.clone(),
             transport: Arc::clone(transport),
+            workers: Arc::clone(workers),
             reader,
             mode: 0,
             status: st::IDLE,
@@ -804,7 +808,7 @@ impl AimeLib {
             return;
         };
         if first {
-            db.resolving = Some(db::resolve(&transport));
+            db.resolving = Some(db::resolve(&*self.workers, &transport));
             return;
         }
         let Some(pending) = db.resolving.as_mut() else { return };
@@ -870,7 +874,7 @@ impl AimeLib {
         if first {
             let op = self.state_op();
             let server = self.db.as_ref().and_then(|db| db.server);
-            let job = db::spawn(db::job(Arc::clone(&self.transport), server, self.params(), op));
+            let job = db::start(&*self.workers, Arc::clone(&self.transport), server, self.params(), op);
             if let Some(db) = self.db.as_mut() {
                 db.job = Some(job);
             }
@@ -1049,7 +1053,7 @@ impl AimeLib {
         let transport = Arc::clone(&self.transport);
         let slot = if log { &mut self.log_slot } else { &mut self.db_slot };
         let Some(op) = slot.queued.take() else { return };
-        let pending = db::spawn(db::job(transport, slot.server, params, op.clone()));
+        let pending = db::start(&*self.workers, transport, slot.server, params, op.clone());
         slot.running = Some((op, pending));
     }
 

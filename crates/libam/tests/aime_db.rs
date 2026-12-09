@@ -3,17 +3,19 @@
 //! format on its own (header, AES-128-ECB with `Copyright(C)SEGA`), so the bytes the client sends and the bytes it
 //! accepts are checked against the spec, not against the client's own encoder.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use aes::Aes128;
 use backend::aime_db::{AimeDbStream, AimeDbTransport, ServerAddr, TcpTransport};
+use backend::{Handle, Step, Task, Threads, Turn, Worker, Workers};
 use ecb::cipher::{BlockDecryptMut, BlockEncryptMut, KeyInit, block_padding::NoPadding};
 use libam::aime::lib::{AimeLib, BoardInfo, InternalCode, LibConfig, LibManager, Op, PollKind, ResultBlock, flags};
+use libam::mock::SimDb;
 
 const KEY: &[u8; 16] = b"Copyright(C)SEGA";
 const ACCESS_CODE: [u8; 10] = [0x00, 0x05, 0x90, 0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34];
@@ -159,7 +161,8 @@ fn account_get_exchange_over_tcp() {
         Arc::new(TcpTransport::fixed(SocketAddrV4::new(*address.ip(), address.port())));
     let manager = LibManager::new();
     let config = LibConfig { scan_timeout_sec: 15, polling_interval: 100 };
-    let mut lib = AimeLib::new(0, config, &manager, &transport, None);
+    let workers: Arc<dyn Workers> = Arc::new(Threads);
+    let mut lib = AimeLib::new(0, config, &manager, &transport, &workers, None);
     lib.set_board_info(&BoardInfo { game_id: "SBZZ".into(), serial: SERIAL.into(), arg: 0x0102_0304 });
 
     // A reader-less lib takes the access code from the caller's result block (AccountCheck), then asks for the
@@ -230,7 +233,8 @@ fn hard_reconnect_allowance_is_independent_of_the_request_retry() {
         Arc::new(RefusingTransport { tcp: TcpTransport::fixed(address), remaining: AtomicUsize::new(7) });
     let manager = LibManager::new();
     let config = LibConfig { scan_timeout_sec: 15, polling_interval: 100 };
-    let mut lib = AimeLib::new(0, config, &manager, &transport, None);
+    let workers: Arc<dyn Workers> = Arc::new(Threads);
+    let mut lib = AimeLib::new(0, config, &manager, &transport, &workers, None);
     lib.set_board_info(&BoardInfo { game_id: "SBZZ".into(), serial: SERIAL.into(), arg: 0x0102_0304 });
     let block = ResultBlock { access_code: ACCESS_CODE, ..ResultBlock::default() };
     run(&mut lib, Op::AccountCheck(Box::new(block)), PollKind::AccountCheck, &mut 0);
@@ -262,7 +266,8 @@ fn unknown_reply_completes_on_the_first_block_without_waiting_for_eof() {
     let transport: Arc<dyn AimeDbTransport> = Arc::new(TcpTransport::fixed(address));
     let manager = LibManager::new();
     let config = LibConfig { scan_timeout_sec: 15, polling_interval: 100 };
-    let mut lib = AimeLib::new(0, config, &manager, &transport, None);
+    let workers: Arc<dyn Workers> = Arc::new(Threads);
+    let mut lib = AimeLib::new(0, config, &manager, &transport, &workers, None);
     lib.set_board_info(&BoardInfo { game_id: "SBZZ".into(), serial: SERIAL.into(), arg: 0x0102_0304 });
     let block = ResultBlock { access_code: ACCESS_CODE, ..ResultBlock::default() };
     run(&mut lib, Op::AccountCheck(Box::new(block)), PollKind::AccountCheck, &mut 0);
@@ -270,4 +275,159 @@ fn unknown_reply_completes_on_the_first_block_without_waiting_for_eof() {
     let goodbye = server.join().expect("server thread");
     assert_eq!(&goodbye[..8], &[0x3E, 0xA1, 0x23, 0x40, 102, 0, 32, 0]);
     assert_eq!(&goodbye[8..], &[0; 24]);
+}
+
+const FRAME: u64 = 16;
+const DB_DEADLINE: Duration = Duration::from_millis(5000);
+
+#[derive(Default)]
+struct StepRunner {
+    clock: AtomicU64,
+    tasks: Mutex<Vec<(Box<dyn Task>, Duration)>>,
+}
+
+impl std::fmt::Debug for StepRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StepRunner")
+    }
+}
+
+#[derive(Debug)]
+struct Detached;
+
+impl Handle for Detached {
+    fn stop(self: Box<Self>) {}
+
+    fn detach(self: Box<Self>) {}
+}
+
+impl Workers for StepRunner {
+    fn start(&self, _name: &str, task: Box<dyn Task>) -> io::Result<Worker> {
+        self.tasks.lock().unwrap().push((task, Duration::ZERO));
+        Ok(Worker::new(Box::new(Detached)))
+    }
+
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.clock.load(Ordering::Relaxed))
+    }
+
+    fn turn(&self) {
+        let now = self.now();
+        let mut tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+        tasks.retain_mut(|(task, due)| {
+            if *due > now {
+                return true;
+            }
+            match task.step(Turn { now, blocking: false }) {
+                Step::Done => false,
+                Step::Wait(pause) => {
+                    *due = now + pause;
+                    true
+                }
+            }
+        });
+        self.tasks.lock().unwrap().append(&mut tasks);
+    }
+}
+
+impl StepRunner {
+    fn frame(&self) {
+        self.clock.fetch_add(FRAME, Ordering::Relaxed);
+        self.turn();
+    }
+}
+
+#[derive(Debug)]
+struct Silent {
+    runner: Arc<StepRunner>,
+    connected_at: Mutex<Option<Duration>>,
+    waits: AtomicUsize,
+}
+
+struct Mute(Arc<Silent>);
+
+impl AimeDbStream for Mute {
+    fn send(&mut self, _data: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn recv(&mut self, _buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        if !timeout.is_zero() {
+            self.0.waits.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+
+#[derive(Debug)]
+struct SilentTransport(Arc<Silent>);
+
+impl AimeDbTransport for SilentTransport {
+    fn resolve(&self, _host: &str, port: u16) -> io::Result<ServerAddr> {
+        Ok(ServerAddr { addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port) })
+    }
+
+    fn connect(&self, _addr: ServerAddr, _timeout: Duration) -> io::Result<Box<dyn AimeDbStream>> {
+        self.0.connected_at.lock().unwrap().get_or_insert(self.0.runner.now());
+        Ok(Box::new(Mute(Arc::clone(&self.0))))
+    }
+}
+
+fn account_check(lib: &mut AimeLib, runner: &StepRunner) -> Duration {
+    let block = ResultBlock { access_code: ACCESS_CODE, aux: 2, card_code: *b"SBSD", ..ResultBlock::default() };
+    lib.start(Op::AccountCheck(Box::new(block)), 0).expect("start");
+    for _ in 0..1_000 {
+        runner.frame();
+        if lib.poll(PollKind::AccountCheck, runner.now().as_millis() as u64) {
+            return runner.now();
+        }
+    }
+    panic!("the lookup did not finish");
+}
+
+#[test]
+fn lookup_runs_on_a_runner_that_steps_inline() {
+    let runner = Arc::new(StepRunner::default());
+    let sim = SimDb::default();
+    sim.add_account(ACCESS_CODE, 4_711_001, 1);
+    let transport: Arc<dyn AimeDbTransport> = Arc::new(sim);
+    let workers: Arc<dyn Workers> = runner.clone();
+    let mut lib = AimeLib::new(
+        0,
+        LibConfig { scan_timeout_sec: 15, polling_interval: 100 },
+        &LibManager::new(),
+        &transport,
+        &workers,
+        None,
+    );
+    lib.set_board_info(&BoardInfo { game_id: "SBZZ".into(), serial: SERIAL.into(), arg: 0x0102_0304 });
+    account_check(&mut lib, &runner);
+    let result = lib.result();
+    assert_eq!(result.error, InternalCode::NONE);
+    assert_eq!(result.aime_id, 4_711_001);
+}
+
+#[test]
+fn silent_server_ends_at_the_deadline_without_a_blocking_receive() {
+    let runner = Arc::new(StepRunner::default());
+    let silent =
+        Arc::new(Silent { runner: Arc::clone(&runner), connected_at: Mutex::new(None), waits: AtomicUsize::new(0) });
+    let transport: Arc<dyn AimeDbTransport> = Arc::new(SilentTransport(Arc::clone(&silent)));
+    let workers: Arc<dyn Workers> = runner.clone();
+    let mut lib = AimeLib::new(
+        0,
+        LibConfig { scan_timeout_sec: 15, polling_interval: 100 },
+        &LibManager::new(),
+        &transport,
+        &workers,
+        None,
+    );
+    lib.set_board_info(&BoardInfo { game_id: "SBZZ".into(), serial: SERIAL.into(), arg: 0x0102_0304 });
+    let finished = account_check(&mut lib, &runner);
+    let connected = silent.connected_at.lock().unwrap().expect("connected");
+    let elapsed = finished - connected;
+    assert!(elapsed >= DB_DEADLINE, "ended before the deadline: {elapsed:?}");
+    assert!(elapsed < DB_DEADLINE + Duration::from_millis(4 * FRAME), "ended late: {elapsed:?}");
+    assert_eq!(lib.result().error, InternalCode::SERVER_ERROR);
+    assert_eq!(silent.waits.load(Ordering::Relaxed), 0);
 }

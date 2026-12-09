@@ -1,6 +1,6 @@
 //! The aimelib layer of the Aime module (`spec/libam/aime.md` parts B and C): the per-unit aimelib core (poll state
 //! machine, statuses 0..28, result block `R`, internal error codes), the Aime DB client (AES-128-ECB frames, one
-//! TCP connection per request, worker thread) and the NetworkClient scheduler (`0x14025A3A0`).
+//! TCP connection per request, worker task) and the NetworkClient scheduler (`0x14025A3A0`).
 //!
 //! # How the facade drives it
 //!

@@ -22,7 +22,7 @@ use crate::module::{Cx, ErrorCell, StateWord};
 use crate::nvram::{GameId, NvramContext, Record, RecordStatus};
 use backend::Clock;
 use backend::aime_db::AimeDbTransport;
-use backend::{Backend, SerialPorts};
+use backend::{Backend, SerialPorts, Workers};
 
 /// The ErrorCode-less fatal numbers the module itself raises.
 const FATAL_NOT_READY: u16 = 4105;
@@ -132,13 +132,19 @@ impl Aime {
         self.now_ms = now;
         self.phase = if self.config.enable { 1 } else { 3 };
         if self.config.enable {
-            self.create_units(&cx.backend.serial, &cx.backend.aime_db, now);
+            self.create_units(&cx.backend.serial, &cx.backend.aime_db, &cx.backend.workers, now);
         }
         self.sync_state();
     }
 
     /// Creates bindable reader contexts without acquiring physical COM ownership (`0x140255970`).
-    fn create_units(&mut self, serial: &Rc<dyn SerialPorts>, db: &Arc<dyn AimeDbTransport>, now: u64) {
+    fn create_units(
+        &mut self,
+        serial: &Rc<dyn SerialPorts>,
+        db: &Arc<dyn AimeDbTransport>,
+        workers: &Arc<dyn Workers>,
+        now: u64,
+    ) {
         let ports = super::device::ReaderPorts::new(Rc::clone(serial), self.config.high_baudrate);
         let ids: Vec<u32> =
             self.config.units.iter().map(|unit| Self::reader_id(unit.com_port, unit.unit_index)).collect();
@@ -150,10 +156,10 @@ impl Aime {
         let reader_config = ReaderConfig { repoll_wait_ms: self.config.polling_interval, ..ReaderConfig::default() };
         for (index, (&id, unit)) in ids.iter().zip(self.config.units.iter()).enumerate() {
             let reader = ports.bind(id, reader_config.clone());
-            let lib = AimeLib::new(id, lib_config, &self.manager, db, reader);
+            let lib = AimeLib::new(id, lib_config, &self.manager, db, workers, reader);
             self.units.push(Unit::new(index, unit.flag, lib, now, &mut self.events));
         }
-        self.net = Some(NetworkClient::new(lib_config, &self.manager, db, now));
+        self.net = Some(NetworkClient::new(lib_config, &self.manager, db, workers, now));
         self.ports = Some(ports);
         self.apply_board();
     }

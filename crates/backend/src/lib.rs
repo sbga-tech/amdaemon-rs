@@ -67,7 +67,7 @@
 //! | `adapters` | `Adapters` | the network adapters: enumeration, read-back, address configuration | `Unsupported` | `WindowsAdapters` | `UnixAdapters` (read-only) |
 //! | `lan` | `LanNet` | other cabinets: LAN-install beacon socket and sync channel | `StdLanNet` | - | - |
 //! | `wlan` | `WlanSocket` | the Wi-Fi unit: announcement socket | `UdpAnnounce` | - | - |
-//! | `workers` | `Workers` | the OS: threads for the daemon's background work (network jobs, LAN install, DNS tickets, the exchange) | `Threads`; `Unsupported` on `wasm32` | - | - |
+//! | `workers` | `Workers` | the OS: threads for the daemon's background work (network jobs, LAN install, DNS tickets, the exchange, the Aime DB jobs) | `Threads`; `Unsupported` on `wasm32` | - | - |
 //! | `aime_db` | `AimeDbTransport` | the Aime DB server: resolution and connections | `TcpTransport` | - | - |
 //! | `keychip` | `KeychipDriver` | the keychip driver and its registry store | `Unsupported` | `WindowsKeychip` | - |
 //! | `hwm` | `HwMonitor` | the hardware monitor driver | `Unsupported` | `WindowsHwMonitor` | - |

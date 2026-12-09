@@ -25,6 +25,7 @@ use crate::aime::{
 use crate::time::Tm;
 
 use super::{AimeLib, BoardInfo, LibConfig, LibManager, LogEntry, Op, PollKind, RawCampaignInfo};
+use backend::Workers;
 use backend::aime_db::AimeDbTransport;
 
 /// SendPlayLog is retried every 60 s while the previous run is finished (`0x14025A3A0`).
@@ -208,9 +209,15 @@ pub struct NetworkClient {
 
 impl NetworkClient {
     /// The constructor (`0x140259F40`): a reader-less lib, periodic work on, both timers at `now_ms`.
-    pub fn new(config: LibConfig, manager: &LibManager, transport: &Arc<dyn AimeDbTransport>, now_ms: u64) -> Self {
+    pub fn new(
+        config: LibConfig,
+        manager: &LibManager,
+        transport: &Arc<dyn AimeDbTransport>,
+        workers: &Arc<dyn Workers>,
+        now_ms: u64,
+    ) -> Self {
         Self {
-            lib: AimeLib::new(0, config, manager, transport, None),
+            lib: AimeLib::new(0, config, manager, transport, workers, None),
             ready: false,
             changed: false,
             restart_pending: false,

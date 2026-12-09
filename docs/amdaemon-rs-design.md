@@ -50,8 +50,8 @@ JavaScript glue and no `wasm-bindgen`, `js-sys` or `web-sys` in the graph. The t
 | `fs` | every file, folder and directory listing of the daemon (NVRAM backup files, ICF, error resources, ABaaS, the log file) goes through `Fs`, whose methods use `backend::fs::File` (a boxed `FileHandle`) and `backend::fs::Metadata`, never `std::fs` types, so a distro answers them from any file store; `NativeFs` stays and reports `std`'s unsupported errors; disk space and directory links report `Unsupported` |
 | OpenSSL in `libam` | not built. `backend::tls::TrustStore` is an uninhabited type there, so no session has a certificate store and Auth 2.0 CMS verification refuses every object |
 | random bytes | `Backend::random` is `Unsupported`, which a distro replaces. It serves the Auth 2.0 fallback packet and, through `LoopbackPlatform::with_random` (`amdaemon-embed` passes it) or `Services::with_random` for an exchange of its own, the Messenger session keys. Unreplaced, the fallback packet fails like a failed generator and every Messenger stays inert, each logging an error that names the missing source |
-| background work (network engine jobs and probes, LAN-install role workers, DNS tickets, ALL.Net exchange) | `Backend::workers` is `Unsupported`, which a distro replaces (see [Background work](#background-work)); unreplaced, the start fails and each site takes its existing failed-worker path |
-| worker threads of the Aime DB jobs and the billing report | not behind `Workers` yet: the spawn fails and each site takes its existing failed-worker path; no job runs inline |
+| background work (network engine jobs and probes, LAN-install role workers, DNS tickets, ALL.Net exchange, Aime DB jobs) | `Backend::workers` is `Unsupported`, which a distro replaces (see [Background work](#background-work)); unreplaced, the start fails and each site takes its existing failed-worker path |
+| worker thread of the billing report | not behind `Workers` yet: the spawn fails and the site takes its existing failed-worker path; no job runs inline |
 | main-loop clock of `amdaemon-embed` | `StdClock` does not exist; the host reads the machine's `Clock` (`tick_ms`, `sleep_ms`) |
 | log timestamps (`amdaemon-server`) | none: the local-time formatter reads a system clock the target lacks |
 | timers of the client library (network blink, inactivity watchdog) | the machine's `Clock` (`tick_ms`), which the distro supplies through `Backend::clock`: with none, `Unsupported` stands still, so the blink keeps its phase and the watchdog never alarms |
@@ -62,8 +62,9 @@ The client builds for the target with `clock` and `ipc`, as before.
 ## Background work
 
 The daemon's background work starts through `Backend::workers` (`backend::Workers`), not through `std::thread`: the
-network engine's property jobs and traceroute probes, the two LAN-install role workers, the DNS ticket worker and the
-ALL.Net exchange worker. A site hands it a `Task`, which the runner calls step by step: a step returns `Step::Done`, or
+network engine's property jobs and traceroute probes, the two LAN-install role workers, the DNS ticket worker, the
+ALL.Net exchange worker and the Aime DB jobs (name resolution, and each request with its reconnects, send, receive, deadline
+and retry pause). A site hands it a `Task`, which the runner calls step by step: a step returns `Step::Done`, or
 `Step::Wait(d)` to be called again no sooner than `d` later. A one-shot job is a task whose first step is `Done`
 (`backend::workers::once`); a service loop returns `Wait` between rounds. `Workers::start` returns a `Worker`: dropping it
 stops the task, `Worker::detach` lets it run to its end.
@@ -75,9 +76,11 @@ stops the task, `Worker::detach` lets it run to its end.
 | a distro's own | any: a runner on the daemon's own thread keeps the tasks it is given, runs a first step inside `start` if it chooses, and runs the steps that are due when libam calls `Workers::turn` at the start of every frame (`Core::execute`). It reads time from its own clock, which it also answers in `Workers::now` and passes as `Turn::now` |
 
 A step on the daemon's thread has `Turn::blocking` false, and a service loop then returns `Wait(Duration::ZERO)` when its
-channel is empty instead of waiting on it. What a step calls, the machine's transports (`Dns`, `Icmp`, `Adapters`,
-`LanNet`, `AllnetTls`), blocks the tick for as long as the machine lets it, so a distro without a network makes them
-fail or time out.
+channel is empty instead of waiting on it. An Aime DB job reads time only from `Turn::now`, receives in slices of zero
+length instead of 20 ms, and returns `Wait` for its reconnect and retry pauses and between slices, so a step does no more
+than one connect with its send, or one receive. What a step calls, the machine's transports (`Dns`, `Icmp`, `Adapters`,
+`LanNet`, `AllnetTls`, `AimeDbTransport`), blocks the tick for as long as the machine lets it, so a distro without a
+network makes them fail or time out.
 
 ## Composition
 
