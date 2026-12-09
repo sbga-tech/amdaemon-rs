@@ -9,7 +9,7 @@ use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{GetLastError, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Registry::{RegQueryValueExA, RegQueryValueExW, RegSetValueExW};
+use windows_sys::Win32::System::Registry::{RegCreateKeyExW, RegQueryValueExA, RegQueryValueExW, RegSetValueExW};
 use windows_sys::Win32::System::Threading::{CreateMutexW, ReleaseMutex, Sleep, WaitForSingleObject};
 use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_OPTION_VOLATILE};
@@ -111,7 +111,24 @@ fn open_key(key: &str, mode: KeyMode, access: RegistryAccess) -> Result<RegKey, 
     let result = match mode {
         KeyMode::Open => hklm.open_subkey_with_flags(key, access),
         KeyMode::CreateVolatile => {
-            hklm.create_subkey_with_options_flags(key, REG_OPTION_VOLATILE, access).map(|(key, _)| key)
+            let path = wide(key);
+            let mut created = null_mut();
+            match unsafe {
+                RegCreateKeyExW(
+                    hklm.raw_handle(),
+                    path.as_ptr(),
+                    0,
+                    null(),
+                    REG_OPTION_VOLATILE,
+                    access,
+                    null(),
+                    &mut created,
+                    null_mut(),
+                )
+            } {
+                0 => Ok(RegKey::predef(created)),
+                code => Err(std::io::Error::from_raw_os_error(code.cast_signed())),
+            }
         }
     };
     result.map_err(|error| match error.raw_os_error().map(i32::cast_unsigned) {
