@@ -5,11 +5,10 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::fs::{Directories, DriveType, FileOpen, Fs, NativeFs, mount_point_reparse};
+use crate::fs::{Directories, DriveType, File, FileOpen, Fs, Metadata, NativeFs, ReadDir, mount_point_reparse};
 
 /// Every drive letter becomes a directory below one root: `Y:\a\b` maps to `<root>/y/a/b`. Absolute host
 /// paths remain absolute. Volume labels and raw errors are independent of the mapping, like Win32 queries.
@@ -122,6 +121,46 @@ impl Fs for SimFs {
         NativeFs.metadata(path)
     }
 
+    fn attributes(&self, path: &Path) -> io::Result<Metadata> {
+        NativeFs.attributes(path)
+    }
+
+    fn link_metadata(&self, path: &Path) -> io::Result<Metadata> {
+        NativeFs.link_metadata(path)
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        NativeFs.create_dir(path)
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        NativeFs.create_dir_all(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<ReadDir> {
+        NativeFs.read_dir(path)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        NativeFs.remove_file(path)
+    }
+
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        NativeFs.remove_dir(path)
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        NativeFs.remove_dir_all(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        NativeFs.rename(from, to)
+    }
+
+    fn copy(&self, from: &Path, to: &Path) -> io::Result<()> {
+        NativeFs.copy(from, to)
+    }
+
     fn available_space(&self, directory: &Path) -> io::Result<u64> {
         self.available_bytes.map_or_else(|| NativeFs.available_space(directory), Ok)
     }
@@ -146,10 +185,6 @@ impl Fs for SimFs {
             return Err(io::Error::from_raw_os_error(122));
         }
         Ok(targets.clone())
-    }
-
-    fn is_system(&self, metadata: &Metadata) -> bool {
-        NativeFs.is_system(metadata)
     }
 
     fn create_dir_link(&self, target: &Path, link: &Path) -> io::Result<()> {

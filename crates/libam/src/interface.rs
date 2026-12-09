@@ -167,6 +167,10 @@ pub trait AmInterface: Debug {
     /// The host path of `cabinet_path` on the cabinet's volumes ([`backend::Fs::map`] of libam's backend): where the
     /// daemon finds a folder libam names, such as the app root.
     fn host_path(&self, cabinet_path: &str) -> std::path::PathBuf;
+
+    /// Creates the folder `cabinet_path` maps to, with its parents, unless it exists already
+    /// ([`backend::Fs::metadata`] first, then [`backend::Fs::create_dir_all`] of libam's backend).
+    fn ensure_folder(&self, cabinet_path: &str) -> std::io::Result<()>;
 }
 
 /// `AmInterface` over the shared libam state.
@@ -203,5 +207,15 @@ impl AmInterface for InterfaceHandle {
 
     fn host_path(&self, cabinet_path: &str) -> std::path::PathBuf {
         self.0.read(|core| core.backend.fs.map(cabinet_path))
+    }
+
+    fn ensure_folder(&self, cabinet_path: &str) -> std::io::Result<()> {
+        self.0.read(|core| {
+            let host = core.backend.fs.map(cabinet_path);
+            if core.backend.fs.metadata(&host).is_ok() {
+                return Ok(());
+            }
+            core.backend.fs.create_dir_all(&host)
+        })
     }
 }

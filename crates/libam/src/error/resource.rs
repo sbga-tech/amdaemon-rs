@@ -472,7 +472,7 @@ impl ResourceSet {
         }
         full.push_str(name);
         let host = paths.map(&full);
-        paths.metadata(&host).is_ok_and(|meta| meta.is_file()).then_some(host)
+        paths.metadata(&host).is_ok_and(|meta| meta.is_file).then_some(host)
     }
 
     /// `loadError` / `loadWarning` (`0x140284560`, `0x1402849A0`): the required `<base>.<language>.dll|json`,

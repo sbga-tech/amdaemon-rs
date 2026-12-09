@@ -158,7 +158,7 @@ fn file(cx: &Cx<'_>, name: &str) -> PathBuf {
     cx.backend.fs.map(&format!("{TEMP_DIR}{name}"))
 }
 
-fn open_file(cx: &Cx<'_>, name: &str, disposition: FileDisposition) -> io::Result<std::fs::File> {
+fn open_file(cx: &Cx<'_>, name: &str, disposition: FileDisposition) -> io::Result<backend::fs::File> {
     cx.backend.fs.open(
         &file(cx, name),
         FileOpen { access: FileAccess::Write, share: ShareMode::READ_WRITE, disposition, write_through: false },
@@ -179,13 +179,13 @@ fn write_file(cx: &Cx<'_>, name: &str, content: &[u8]) {
 
 /// Startup requires directory creation, both opens and the two InitTmpDir stat checks.
 fn initialize_temp(cx: &Cx<'_>) -> io::Result<()> {
-    std::fs::create_dir_all(cx.backend.fs.map(TEMP_DIR))?;
+    cx.backend.fs.create_dir_all(&cx.backend.fs.map(TEMP_DIR))?;
     let mut seed = [0u8; 2048];
     seed[2047] = b'\n';
     try_write_file(cx, "cacert.pem", &seed)?;
     let history = open_file(cx, "play_history.csv", FileDisposition::OpenAlways)?;
     drop(history);
-    if cx.backend.fs.metadata(&file(cx, "cacert.pem"))?.len() != 2048 {
+    if cx.backend.fs.metadata(&file(cx, "cacert.pem"))?.len != 2048 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "billing CA placeholder size"));
     }
     cx.backend.fs.metadata(&file(cx, "play_history.csv"))?;
@@ -233,7 +233,7 @@ pub fn load_play_history_from(paths: &dyn backend::Fs) -> Option<[(i32, i32, i32
     if out.iter().all(|&triple| triple == (-1, -1, -1)) { None } else { Some(out) }
 }
 
-fn read_stream(paths: &dyn backend::Fs, name: &str) -> io::Result<std::fs::File> {
+fn read_stream(paths: &dyn backend::Fs, name: &str) -> io::Result<backend::fs::File> {
     paths.open(
         &paths.map(&format!("{TEMP_DIR}{name}")),
         FileOpen {

@@ -7,12 +7,11 @@
 //! Open and CRT stat use Fs interception; traversal and deletion remain plain mapped host operations. Upload
 //! handles allow only concurrent readers and remain open across segments, denying writes/deletion on Windows.
 
-use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use backend::fs::{FileAccess, FileDisposition, FileOpen, ShareMode};
+use backend::fs::{File, FileAccess, FileDisposition, FileOpen, ShareMode};
 use backend::{Clock, Fs};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -66,15 +65,16 @@ struct Level {
     entries: Vec<(String, bool)>,
 }
 
-fn list_folder(host: &Path) -> std::io::Result<Vec<(String, bool)>> {
+fn list_folder(paths: &dyn Fs, host: &Path) -> std::io::Result<Vec<(String, bool)>> {
     let mut entries = Vec::new();
-    for entry in fs::read_dir(host)? {
+    for entry in paths.read_dir(host)? {
         let entry = entry?;
-        let is_dir = entry.file_type()?.is_dir();
-        match entry.file_name().into_string() {
-            Ok(name) => entries.push((name, is_dir)),
+        let name = entry.file_name().to_str().map(str::to_owned);
+        let is_dir = entry.metadata?.is_dir;
+        match name {
+            Some(name) => entries.push((name, is_dir)),
             // A name that is not text cannot be listed; the original rejects such paths as invalid.
-            Err(_) => entries.push((String::new(), is_dir)),
+            None => entries.push((String::new(), is_dir)),
         }
     }
     // The volume enumerates in name order, case-insensitively.
@@ -95,8 +95,8 @@ pub struct Search {
 
 impl Search {
     /// Opens the root. `Err` carries the lib message of the failure (`cannot open <root>\*`).
-    pub fn start(root_cabinet: &str, root_host: &Path) -> Result<Self, String> {
-        let entries = list_folder(root_host).map_err(|_| format!("cannot open {root_cabinet}*"))?;
+    pub fn start(paths: &dyn Fs, root_cabinet: &str, root_host: &Path) -> Result<Self, String> {
+        let entries = list_folder(paths, root_host).map_err(|_| format!("cannot open {root_cabinet}*"))?;
         let root = Level { host: root_host.to_path_buf(), cabinet: root_cabinet.to_owned(), entries };
         let root_bytes = encoding_rs::SHIFT_JIS.encode(root_cabinet).0.len();
         Ok(Self { stack: vec![root], found: Vec::new(), done: false, root_bytes })
@@ -129,7 +129,7 @@ impl Search {
         let host = level.host.join(&name);
         let relative = &narrow[self.root_bytes..];
         if is_dir {
-            match list_folder(&host) {
+            match list_folder(paths, &host) {
                 Ok(entries) => {
                     let level = Level { host, cabinet: format!("{full}\\"), entries };
                     self.stack.push(level);
@@ -143,10 +143,10 @@ impl Search {
             return false;
         }
         if let Ok(meta) = paths.metadata(&host) {
-            let mtime = meta.modified().map(|time| file_stamp(time, clock)).unwrap_or_default();
+            let mtime = meta.modified.map(|time| file_stamp(time, clock)).unwrap_or_default();
             // Full-path validation already proved these are ASCII, so no lossy Unicode filename reaches JSON.
             let path = String::from_utf8_lossy(relative).into_owned();
-            self.found.push(FileEntry { path, size: meta.len(), mtime });
+            self.found.push(FileEntry { path, size: meta.len, mtime });
         }
         if self.found.len() >= MAX_FILES {
             messages.push(format!("{MAX_FILES} files were detected."));
@@ -221,7 +221,7 @@ impl UploadFile {
             })?;
         let property = || UploadFail::Drop(format!("cannot get property from {cabinet}"));
         let meta = file.metadata().map_err(|_| property())?;
-        let size = meta.len();
+        let size = meta.len;
         if size == 0 || size > max_bytes {
             return Err(property());
         }
@@ -229,7 +229,7 @@ impl UploadFile {
         if total_segments < next_segment {
             return Err(property());
         }
-        let mtime = meta.modified().map(|time| file_stamp(time, clock)).map_err(|_| property())?;
+        let mtime = meta.modified.map(|time| file_stamp(time, clock)).ok_or_else(property)?;
         let mut hasher = Md5::new();
         let mut buffer = vec![0u8; SEGMENT_SIZE as usize];
         loop {
@@ -273,12 +273,12 @@ pub fn delete_if_unchanged(
             },
         )
         .ok()?;
-    let current = file.metadata().ok()?.modified().map(|time| file_stamp(time, clock)).ok()?;
+    let current = file.metadata().ok()?.modified.map(|time| file_stamp(time, clock))?;
     drop(file);
     if current != mtime {
         return None;
     }
-    fs::remove_file(host)
+    paths.remove_file(host)
         .err()
         .map(|error| format!("Cannot DeleteFile: {cabinet}{}", error.raw_os_error().unwrap_or(0)))
 }
@@ -286,6 +286,7 @@ pub fn delete_if_unchanged(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use backend::clock::NativeClock;
 
     #[test]
@@ -307,7 +308,7 @@ mod tests {
         fs::write(dir.path().join("a.log"), b"1").unwrap();
         fs::write(dir.path().join("b/sub/c.log"), b"22").unwrap();
         fs::write(dir.path().join("b/z.log"), b"333").unwrap();
-        let mut search = Search::start(r"Y:\G\abaas\", dir.path()).unwrap();
+        let mut search = Search::start(&backend::fs::NativeFs, r"Y:\G\abaas\", dir.path()).unwrap();
         let mut messages = Vec::new();
         let mut steps = 0;
         while !search.step(&backend::fs::NativeFs, &NativeClock, &mut messages) {
@@ -324,7 +325,7 @@ mod tests {
         for index in 0..260 {
             fs::write(dir.path().join(format!("f{index:03}")), b"x").unwrap();
         }
-        let mut search = Search::start(r"Y:\G\abaas\", dir.path()).unwrap();
+        let mut search = Search::start(&backend::fs::NativeFs, r"Y:\G\abaas\", dir.path()).unwrap();
         while !search.step(&backend::fs::NativeFs, &NativeClock, &mut messages) {}
         assert_eq!(search.into_files().len(), MAX_FILES);
         assert_eq!(messages, ["250 files were detected."]);
@@ -339,7 +340,7 @@ mod tests {
         fs::write(dir.path().join("ｱ.log"), b"x").unwrap();
         fs::create_dir(dir.path().join("日本語")).unwrap();
         fs::write(dir.path().join("日本語/hidden.log"), b"x").unwrap();
-        let mut search = Search::start(r"Y:\G\abaas\", dir.path()).unwrap();
+        let mut search = Search::start(&backend::fs::NativeFs, r"Y:\G\abaas\", dir.path()).unwrap();
         let mut messages = Vec::new();
         while !search.step(&backend::fs::NativeFs, &NativeClock, &mut messages) {}
         let files = search.into_files();
@@ -352,12 +353,12 @@ mod tests {
 
         // The root is part of the full-byte capacity: 57 + 200 is accepted, 58 + 200 is not.
         let root = format!("Y:\\{}\\", "r".repeat(53));
-        let mut search = Search::start(&root, dir.path()).unwrap();
+        let mut search = Search::start(&backend::fs::NativeFs, &root, dir.path()).unwrap();
         messages.clear();
         while !search.step(&backend::fs::NativeFs, &NativeClock, &mut messages) {}
         assert_eq!(search.into_files().len(), 1);
         let root = format!("Y:\\{}\\", "r".repeat(54));
-        let mut search = Search::start(&root, dir.path()).unwrap();
+        let mut search = Search::start(&backend::fs::NativeFs, &root, dir.path()).unwrap();
         messages.clear();
         while !search.step(&backend::fs::NativeFs, &NativeClock, &mut messages) {}
         assert!(search.into_files().is_empty());

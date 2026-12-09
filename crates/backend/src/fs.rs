@@ -15,9 +15,12 @@
 //! EWF interception belongs to `open` and CRT-style `metadata`, never `map`; directory creation, enumeration
 //! and deletion keep the plain mapped path. Whole-file consumers must open through this trait as well.
 
-use std::fs::{File, Metadata, OpenOptions};
-use std::io::{self, Read, Write};
+use std::ffi::OsStr;
+use std::fmt::Debug;
+use std::fs::OpenOptions;
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Desired file access, independent of the access granted to other handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +105,98 @@ pub enum DriveType {
     RamDisk = 6,
 }
 
+pub trait FileHandle: Read + Write + Seek + Debug {
+    fn metadata(&self) -> io::Result<Metadata>;
+
+    fn set_len(&self, len: u64) -> io::Result<()>;
+
+    fn sync_all(&self) -> io::Result<()>;
+
+    fn sync_data(&self) -> io::Result<()> {
+        self.sync_all()
+    }
+}
+
+pub type File = Box<dyn FileHandle>;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Metadata {
+    pub len: u64,
+    pub is_file: bool,
+    pub is_dir: bool,
+    pub modified: Option<SystemTime>,
+    pub system: bool,
+    pub is_link: bool,
+}
+
+impl From<&std::fs::Metadata> for Metadata {
+    fn from(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            is_file: metadata.is_file(),
+            is_dir: metadata.is_dir(),
+            modified: metadata.modified().ok(),
+            #[cfg(windows)]
+            system: crate::windows::fs::is_system(metadata),
+            #[cfg(not(windows))]
+            system: false,
+            is_link: metadata.file_type().is_symlink(),
+        }
+    }
+}
+
+impl FileHandle for std::fs::File {
+    fn metadata(&self) -> io::Result<Metadata> {
+        std::fs::File::metadata(self).map(|metadata| Metadata::from(&metadata))
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        std::fs::File::set_len(self, len)
+    }
+
+    fn sync_all(&self) -> io::Result<()> {
+        std::fs::File::sync_all(self)
+    }
+
+    fn sync_data(&self) -> io::Result<()> {
+        std::fs::File::sync_data(self)
+    }
+}
+
+#[derive(Debug)]
+pub struct DirEntry {
+    pub path: PathBuf,
+    pub metadata: io::Result<Metadata>,
+}
+
+impl DirEntry {
+    pub fn file_name(&self) -> &OsStr {
+        self.path.file_name().unwrap_or_default()
+    }
+}
+
+pub struct ReadDir(Box<dyn Iterator<Item = io::Result<DirEntry>>>);
+
+impl ReadDir {
+    pub fn new(entries: impl Iterator<Item = io::Result<DirEntry>> + 'static) -> Self {
+        Self(Box::new(entries))
+    }
+}
+
+impl Iterator for ReadDir {
+    type Item = io::Result<DirEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+}
+
+impl Debug for ReadDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadDir")
+    }
+}
+
 /// Maps cabinet paths and implements filesystem effects that differ between operating systems.
 pub trait Fs {
     /// The host path of `cabinet_path` (`X:\dir\file`, either slash accepted).
@@ -131,14 +226,73 @@ pub trait Fs {
     /// Open with explicit access, sharing and disposition. Preserve `io::Error::raw_os_error()` rather than
     /// collapsing Win32 file-not-found (2), path-not-found (3) and sharing-violation (32) into `ErrorKind`.
     /// Non-Windows native files support disposition and access, but not Win32 handle-sharing enforcement.
-    fn open(&self, path: &Path, options: FileOpen) -> io::Result<File> {
-        NativeFs.open(path, options)
-    }
+    fn open(&self, path: &Path, options: FileOpen) -> io::Result<File>;
 
     /// CRT-style file stat on an already mapped path, following symbolic links. Filesystem wrappers may filter
     /// this operation independently of directory creation, enumeration, deletion and Win32 attribute queries.
-    fn metadata(&self, path: &Path) -> io::Result<Metadata> {
-        NativeFs.metadata(path)
+    fn metadata(&self, path: &Path) -> io::Result<Metadata>;
+
+    fn attributes(&self, path: &Path) -> io::Result<Metadata>;
+
+    /// Like [`Fs::attributes`], without following a symbolic link or junction at the final component. A medium
+    /// without links answers as `attributes` does.
+    fn link_metadata(&self, path: &Path) -> io::Result<Metadata> {
+        self.attributes(path)
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()>;
+
+    fn read_dir(&self, path: &Path) -> io::Result<ReadDir>;
+
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+
+    fn remove_dir(&self, path: &Path) -> io::Result<()>;
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+
+    fn is_dir(&self, path: &Path) -> bool {
+        self.attributes(path).is_ok_and(|attributes| attributes.is_dir)
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        self.attributes(path).is_ok_and(|attributes| attributes.is_file)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.attributes(path).is_ok()
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        if path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        match self.create_dir(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) if self.is_dir(path) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        match path.parent() {
+            Some(parent) => self.create_dir_all(parent)?,
+            None => return Err(io::Error::other("failed to create the whole directory tree")),
+        }
+        match self.create_dir(path) {
+            Ok(()) => Ok(()),
+            Err(_) if self.is_dir(path) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        for entry in self.read_dir(path)? {
+            let entry = entry?;
+            if entry.metadata?.is_dir {
+                self.remove_dir_all(&entry.path)?;
+            } else {
+                self.remove_file(&entry.path)?;
+            }
+        }
+        self.remove_dir(path)
     }
 
     /// Read a whole file through the open seam, retaining ordinary std file sharing. Handle metadata sizes the
@@ -153,7 +307,7 @@ pub trait Fs {
                 write_through: false,
             },
         )?;
-        let mut bytes = Vec::with_capacity(file.metadata()?.len().try_into().unwrap_or(0));
+        let mut bytes = Vec::with_capacity(file.metadata()?.len.try_into().unwrap_or(0));
         file.read_to_end(&mut bytes)?;
         Ok(bytes)
     }
@@ -186,7 +340,7 @@ pub trait Fs {
 
     /// Copy a file over `to`, replacing an existing one: the original's `CopyFileW(from, to, FALSE)`.
     fn copy(&self, from: &Path, to: &Path) -> io::Result<()> {
-        std::fs::copy(from, to).map(drop)
+        self.write(to, &self.read(from)?)
     }
 
     /// Drive identity for an ASCII A-Z letter (case-insensitive), without mapping its cabinet root.
@@ -246,9 +400,6 @@ pub trait Fs {
         )
     }
 
-    /// Whether metadata carries `FILE_ATTRIBUTE_SYSTEM` (false on hosts without that attribute).
-    fn is_system(&self, metadata: &Metadata) -> bool;
-
     /// Create the APM directory link. On Windows the mount-point substitute name is `\??\` plus the exact
     /// target spelling (including its trailing separator), the print name is empty and data length is
     /// substitute-name byte length + 12. `link` may be absent or an empty directory created by the shared
@@ -300,7 +451,52 @@ impl Fs for NativeFs {
     }
 
     fn metadata(&self, path: &Path) -> io::Result<Metadata> {
-        std::fs::metadata(path)
+        std::fs::metadata(path).map(|metadata| Metadata::from(&metadata))
+    }
+
+    fn attributes(&self, path: &Path) -> io::Result<Metadata> {
+        std::fs::metadata(path).map(|metadata| Metadata::from(&metadata))
+    }
+
+    fn link_metadata(&self, path: &Path) -> io::Result<Metadata> {
+        std::fs::symlink_metadata(path).map(|metadata| Metadata::from(&metadata))
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        std::fs::create_dir(path)
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<ReadDir> {
+        Ok(ReadDir::new(std::fs::read_dir(path)?.map(|entry| {
+            entry.map(|entry| DirEntry {
+                path: entry.path(),
+                metadata: entry.metadata().map(|metadata| Metadata::from(&metadata)),
+            })
+        })))
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        std::fs::remove_file(path)
+    }
+
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        std::fs::remove_dir(path)
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        std::fs::remove_dir_all(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn copy(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::copy(from, to).map(drop)
     }
 
     fn open(&self, path: &Path, options: FileOpen) -> io::Result<File> {
@@ -334,11 +530,7 @@ impl Fs for NativeFs {
             }
             error
         });
-        result
-    }
-
-    fn is_system(&self, _metadata: &Metadata) -> bool {
-        false
+        result.map(|file| Box::new(file) as File)
     }
 
     fn create_dir_link(&self, target: &Path, link: &Path) -> io::Result<()> {

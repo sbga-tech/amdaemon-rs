@@ -253,14 +253,14 @@ impl TimeZoneRecord {
     }
 }
 
-fn read_copy(file: &mut std::fs::File, offset: u64) -> Result<[u8; RECORD_SIZE], RtcError> {
+fn read_copy(file: &mut backend::fs::File, offset: u64) -> Result<[u8; RECORD_SIZE], RtcError> {
     let mut bytes = [0u8; RECORD_SIZE];
     file.seek(SeekFrom::Start(offset)).map_err(|_| RtcError::Storage)?;
     file.read_exact(&mut bytes).map_err(|_| RtcError::Storage)?;
     Ok(bytes)
 }
 
-fn write_copy(file: &mut std::fs::File, offset: u64, bytes: &[u8; RECORD_SIZE]) -> Result<(), RtcError> {
+fn write_copy(file: &mut backend::fs::File, offset: u64, bytes: &[u8; RECORD_SIZE]) -> Result<(), RtcError> {
     file.seek(SeekFrom::Start(offset)).map_err(|_| RtcError::Storage)?;
     file.write_all(bytes).map_err(|_| RtcError::Storage)
 }

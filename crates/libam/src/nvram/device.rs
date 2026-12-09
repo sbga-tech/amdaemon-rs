@@ -5,12 +5,12 @@
 //! initialised, `-5` OS failure, `-6` short read, `-7` short write. The original opens the files with
 //! write-through and no buffering; here every write is followed by `sync_data`, which keeps the same durability.
 
-use std::fs::{self, File};
+use std::cell::RefCell;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use backend::Fs;
-use backend::fs::{FileAccess, FileDisposition, FileOpen, ShareMode};
+use backend::fs::{File, FileAccess, FileDisposition, FileOpen, ShareMode};
 
 /// Alignment of both devices (`0x200`).
 pub const ALIGNMENT: u32 = 0x200;
@@ -37,7 +37,7 @@ impl Device {
 /// An opened device file of exactly [`Device::size`] bytes.
 #[derive(Debug)]
 pub struct DeviceFile {
-    file: File,
+    file: RefCell<File>,
     size: u32,
 }
 
@@ -48,7 +48,7 @@ impl DeviceFile {
     pub fn open(host_fs: &dyn Fs, path: &Path, size: u32) -> io::Result<Self> {
         if host_fs.metadata(path).is_err() {
             if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-                match fs::create_dir(parent) {
+                match host_fs.create_dir(parent) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => return Err(error),
@@ -65,10 +65,10 @@ impl DeviceFile {
             )?;
         }
         let file = host_fs.open_backup_file(path)?;
-        if file.metadata()?.len() != u64::from(size) {
+        if file.metadata()?.len != u64::from(size) {
             file.set_len(u64::from(size))?;
         }
-        Ok(Self { file, size })
+        Ok(Self { file: RefCell::new(file), size })
     }
 
     fn check(&self, offset: u32, len: usize) -> bool {
@@ -81,7 +81,10 @@ impl DeviceFile {
         if !self.check(offset, buf.len()) {
             return -2;
         }
-        let result = (&self.file).seek(SeekFrom::Start(u64::from(offset))).and_then(|_| (&self.file).read_exact(buf));
+        let result = {
+            let mut file = self.file.borrow_mut();
+            file.seek(SeekFrom::Start(u64::from(offset))).and_then(|_| file.read_exact(buf))
+        };
         match result {
             Ok(()) => 0,
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => -6,
@@ -94,13 +97,16 @@ impl DeviceFile {
         if !self.check(offset, buf.len()) {
             return -2;
         }
-        let result = (&self.file).seek(SeekFrom::Start(u64::from(offset))).and_then(|_| (&self.file).write_all(buf));
+        let result = {
+            let mut file = self.file.borrow_mut();
+            file.seek(SeekFrom::Start(u64::from(offset))).and_then(|_| file.write_all(buf))
+        };
         match result {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::WriteZero => return -7,
             Err(_) => return -5,
         }
-        if self.file.sync_data().is_err() {
+        if self.file.borrow().sync_data().is_err() {
             return -5;
         }
         0

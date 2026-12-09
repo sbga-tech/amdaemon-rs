@@ -3,7 +3,7 @@
 //! `FixAppRootFolderPath` event that announces path A to the daemon, and the app-data initializer (4.7) that the
 //! daemon's configuration can never enable but another libam caller may.
 
-use std::fs::ReadDir;
+use backend::fs::ReadDir;
 
 use crate::interface::LibamEvent;
 use crate::nvram::GameId;
@@ -53,15 +53,15 @@ pub(crate) fn create_folder(paths: &dyn Fs, path: &str) -> u32 {
         return 2;
     }
     let host = paths.map(path);
-    if host.is_dir() {
+    if paths.is_dir(&host) {
         return 0;
     }
     let appended_separator = !path.ends_with('\\') && units + 1 < PATH_CAPACITY;
     if cp932_bytes(path) + usize::from(appended_separator) + 1 > PATH_CAPACITY {
         return 1;
     }
-    match std::fs::create_dir_all(&host) {
-        Ok(()) if host.is_dir() => 0,
+    match paths.create_dir_all(&host) {
+        Ok(()) if paths.is_dir(&host) => 0,
         _ => 1,
     }
 }
@@ -97,14 +97,14 @@ fn erase_folder(paths: &dyn Fs, path: &str) -> u32 {
         return 2;
     }
     let host = paths.map(path);
-    if !host.is_dir() {
+    if !paths.is_dir(&host) {
         return 0;
     }
-    if std::fs::remove_dir_all(&host).is_err() {
+    if paths.remove_dir_all(&host).is_err() {
         tracing::error!("storage: the application folder could not be erased");
         return 1;
     }
-    u32::from(host.exists())
+    u32::from(paths.exists(&host))
 }
 
 /// `0x1402983F0`: the folder name is a game id (four letters) written in upper case.
@@ -116,7 +116,7 @@ fn is_game_id_folder(name: &str) -> bool {
 #[derive(Debug)]
 enum Job {
     /// Enumerating `Y:\*`; `None` until the first update opens the listing.
-    Erase(Option<Box<ReadDir>>),
+    Erase(Option<ReadDir>),
     /// Creating `Y:\<GAMEID>\`.
     Create,
     /// Finished, whether it worked or not (the result is reported nowhere).
@@ -324,11 +324,11 @@ impl Storage {
 
 /// `EraseAppFolderState::update` (`0x140298220`): one directory entry of `Y:\` per call. A retail keychip erases
 /// every non-system file and folder, a developer keychip only the upper-case game id folders.
-fn erase_step(paths: &dyn Fs, params: &InitParams, listing: Option<Box<ReadDir>>) -> Job {
+fn erase_step(paths: &dyn Fs, params: &InitParams, listing: Option<ReadDir>) -> Job {
     let mut listing = match listing {
         Some(listing) => listing,
-        None => match std::fs::read_dir(paths.map(ROOT)) {
-            Ok(listing) => Box::new(listing),
+        None => match paths.read_dir(&paths.map(ROOT)) {
+            Ok(listing) => listing,
             Err(_) => return Job::End,
         },
     };
@@ -338,21 +338,21 @@ fn erase_step(paths: &dyn Fs, params: &InitParams, listing: Option<Box<ReadDir>>
     let Ok(entry) = entry else {
         return Job::End;
     };
-    let Ok(meta) = entry.metadata() else {
+    let Ok(meta) = &entry.metadata else {
         return Job::End;
     };
-    if paths.is_system(&meta) {
+    if meta.system {
         return Job::Erase(Some(listing));
     }
     let name = entry.file_name().to_string_lossy().into_owned();
-    if meta.is_dir() {
+    if meta.is_dir {
         if !params.develop || is_game_id_folder(&name) {
             let folder = format!("{ROOT}{name}\\");
             if erase_folder(paths, &folder) != 0 {
                 return Job::End;
             }
         }
-    } else if !params.develop && std::fs::remove_file(entry.path()).is_err() {
+    } else if !params.develop && paths.remove_file(&entry.path).is_err() {
         return Job::End;
     }
     Job::Erase(Some(listing))
@@ -363,7 +363,7 @@ fn erase_step(paths: &dyn Fs, params: &InitParams, listing: Option<Box<ReadDir>>
 fn create_step(paths: &dyn Fs, params: &InitParams) -> Job {
     let folder = format!("{ROOT}{}", params.game_id);
     let host = paths.map(&folder);
-    if host.is_file() && std::fs::remove_file(&host).is_err() {
+    if paths.is_file(&host) && paths.remove_file(&host).is_err() {
         return Job::End;
     }
     let _ = create_folder(paths, &folder);

@@ -3,7 +3,7 @@
 //! an equivalent safe wrapper and for `CopyFileW`, which hook stacks expect in place of std's `CopyFileExW`.
 //! `junction`'s payload is deliberately not used: it persists an extra print name.
 
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -14,7 +14,9 @@ use std::ptr;
 use windows_sys::Win32::Storage::FileSystem::{CopyFileW, GetDriveTypeW, GetVolumeInformationW, QueryDosDeviceW};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
-use crate::fs::{DriveType, FileAccess, FileDisposition, FileOpen, Fs, NativeFs, mount_point_reparse};
+use crate::fs::{
+    DriveType, File, FileAccess, FileDisposition, FileOpen, Fs, Metadata, NativeFs, ReadDir, mount_point_reparse,
+};
 
 /// The Windows part of a `NativeFs` open: the share mode, write-through, and a read-only `OPEN_ALWAYS` (std's
 /// creation disposition needs write access, so the requested access is set back to `GENERIC_READ`).
@@ -23,6 +25,10 @@ pub(crate) fn open_options(open: &mut OpenOptions, options: FileOpen) {
         open.write(true).access_mode(0x8000_0000);
     }
     open.share_mode(options.share.bits()).custom_flags(if options.write_through { 0x8000_0000 } else { 0 });
+}
+
+pub(crate) fn is_system(metadata: &fs::Metadata) -> bool {
+    metadata.file_attributes() & 0x4 != 0
 }
 
 /// Cabinet paths are host paths. Volumes are inspected in cabinet drive-letter space; junctions preserve the
@@ -46,6 +52,42 @@ impl Fs for WindowsFs {
 
     fn metadata(&self, path: &Path) -> io::Result<Metadata> {
         self.0.metadata(path)
+    }
+
+    fn attributes(&self, path: &Path) -> io::Result<Metadata> {
+        self.0.attributes(path)
+    }
+
+    fn link_metadata(&self, path: &Path) -> io::Result<Metadata> {
+        self.0.link_metadata(path)
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        self.0.create_dir(path)
+    }
+
+    fn create_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.0.create_dir_all(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<ReadDir> {
+        self.0.read_dir(path)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.0.remove_file(path)
+    }
+
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        self.0.remove_dir(path)
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        self.0.remove_dir_all(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.rename(from, to)
     }
 
     /// `CopyFileW`, the import the original has, not std's `CopyFileExW`: off-cabinet hook stacks redirect the
@@ -109,10 +151,6 @@ impl Fs for WindowsFs {
             return Err(io::Error::last_os_error());
         }
         Ok(targets[..count as usize].to_vec())
-    }
-
-    fn is_system(&self, metadata: &Metadata) -> bool {
-        metadata.file_attributes() & 0x4 != 0
     }
 
     fn create_dir_link(&self, target: &Path, link: &Path) -> io::Result<()> {
