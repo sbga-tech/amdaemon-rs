@@ -140,7 +140,7 @@ fn make_sure_directory(paths: &dyn Fs, cabinet: &str) -> bool {
         return false;
     }
     let host = paths.map(cabinet);
-    std::fs::create_dir_all(&host).is_ok() && host.is_dir()
+    paths.create_dir_all(&host).is_ok() && paths.is_dir(&host)
 }
 
 /// Appends `part` after a separating backslash, which is added only when the text does not end in one.

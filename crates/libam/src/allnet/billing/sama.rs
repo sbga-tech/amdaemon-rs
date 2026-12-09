@@ -93,7 +93,7 @@ pub fn verify_staged(
         let key = RsaPublicKey::from_public_key_pem(&pem).map_err(|_| SamaError::Failed)?;
         verify(&key, serial, value, &signature)
     })();
-    let _ = std::fs::remove_file(path);
+    let _ = fs.remove_file(path);
     result
 }
 

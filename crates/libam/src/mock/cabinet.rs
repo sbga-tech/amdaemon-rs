@@ -1,11 +1,9 @@
 //! The seed of the simulated healthy cabinet: registry values, computer name, mount directories and the English
 //! resource set.
 
-use std::path::Path;
-
 use crate::registry_keys::{MOUNT_KEY, OS_VERSION_KEY, STATIC_KEY};
-use backend::RegValue;
 use backend::mock::{SimRegistry, SimSystem};
+use backend::{Fs, RegValue};
 
 /// Resource folder of the simulated healthy cabinet, which a daemon configuration names as
 /// `common.resource.resource_path`: an English error set with the system errors libam itself raises and an empty
@@ -25,7 +23,7 @@ const SIMULATED_ERRORS: &str = r#"[
 
 /// The registry values, computer name, mount directories and English resource set of a working cabinet
 /// (`core.md` B.4.4 and C.3, `platform.md` A.6 and D.3, `storage.md` 3.9, `error.md` 13).
-pub(super) fn seed_healthy_cabinet(root: &Path, registry: &SimRegistry, system: &SimSystem) {
+pub(super) fn seed_healthy_registry(registry: &SimRegistry, system: &SimSystem) {
     registry.set(STATIC_KEY, "PlatformId", RegValue::Text("ABC1".into()));
     registry.set(STATIC_KEY, "CpuTempError", RegValue::Dword(90));
     registry.set(OS_VERSION_KEY, "OSVersion", RegValue::Text("6_1_7601".into()));
@@ -37,13 +35,15 @@ pub(super) fn seed_healthy_cabinet(root: &Path, registry: &SimRegistry, system: 
     registry.set(r"System\Sega\SystemProperty\keychip", "gameId", RegValue::Binary(b"SDAA".to_vec()));
     registry.set(r"System\Sega\SystemProperty\keychip", "keychipId", RegValue::Binary(b"A63E-01E12345678".to_vec()));
     registry.set(crate::registry_keys::MASTER_KEY, "AppLoaderCount", RegValue::Dword(1));
-    // A failure leaves the directory or file missing, which libam reports like a cabinet without it.
-    for dir in ["amfs", "appdata"] {
-        let _ = std::fs::create_dir_all(root.join("c").join(dir));
+}
+
+pub fn seed_healthy_files(fs: &dyn Fs) {
+    for dir in [r"C:\amfs", r"C:\appdata"] {
+        let _ = fs.create_dir_all(&fs.map(dir));
     }
-    let resources = root.join("r").join("res");
-    if std::fs::create_dir_all(&resources).is_ok() {
-        let _ = std::fs::write(resources.join("error.en.json"), SIMULATED_ERRORS);
-        let _ = std::fs::write(resources.join("warning.en.json"), "[]");
+    let resources = fs.map(SIMULATED_RESOURCE_PATH);
+    if fs.create_dir_all(&resources).is_ok() {
+        let _ = fs.write(&resources.join("error.en.json"), SIMULATED_ERRORS.as_bytes());
+        let _ = fs.write(&resources.join("warning.en.json"), b"[]");
     }
 }

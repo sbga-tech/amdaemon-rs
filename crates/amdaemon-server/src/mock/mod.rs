@@ -273,6 +273,14 @@ impl AmInterface for FakeInterface {
     fn host_path(&self, cabinet_path: &str) -> std::path::PathBuf {
         std::path::PathBuf::from(cabinet_path)
     }
+
+    fn ensure_folder(&self, cabinet_path: &str) -> std::io::Result<()> {
+        let host = std::path::Path::new(cabinet_path);
+        if std::fs::metadata(host).is_ok() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(host)
+    }
 }
 
 /// Scripted configuration loader.

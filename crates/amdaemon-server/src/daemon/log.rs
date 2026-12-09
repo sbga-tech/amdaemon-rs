@@ -9,10 +9,12 @@
 //! [`subscriber`] is the daemon's `tracing` subscriber (`tracing-subscriber`'s formatter with local timestamps
 //! from chrono). The original's log format, exception kinds and debugger output are not reproduced.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Stderr, Write};
-use std::path::PathBuf;
+use std::io::{self, Seek, SeekFrom, Stderr, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use backend::Fs;
+use backend::fs::{File, FileAccess, FileDisposition, FileOpen, NativeFs, ShareMode};
 
 use tracing::Subscriber;
 use tracing_subscriber::EnvFilter;
@@ -36,6 +38,8 @@ const LOG_EXTENSION: &str = ".log";
 /// File name used when the module name is unavailable (`0x1405FF8F8`).
 const FALLBACK_FILE_NAME: &str = "amdaemon.log";
 
+static APPEND: Mutex<()> = Mutex::new(());
+
 /// Filter applied when `RUST_LOG` is unset or invalid.
 const DEFAULT_FILTER: &str = "info";
 
@@ -47,9 +51,16 @@ struct State {
 }
 
 /// Shared handle to the log file path (`{i32 priority; wstring path}`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LogPath {
     state: Arc<Mutex<State>>,
+    files: Arc<dyn Fs + Send + Sync>,
+}
+
+impl std::fmt::Debug for LogPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogPath").field("state", &self.state).finish_non_exhaustive()
+    }
 }
 
 impl LogPath {
@@ -57,7 +68,15 @@ impl LogPath {
     /// module path is empty, `0x1400847F0`).
     pub fn new(module_path: &str) -> Self {
         let path = if module_path.is_empty() { String::new() } else { format!("{module_path}{LOG_EXTENSION}") };
-        Self { state: Arc::new(Mutex::new(State { priority: 0, path, module_path: module_path.to_owned() })) }
+        Self {
+            state: Arc::new(Mutex::new(State { priority: 0, path, module_path: module_path.to_owned() })),
+            files: Arc::new(NativeFs),
+        }
+    }
+
+    pub fn with_files(mut self, files: Arc<dyn Fs + Send + Sync>) -> Self {
+        self.files = files;
+        self
     }
 
     /// Current priority (0 default, 1 app root, 2 ABaaS root, 3 `-l`).
@@ -76,7 +95,7 @@ impl LogPath {
         if path.is_empty() {
             return;
         }
-        self.assign(full_path_name(path), PRIORITY_COMMAND_LINE);
+        self.assign(self.full_path_name(path), PRIORITY_COMMAND_LINE);
     }
 
     /// ABaaS log root (`0x1400841C0`): the log file is `<dir>\<module name>.log` on the cabinet, priority 2. `host`
@@ -98,7 +117,14 @@ impl LogPath {
         let mut joined = dir.to_owned();
         let name = self.file_name();
         paths::join(&mut joined, &name);
-        self.assign(full_path_name(&host(&joined).to_string_lossy()), priority);
+        self.assign(self.full_path_name(&host(&joined).to_string_lossy()), priority);
+    }
+
+    fn full_path_name(&self, path: &str) -> String {
+        match std::path::absolute(path) {
+            Ok(full) => full.to_string_lossy().into_owned(),
+            Err(_) => self.files.full_path(path),
+        }
     }
 
     /// `basename(module) + ".log"`, or `amdaemon.log` without a module name (`0x1400846E0`).
@@ -139,7 +165,11 @@ pub enum LogWriter {
 impl Write for LogWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Self::File(file) => file.write(buf),
+            Self::File(file) => {
+                let _append = APPEND.lock().unwrap_or_else(PoisonError::into_inner);
+                file.seek(SeekFrom::End(0))?;
+                file.write(buf)
+            }
             Self::Stderr(stderr) => stderr.write(buf),
             Self::Discard => Ok(buf.len()),
         }
@@ -163,7 +193,13 @@ impl<'a> MakeWriter<'a> for LogPath {
         if path.is_empty() {
             return LogWriter::Stderr(io::stderr());
         }
-        OpenOptions::new().append(true).create(true).open(&path).map_or(LogWriter::Discard, LogWriter::File)
+        let options = FileOpen {
+            access: FileAccess::Write,
+            share: ShareMode::ALL,
+            disposition: FileDisposition::OpenAlways,
+            write_through: false,
+        };
+        self.files.open(Path::new(&path), options).map_or(LogWriter::Discard, LogWriter::File)
     }
 }
 
@@ -194,10 +230,6 @@ fn timer() -> impl FormatTime + Send + Sync + 'static {
 #[cfg(target_arch = "wasm32")]
 fn timer() -> impl FormatTime + Send + Sync + 'static {}
 
-/// `GetFullPathNameW`; empty when the call fails.
-fn full_path_name(path: &str) -> String {
-    std::path::absolute(path).map(|full| full.to_string_lossy().into_owned()).unwrap_or_default()
-}
 
 #[cfg(test)]
 mod tests {

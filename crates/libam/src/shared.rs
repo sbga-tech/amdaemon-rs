@@ -73,16 +73,52 @@ impl backend::Fs for ConfigFs {
         self.0.read(|core| core.backend.fs.full_path(path))
     }
 
-    fn open(&self, path: &std::path::Path, options: backend::fs::FileOpen) -> std::io::Result<std::fs::File> {
+    fn open(&self, path: &std::path::Path, options: backend::fs::FileOpen) -> std::io::Result<backend::fs::File> {
         self.0.read(|core| core.backend.fs.open(path, options))
     }
 
-    fn metadata(&self, path: &std::path::Path) -> std::io::Result<std::fs::Metadata> {
+    fn metadata(&self, path: &std::path::Path) -> std::io::Result<backend::fs::Metadata> {
         self.0.read(|core| core.backend.fs.metadata(path))
     }
 
-    fn is_system(&self, metadata: &std::fs::Metadata) -> bool {
-        self.0.read(|core| core.backend.fs.is_system(metadata))
+    fn attributes(&self, path: &std::path::Path) -> std::io::Result<backend::fs::Metadata> {
+        self.0.read(|core| core.backend.fs.attributes(path))
+    }
+
+    fn link_metadata(&self, path: &std::path::Path) -> std::io::Result<backend::fs::Metadata> {
+        self.0.read(|core| core.backend.fs.link_metadata(path))
+    }
+
+    fn create_dir(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.0.read(|core| core.backend.fs.create_dir(path))
+    }
+
+    fn create_dir_all(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.0.read(|core| core.backend.fs.create_dir_all(path))
+    }
+
+    fn read_dir(&self, path: &std::path::Path) -> std::io::Result<backend::fs::ReadDir> {
+        self.0.read(|core| core.backend.fs.read_dir(path))
+    }
+
+    fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.0.read(|core| core.backend.fs.remove_file(path))
+    }
+
+    fn remove_dir(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.0.read(|core| core.backend.fs.remove_dir(path))
+    }
+
+    fn remove_dir_all(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.0.read(|core| core.backend.fs.remove_dir_all(path))
+    }
+
+    fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        self.0.read(|core| core.backend.fs.rename(from, to))
+    }
+
+    fn copy(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        self.0.read(|core| core.backend.fs.copy(from, to))
     }
 
     fn create_dir_link(&self, target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {

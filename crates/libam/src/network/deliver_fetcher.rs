@@ -5,7 +5,6 @@
 //! wait runs on the libam frame thread; completed results are applied only by [`Fetcher::step`]. Image handles
 //! retain the original read-sharing/write-through contract until download completion.
 
-use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
@@ -18,7 +17,7 @@ use super::deliver_image::{
     BOOTID_SIZE, BootId, ImageType, SIGNED_SEGMENTS, segment_crc, stored_segment_crc, verify_signature,
 };
 use crate::platform::dongle::{read_catalogue_identity, read_game_id, read_platform_id};
-use backend::fs::{FileAccess, FileDisposition, FileOpen, ShareMode};
+use backend::fs::{File, FileAccess, FileDisposition, FileOpen, ShareMode};
 use backend::http::DeliveryOptions;
 use backend::{Fs, HttpClient, HttpRequest, HttpTransfer, Method, Registry};
 use std::cell::RefCell;
@@ -333,7 +332,7 @@ struct Download {
     /// Actual receive cursor includes the not-yet-complete segment held in `carry`.
     received: u64,
     carry: Vec<u8>,
-    file: Option<fs::File>,
+    file: Option<File>,
     pending_write: Option<Vec<u8>>,
     write_retries: u8,
 }
@@ -818,7 +817,7 @@ impl Fetcher {
         }
         // Delete the temporary files, arm the re-fetch.
         for name in ["tmpDliApp.ini", "tmpDliOpt.ini"] {
-            let _ = fs::remove_file(Self::path(io, name));
+            let _ = io.paths.remove_file(&Self::path(io, name));
         }
         self.next_refresh = utc_seconds(io.utc_now) + REFRESH_SECONDS;
         let have = self.sets.iter().any(|set| set.dli.is_some());
@@ -850,7 +849,7 @@ impl Fetcher {
                 Poll::Ready(valid) => {
                     self.candidates[kind] = false;
                     if valid {
-                        let _ = fs::rename(Self::path(io, temp), Self::path(io, saved));
+                        let _ = io.paths.rename(&Self::path(io, temp), &Self::path(io, saved));
                         Poll::Ready(true)
                     } else {
                         self.sets[kind].dli = None;
@@ -988,7 +987,7 @@ impl Fetcher {
             self.invalidate_latest(io, &mut icf)?;
             Ok(())
         })();
-        let _ = fs::remove_file(temporary);
+        let _ = io.paths.remove_file(&temporary);
         if let Err(error) = outcome {
             self.set_status_both(Self::icf_status(error));
             self.worker = Worker::Idle;
@@ -1127,7 +1126,7 @@ impl Fetcher {
             Ok(icf) if icf.game_id == game_id && icf.hardware == hardware => Ok(icf),
             Ok(_) | Err(-5 | -6) => {
                 for path in paths {
-                    let _ = fs::remove_file(path);
+                    let _ = io.paths.remove_file(path);
                 }
                 let (game_id, hardware) = read_catalogue_identity(&mut **io.registry.borrow_mut(), 10)?;
                 let empty = Icf { game_id, hardware, ..Icf::default() };
@@ -1161,7 +1160,7 @@ impl Fetcher {
     /// Creates the real staging file through the active VFS; a disabled AMFS-download hook vetoes this open.
     fn stage_icf(io: &Io<'_>, name: &str, catalogue: &Icf) -> Result<PathBuf, i32> {
         let path = Self::path(io, name);
-        let _ = fs::remove_file(&path);
+        let _ = io.paths.remove_file(&path);
         let mut file = io
             .paths
             .open(
@@ -1267,7 +1266,7 @@ impl Fetcher {
                 let known = target.records.iter().find(|known| known.matches_descriptor(&probe)).ok_or(-6)?;
                 entry.code = if known.status() == STATUS_INSTALLED { if known.slot() == 1 { 3 } else { 2 } } else { 1 };
                 let size = boot.segment_size.max(1);
-                let on_disk = io.paths.metadata(&Self::path(io, &entry.file)).map_or(0, |meta| meta.len());
+                let on_disk = io.paths.metadata(&Self::path(io, &entry.file)).map_or(0, |meta| meta.len);
                 entry.done = if entry.code == 1 {
                     (on_disk / size).min(boot.segment_count) as u32
                 } else {
@@ -1306,7 +1305,7 @@ impl Fetcher {
                 {
                     return Err(error);
                 }
-                let _ = fs::remove_file(Self::path(io, &file));
+                let _ = io.paths.remove_file(&Self::path(io, &file));
             }
         }
         Ok(())
@@ -1358,7 +1357,7 @@ impl Fetcher {
             catalogue.recalculate().map_err(|_| -6)?;
             Ok(catalogue)
         })();
-        let _ = fs::remove_file(temporary);
+        let _ = io.paths.remove_file(&temporary);
         result
     }
 
@@ -1785,9 +1784,9 @@ impl Fetcher {
     }
 
     /// Terminal pipeline installation errors delete only after closing the held write-through handle.
-    fn failed_install(&mut self, _io: &Io<'_>, mut dl: Download, value: u32) {
+    fn failed_install(&mut self, io: &Io<'_>, mut dl: Download, value: u32) {
         drop(dl.file.take());
-        let _ = fs::remove_file(&dl.path);
+        let _ = io.paths.remove_file(&dl.path);
         self.abandon(value);
     }
     /// Installer writes retain their buffer and handle across bounded disk retries, independently of HTTP.
@@ -1920,7 +1919,7 @@ impl Fetcher {
             self.abandon(failure);
             return false;
         }
-        let existing = io.paths.metadata(&path).map_or(0, |metadata| metadata.len());
+        let existing = io.paths.metadata(&path).map_or(0, |metadata| metadata.len);
         let expected = segment_size * segments;
         let free = match io.paths.available_space(&io.paths.map(io.base)) {
             Ok(free) => free,
@@ -1930,7 +1929,7 @@ impl Fetcher {
             }
         };
         if free < expected.wrapping_sub(existing) || existing > expected {
-            let _ = fs::remove_file(&path);
+            let _ = io.paths.remove_file(&path);
             self.abandon(600);
             return false;
         }
@@ -2118,7 +2117,7 @@ fn fill(target: &mut [u8], source: &[u8]) {
 
 /// Mode 3 creates an absent target with CREATE_NEW/SHARE_READ. Existing targets retain that sharing; only
 /// unreadable/invalid headers are recreated with CREATE_ALWAYS/share-none. All writable handles are durable.
-fn open_image(paths: &dyn Fs, path: &std::path::Path) -> std::io::Result<fs::File> {
+fn open_image(paths: &dyn Fs, path: &std::path::Path) -> std::io::Result<File> {
     let exists = paths.metadata(path).is_ok();
     let options = FileOpen {
         access: FileAccess::ReadWrite,
@@ -2142,7 +2141,7 @@ fn open_image(paths: &dyn Fs, path: &std::path::Path) -> std::io::Result<fs::Fil
 
 /// Writes through the lifetime-held image handle in the original 256-KiB pieces. Flush-only failure is not
 /// an installer failure: successful writes still proceed to disk readback.
-fn write_segments(paths: &dyn Fs, file: &mut fs::File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+fn write_segments(paths: &dyn Fs, file: &mut File, offset: u64, data: &[u8]) -> std::io::Result<()> {
     file.seek(SeekFrom::Start(offset))?;
     for piece in data.chunks(256 * 1024) {
         file.write_all(piece)?;
@@ -2152,7 +2151,7 @@ fn write_segments(paths: &dyn Fs, file: &mut fs::File, offset: u64, data: &[u8])
 }
 
 /// Read/CRC errors use the installer's bounded retry loop; signature failure is immediately terminal.
-fn verify_written(file: &mut fs::File, first: u32, count: usize, size: usize, head: &[u8]) -> std::io::Result<()> {
+fn verify_written(file: &mut File, first: u32, count: usize, size: usize, head: &[u8]) -> std::io::Result<()> {
     file.seek(SeekFrom::Start(u64::from(first) * size as u64))?;
     let mut piece = vec![0; size];
     for index in first as usize..first as usize + count {
@@ -2199,7 +2198,7 @@ fn verify_final(paths: &dyn Fs, path: &std::path::Path, size: usize, segments: u
         .is_ok();
     drop(file);
     if !valid {
-        let _ = fs::remove_file(path);
+        let _ = paths.remove_file(path);
     }
     valid
 }
@@ -2225,7 +2224,7 @@ fn verify_existing(
     ) else {
         return (0, Vec::new());
     };
-    let length = file.metadata().map_or(0, |meta| meta.len());
+    let length = file.metadata().map_or(0, |meta| meta.len);
     let present = (length / size as u64) as usize;
     let mut head = Vec::new();
     let mut piece = vec![0u8; size];
@@ -2255,7 +2254,7 @@ fn verify_existing(
     }
     drop(file);
     if good == 0 || signature_failed {
-        let _ = fs::remove_file(path);
+        let _ = paths.remove_file(path);
         return (0, Vec::new());
     }
     head.truncate(good.min(SIGNED_SEGMENTS) * size);
@@ -2265,6 +2264,7 @@ fn verify_existing(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use backend::HttpResponse;
     use backend::mock::{SimFs, SimHttp};
 

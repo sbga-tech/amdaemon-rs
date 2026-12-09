@@ -64,4 +64,8 @@ impl AmInterface for Recorded {
     fn host_path(&self, cabinet_path: &str) -> std::path::PathBuf {
         self.inner.host_path(cabinet_path)
     }
+
+    fn ensure_folder(&self, cabinet_path: &str) -> std::io::Result<()> {
+        self.inner.ensure_folder(cabinet_path)
+    }
 }

@@ -245,10 +245,7 @@ impl Arcade {
             return false;
         }
         // A cabinet folder: created and logged to where the cabinet's volumes map it on the host.
-        let host = self.interface.host_path(&path);
-        if std::fs::metadata(&host).is_err()
-            && let Err(error) = std::fs::create_dir_all(&host)
-        {
+        if let Err(error) = self.interface.ensure_folder(&path) {
             tracing::error!(path, %error, "creating the ABaaS log directory failed");
         }
         let interface = &self.interface;

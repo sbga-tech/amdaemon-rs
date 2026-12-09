@@ -26,7 +26,7 @@ pub mod serial;
 
 pub use aime_db::SimDb;
 pub use aimepay::SimAimePayServer;
-pub use cabinet::SIMULATED_RESOURCE_PATH;
+pub use cabinet::{SIMULATED_RESOURCE_PATH, seed_healthy_files};
 pub use keychip::SimKeychip;
 pub use serial::{SerialDevice, SimSerial};
 
@@ -106,13 +106,14 @@ impl SimBackend {
             wlan: SimWlan::default(),
             root,
         };
-        cabinet::seed_healthy_cabinet(&sim.root, &sim.registry, &sim.system);
+        cabinet::seed_healthy_registry(&sim.registry, &sim.system);
         let mut backend = backend::mock::machine(sim.root.clone());
         backend.clock = Rc::new(sim.clock.clone());
         backend.registry = Box::new(sim.registry.clone());
         backend.services = Box::new(sim.services.clone());
         backend.system = Box::new(sim.system.clone());
         backend.fs = Box::new(SimFs::new(sim.root.clone()));
+        cabinet::seed_healthy_files(&*backend.fs);
         backend.http = Box::new(sim.http.clone());
         backend.abaas_http = Box::new(sim.http.clone());
         backend.tls = Box::new(sim.tls.clone());

@@ -212,7 +212,7 @@ fn check_log_folder(folder: &str, paths: &dyn Fs) -> bool {
     if bytes[2..].iter().any(|&c| c < 0x20 || b"/:*?\"<>|".contains(&c) || !c.is_ascii()) {
         return false;
     }
-    paths.map(folder).is_dir()
+    paths.is_dir(&paths.map(folder))
 }
 
 /// libabaas `Manager`.
@@ -450,7 +450,7 @@ impl Engine {
             Some(search) => search,
             None => {
                 let Some(client) = &self.client else { return Progress::Fail };
-                match Search::start(&client.folder, &env.paths.map(&client.folder)) {
+                match Search::start(env.paths, &client.folder, &env.paths.map(&client.folder)) {
                     Ok(search) => search,
                     Err(message) => {
                         self.queue_lib(env.clock, &message);
