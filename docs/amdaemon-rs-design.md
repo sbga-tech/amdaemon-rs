@@ -36,8 +36,27 @@ graph TD
 ```
 
 `backend`'s features keep each consumer's build to what it uses: the client enables `clock` and `ipc` only, so it
-builds for `wasm32-unknown-unknown`; libam enables everything but `ipc`; `full` enables all. Features are additive, so
+builds for `wasm32-unknown-unknown` (see [wasm32-unknown-unknown](#wasm32-unknown-unknown)); libam enables everything but `ipc`; `full` enables all. Features are additive, so
 a build that compiles several consumers together (a workspace or battery-included build) compiles the union.
+
+## wasm32-unknown-unknown
+
+`backend` (with `full`), `libam`, `amdaemon-server` and `amdaemon-embed` build for `wasm32-unknown-unknown`, with no
+JavaScript glue and no `wasm-bindgen`, `js-sys` or `web-sys` in the graph. The target has no operating system, so:
+
+| what | on wasm32 |
+|---|---|
+| portable implementations that need an operating system (`http`, `dns`, `icmp`, `lan`, `wlan`, `aime_db`, `serial`, TLS, the native clock) | not compiled; `Backend::default` takes `Unsupported`, and a distro supplies the interface through `Backend` like any other machine |
+| `fs` | `NativeFs` stays and reports `std`'s unsupported errors; disk space and directory links report `Unsupported` |
+| OpenSSL in `libam` | not built. `backend::tls::TrustStore` is an uninhabited type there, so no session has a certificate store and Auth 2.0 CMS verification refuses every object |
+| random bytes | none: the Auth 2.0 fallback packet fails like a failed generator, and Messenger session keys are not generated (`amdaemon-proto`) |
+| worker threads (Aime DB, ALL.Net exchange and billing report, LAN install, network engine) | the spawn fails and each site takes its existing failed-worker path; no job runs inline |
+| main-loop clock of `amdaemon-embed` | `StdClock` does not exist; the host reads the machine's `Clock` (`tick_ms`, `sleep_ms`) |
+| log timestamps (`amdaemon-server`) | none: the local-time formatter reads a system clock the target lacks |
+| timers of the client library (network blink, inactivity watchdog) | frozen: no time passes for them, so the blink keeps its phase and the watchdog never alarms |
+| `amdaemon-bin` | only `launch::LaunchChecker` (a registry of the names this module holds); the process host `run` is not built |
+
+The client builds for the target with `clock` and `ipc`, as before.
 
 ## Composition
 

@@ -2,10 +2,13 @@
 //! §3.6-§3.8).
 //!
 //! Not a backend interface: `std` serves it the same way on every platform. [`Clock`] is the seam the App's tests
-//! use to script the tick count instead of waiting for real time to pass; [`StdClock`] is the only real clock.
+//! use to script the tick count instead of waiting for real time to pass; [`StdClock`] is the only real clock, on targets where `std` has one: wasm32-unknown-unknown has no time source,
+//! so a host there supplies a [`Clock`] over its machine's.
 
 use std::fmt::Debug;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::LazyLock;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 /// The clock of the main loop.
@@ -25,6 +28,7 @@ pub trait Clock: Debug {
 }
 
 /// Ticks per second: nanoseconds of a `std::time::Instant`.
+#[cfg(not(target_arch = "wasm32"))]
 const TICKS_PER_SECOND: i64 = 1_000_000_000;
 
 /// The main-loop clock (`Clock` ctor `0x140053280`).
@@ -36,9 +40,11 @@ const TICKS_PER_SECOND: i64 = 1_000_000_000;
 /// `sleep` is `std::thread::sleep`. On Windows 10 1803 and later it waits on a high-resolution waitable timer,
 /// which is as precise as the original's `Sleep` after `timeBeginPeriod(1)` (the `-f` option) without changing the
 /// system timer resolution. A zero sleep yields the time slice, as `Sleep(0)` does.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StdClock;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Clock for StdClock {
     fn frequency(&self) -> i64 {
         TICKS_PER_SECOND

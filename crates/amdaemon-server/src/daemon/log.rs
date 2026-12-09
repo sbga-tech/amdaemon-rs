@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tracing::Subscriber;
 use tracing_subscriber::EnvFilter;
+#[cfg(not(target_arch = "wasm32"))]
 use tracing_subscriber::fmt::time::ChronoLocal;
+use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::fmt::{self, MakeWriter};
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -180,9 +182,17 @@ fn layered(log: LogPath, stdout: bool) -> impl Subscriber + Send + Sync {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_FILTER));
     tracing_subscriber::registry()
         .with(filter)
-        .with(fmt::layer().with_timer(ChronoLocal::rfc_3339()).with_writer(log))
-        .with(stdout.then(|| fmt::layer().with_timer(ChronoLocal::rfc_3339()).with_writer(io::stdout)))
+        .with(fmt::layer().with_timer(timer()).with_writer(log))
+        .with(stdout.then(|| fmt::layer().with_timer(timer()).with_writer(io::stdout)))
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+fn timer() -> impl FormatTime + Send + Sync + 'static {
+    ChronoLocal::rfc_3339()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn timer() -> impl FormatTime + Send + Sync + 'static {}
 
 /// `GetFullPathNameW`; empty when the call fails.
 fn full_path_name(path: &str) -> String {

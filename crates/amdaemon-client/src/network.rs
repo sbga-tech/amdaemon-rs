@@ -4,7 +4,7 @@
 //! Status convenience behavior is inferred from the cited DLL bodies where the target's wrappers were missing.
 
 use std::net::Ipv4Addr;
-use std::time::Instant;
+use crate::instant::Instant;
 
 use amdaemon_proto::schema::image::ServerMirror;
 use amdaemon_proto::schema::network::{ClientNetwork, ServerPropertyRef, ServerTestItemRef, ServerTestRef};

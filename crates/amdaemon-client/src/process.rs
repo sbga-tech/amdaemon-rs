@@ -6,7 +6,9 @@
 //! client resets every controller and waits for readiness again. The watchdog declares the daemon lost when the
 //! primary connection has not been streaming for longer than a timeout (in both exchanges and wall time).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::instant::Instant;
 
 use amdaemon_proto::schema::image::ClientImage;
 use amdaemon_proto::schema::image::ServerMirror;

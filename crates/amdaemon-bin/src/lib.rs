@@ -12,6 +12,8 @@
 //! A host that embeds the daemon picks its own window, console and fatal policy but takes the same
 //! [`launch::LaunchChecker`], so two daemons never drive one cabinet. Every `unsafe` block of the crate is in the
 //! Win32 files, each with a `// SAFETY:` comment.
+//!
+//! wasm32-unknown-unknown has no process to host: only [`launch::LaunchChecker`] is built there.
 
 #![deny(unsafe_code)]
 
@@ -29,16 +31,23 @@ pub mod launch;
 #[allow(unsafe_code)]
 mod window;
 
+#[cfg(not(target_arch = "wasm32"))]
 use amdaemon_proto::transport::{ServerTransport, amdipc};
+#[cfg(not(target_arch = "wasm32"))]
 use amdaemon_server::daemon::app::{AppServices, SystemServices};
+#[cfg(not(target_arch = "wasm32"))]
 use amdaemon_server::daemon::log::{self, LogPath};
+#[cfg(not(target_arch = "wasm32"))]
 use amdaemon_server::daemon::{ProcessEnvironment, run_process};
+#[cfg(not(target_arch = "wasm32"))]
 use backend::Backend;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::launch::LaunchChecker;
 
 /// The daemon's own services on the platform being compiled for: the Win32 hidden window, console and breakpoint
 /// on Windows; elsewhere the platform has no window, so initialisation fails and `App::run` returns 1.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn system_services() -> SystemServices {
     #[cfg(windows)]
     {
@@ -66,6 +75,7 @@ pub fn system_services() -> SystemServices {
 
 /// The original's exchange with the game, `amdipc`, on the platform's IPC objects for the current user: the
 /// transport of the `amdaemon` executable, for [`run`].
+#[cfg(not(target_arch = "wasm32"))]
 pub fn amdipc() -> ServerTransport {
     amdipc::server(backend::ipc::native())
 }
@@ -77,6 +87,7 @@ pub fn amdipc() -> ServerTransport {
 /// installs its hooks before the entry point; a failure ends the process with status 1 before the daemon starts.
 /// `transport` runs behind the single-instance lock, where the daemon builds its IPC server and libam. On
 /// [`Backend::default`] and with [`amdipc()`] this is the original's process.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run(
     machine: impl FnOnce() -> Result<Backend, Box<dyn std::error::Error>>,
     transport: impl FnOnce() -> ServerTransport,

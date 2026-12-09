@@ -6,6 +6,7 @@ use amdaemon_client::Client;
 use amdaemon_proto::transport::amdipc;
 use amdaemon_server::daemon::app::{App, AppServices, Step, SystemServices};
 use amdaemon_server::daemon::arcade::InitializeFailed;
+#[cfg(not(target_arch = "wasm32"))]
 use amdaemon_server::daemon::clock::StdClock;
 use amdaemon_server::daemon::console::NoConsole;
 use amdaemon_server::daemon::log::{self, LogPath};
@@ -87,6 +88,7 @@ where
     let log = Dispatch::new(log::file_subscriber(path.clone()));
     let backend = with_default(&log, machine).map_err(StartError::Machine)?;
     calibrate_counter(&*backend.clock);
+    let machine_clock = Rc::clone(&backend.clock);
     let ipc: Rc<dyn IpcPlatform> = Rc::new(LoopbackPlatform::new());
     let client = Client::new(&backend, amdipc::client(Rc::clone(&ipc)));
     let app = with_default(&log, || {
@@ -94,7 +96,7 @@ where
             let transport = amdipc::server(ipc);
             let libam = libam::Libam::new(backend);
             let system = SystemServices {
-                clock: Box::new(StdClock),
+                clock: main_loop_clock(machine_clock),
                 window: Box::new(Windowless),
                 console: Box::new(NoConsole),
                 fatal: Box::new(StopDaemon),
@@ -105,6 +107,41 @@ where
         Ok::<_, StartError>(app)
     })?;
     Ok(Embedded { daemon: Daemon { running: Some(Running { app, log, lock }), status: Status::Running }, client })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main_loop_clock(_machine: Rc<dyn Clock>) -> Box<dyn amdaemon_server::daemon::clock::Clock> {
+    Box::new(StdClock)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main_loop_clock(machine: Rc<dyn Clock>) -> Box<dyn amdaemon_server::daemon::clock::Clock> {
+    Box::new(MachineClock(machine))
+}
+
+#[cfg(target_arch = "wasm32")]
+struct MachineClock(Rc<dyn Clock>);
+
+#[cfg(target_arch = "wasm32")]
+impl std::fmt::Debug for MachineClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MachineClock").field(&self.0).finish()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl amdaemon_server::daemon::clock::Clock for MachineClock {
+    fn frequency(&self) -> i64 {
+        1000
+    }
+
+    fn now(&self) -> i64 {
+        i64::try_from(self.0.tick_ms()).unwrap_or(i64::MAX)
+    }
+
+    fn sleep(&self, milliseconds: u32) {
+        self.0.sleep_ms(u64::from(milliseconds));
+    }
 }
 
 fn calibrate_counter(clock: &dyn Clock) {

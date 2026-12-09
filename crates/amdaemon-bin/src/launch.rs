@@ -2,12 +2,17 @@
 //! [`InstanceLock`] the daemon runs behind.
 //!
 //! Windows uses the exact session-local mutex name ([`MUTEX_NAME`](amdaemon_server::daemon::MUTEX_NAME)), a
-//! zero-timeout wait and accepts abandoned ownership. `named-lock` is retained only for host-side process models:
+//! zero-timeout wait and accepts abandoned ownership. `named-lock` is retained only for host-side process models; wasm32 has no other process, so the lock is a registry of the names held by this module's checkers:
 //! its Windows implementation adds a global prefix and cannot provide the native namespace contract.
 
 use amdaemon_server::daemon::InstanceLock;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_arch = "wasm32")))]
 use named_lock::{NamedLock, NamedLockGuard};
+#[cfg(target_arch = "wasm32")]
+use std::sync::Mutex;
+
+#[cfg(target_arch = "wasm32")]
+static HELD: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Holds the single-instance mutex and its ownership until process entry returns.
 #[derive(Debug)]
@@ -17,10 +22,12 @@ pub struct LaunchChecker {
     #[cfg(windows)]
     acquired: bool,
     // The host model drops ownership before closing the lock.
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_arch = "wasm32")))]
     guard: Option<NamedLockGuard>,
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_arch = "wasm32")))]
     _lock: Option<NamedLock>,
+    #[cfg(target_arch = "wasm32")]
+    held: Option<String>,
 }
 
 impl LaunchChecker {
@@ -47,11 +54,20 @@ impl LaunchChecker {
                 && matches!(unsafe { WaitForSingleObject(handle, 0) }, WAIT_OBJECT_0 | WAIT_ABANDONED);
             Self { handle, acquired }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_arch = "wasm32")))]
         {
             let lock = NamedLock::create(name).ok();
             let guard = lock.as_ref().and_then(|lock| lock.try_lock().ok());
             Self { guard, _lock: lock }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut held = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let free = !held.iter().any(|taken| taken == name);
+            if free {
+                held.push(name.to_owned());
+            }
+            Self { held: free.then(|| name.to_owned()) }
         }
     }
 }
@@ -63,9 +79,23 @@ impl InstanceLock for LaunchChecker {
         {
             self.acquired
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_arch = "wasm32")))]
         {
             self.guard.is_some()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.held.is_some()
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for LaunchChecker {
+    fn drop(&mut self) {
+        if let Some(name) = self.held.take() {
+            let mut held = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            held.retain(|taken| *taken != name);
         }
     }
 }
