@@ -119,13 +119,14 @@ beside it and its log is named after it. The arguments are `amdaemon.exe`'s.
 | part of the daemon | in the embedded host |
 |---|---|
 | scheduling | the game's thread: `Daemon::step` runs one tick when the daemon's frame period has passed (66 Hz, 120 Hz with `-f`), so a faster game frame does not tick the daemon faster |
+| the client's waits | where the client waits for the daemon (between the exchanges of the pump, which a synchronous request, `Client::kill`, `execute_blocking` and `run_blocking` hold, and for readiness before a kill) the daemon gets its turn on the same thread: `App::turn` sleeps on the daemon's loop clock until the frame period has passed since the last tick, runs that tick and returns, so a request the client waits for completes without the game calling `Daemon::step`. A client without a peer (`Client::connect`, or `Status::External`) yields the time slice as before |
 | machine | composed once by `machine`; the client reads its clock |
 | exchange | `amdipc` on one `backend::ipc::LoopbackPlatform`: no operating-system object exists, so no other process can connect |
 | window, message pump, console | none: the game's message loop and console are untouched |
 | fatal condition | stops the daemon (`Status::Crashed`); the game keeps running |
 | log | the daemon's log file, written by a subscriber that is the default only during the daemon's calls; nothing global is installed |
 | single-instance lock | the lock of `amdaemon.exe`; while another process holds it, `start` returns `Client::connect()` and a daemon with `Status::External` |
-| end of the daemon | its loop finishing or a fatal condition destroys the App and releases the lock; the client then sees a daemon that is gone, as after a process exit |
+| end of the daemon | its loop finishing or a fatal condition (in `Daemon::step` or in a wait) destroys the App and releases the lock; the client then sees a daemon that is gone, as after a process exit, and its waits sleep 1 ms on the machine's clock until its watchdog says so |
 
 What the daemon blocks on, it blocks the game's frame on: libam flushes each NVRAM record write to disk in the tick
 that makes it, and its two `process::abort` calls (an out-of-range error resource, an oversized ICF record count) end

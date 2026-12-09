@@ -1,8 +1,9 @@
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::rc::Rc;
 
 use amdaemon_bin::launch::LaunchChecker;
-use amdaemon_client::Client;
+use amdaemon_client::{Client, Peer};
 use amdaemon_proto::transport::amdipc;
 use amdaemon_server::daemon::app::{App, AppServices, Step, SystemServices};
 use amdaemon_server::daemon::arcade::InitializeFailed;
@@ -45,6 +46,11 @@ pub struct Embedded {
 
 #[derive(Debug)]
 pub struct Daemon {
+    shared: Rc<RefCell<Shared>>,
+}
+
+#[derive(Debug)]
+struct Shared {
     running: Option<Running>,
     status: Status,
 }
@@ -54,6 +60,12 @@ struct Running {
     app: App,
     log: Dispatch,
     lock: LaunchChecker,
+}
+
+#[derive(Debug)]
+struct Hosted {
+    shared: Rc<RefCell<Shared>>,
+    clock: Rc<dyn Clock>,
 }
 
 #[derive(Debug)]
@@ -93,7 +105,8 @@ where
 {
     let lock = LaunchChecker::new(MUTEX_NAME);
     if !lock.is_first() {
-        return Ok(Embedded { daemon: Daemon { running: None, status: Status::External }, client: Client::connect() });
+        let shared = Shared { running: None, status: Status::External };
+        return Ok(Embedded { daemon: Daemon { shared: Rc::new(RefCell::new(shared)) }, client: Client::connect() });
     }
     let argv: Vec<OsString> =
         std::iter::once(OsString::from(module_path)).chain(arguments.into_iter().map(Into::into)).collect();
@@ -101,6 +114,7 @@ where
     let backend = with_default(&log, machine).map_err(StartError::Machine)?;
     calibrate_counter(&*backend.clock);
     let machine_clock = Rc::clone(&backend.clock);
+    let wait_clock = Rc::clone(&backend.clock);
     let ipc: Rc<dyn IpcPlatform> = Rc::new(LoopbackPlatform::new().with_random(backend.random.clone()));
     let (app, client) = with_default(&log, || {
         let client = Client::new(&backend, amdipc::client(Rc::clone(&ipc)));
@@ -118,7 +132,9 @@ where
         app.start(&arguments)?;
         Ok::<_, StartError>((app, client))
     })?;
-    Ok(Embedded { daemon: Daemon { running: Some(Running { app, log, lock }), status: Status::Running }, client })
+    let shared = Rc::new(RefCell::new(Shared { running: Some(Running { app, log, lock }), status: Status::Running }));
+    let client = client.with_peer(Hosted { shared: Rc::clone(&shared), clock: wait_clock });
+    Ok(Embedded { daemon: Daemon { shared }, client })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -160,14 +176,10 @@ fn calibrate_counter(clock: &dyn Clock) {
     let _ = clock.performance_counter();
 }
 
-impl Daemon {
-    pub fn status(&self) -> Status {
-        self.status
-    }
-
-    pub fn step(&mut self) -> Status {
+impl Shared {
+    fn advance(&mut self, run: impl FnOnce(&mut App) -> Step) -> Status {
         let Some(Running { app, log, .. }) = &mut self.running else { return self.status };
-        self.status = with_default(log, || match app.step() {
+        self.status = with_default(log, || match run(app) {
             Step::Running => Status::Running,
             Step::Finished => Status::Finished,
             Step::Crashed => Status::Crashed,
@@ -190,8 +202,29 @@ impl Daemon {
     }
 }
 
+impl Daemon {
+    pub fn status(&self) -> Status {
+        self.shared.borrow().status
+    }
+
+    pub fn step(&mut self) -> Status {
+        self.shared.borrow_mut().advance(App::step)
+    }
+}
+
 impl Drop for Daemon {
     fn drop(&mut self) {
-        self.end();
+        self.shared.borrow_mut().end();
+    }
+}
+
+impl Peer for Hosted {
+    fn wait(&mut self) {
+        let mut shared = self.shared.borrow_mut();
+        if shared.running.is_some() {
+            shared.advance(App::turn);
+        } else {
+            self.clock.sleep_ms(1);
+        }
     }
 }

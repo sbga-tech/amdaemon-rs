@@ -3,7 +3,7 @@
 //!
 //! The game calls [`Client::execute`] once per frame. One call checks readiness, then pumps the registered
 //! controllers: every controller prepares its requests, one IPC exchange runs, every controller collects results,
-//! and controllers that still have work the caller waits for keep the pump going (yielding between exchanges)
+//! and controllers that still have work the caller waits for keep the pump going (waiting between exchanges)
 //! until they are done or the daemon is lost. A blocking request pumps only its own controller the same way.
 //!
 //! Nothing is registered until the daemon is ready; requests queued earlier wait in their controller. When the
@@ -31,6 +31,10 @@ use crate::request::{Executor, RequestState};
 /// The library's own version string (`Core::getLibraryVersion`).
 pub const LIBRARY_VERSION: &str = "amdaemonLib Ver.91f83d14 Build:May 20 2024 11:25:02";
 
+pub trait Peer: std::fmt::Debug {
+    fn wait(&mut self);
+}
+
 /// The game's connection to amdaemon and every facade of the library.
 ///
 /// The connection is driven only by [`Client::execute`] and by blocking requests, on the thread that created the
@@ -44,6 +48,7 @@ pub struct Client {
     pub(crate) controllers: Controllers,
     registry: Registry,
     devices_changed: bool,
+    peer: Option<Box<dyn Peer>>,
 }
 
 /// The roots for one controller stage of `$client` (a `Client`), borrowing only its exchange and outbox fields.
@@ -88,7 +93,19 @@ impl Client {
             clock: &clock,
         };
         let controllers = Controllers::new(&setup);
-        Self { exchange, clock, controllers, registry: Registry::new(), devices_changed: false }
+        Self { exchange, clock, controllers, registry: Registry::new(), devices_changed: false, peer: None }
+    }
+
+    pub fn with_peer(mut self, peer: impl Peer + 'static) -> Self {
+        self.peer = Some(Box::new(peer));
+        self
+    }
+
+    fn wait(&mut self) {
+        match &mut self.peer {
+            Some(peer) => peer.wait(),
+            None => std::thread::yield_now(),
+        }
     }
 
     /// The clocks the library reads, for [`DateTime`](crate::DateTime)'s current time and local-time conversions and
@@ -189,7 +206,7 @@ impl Client {
     fn kill_in_scope(&mut self, next: NextProcess) -> Result<(), Error> {
         while !self.is_ready() && !self.is_exited() {
             self.execute();
-            std::thread::yield_now();
+            self.wait();
         }
         if self.is_exited() {
             return Ok(());
@@ -304,7 +321,7 @@ impl Client {
             if working.is_empty() || self.is_exited() {
                 return;
             }
-            std::thread::yield_now();
+            self.wait();
         }
     }
 

@@ -271,6 +271,21 @@ impl App {
         Step::Running
     }
 
+    pub fn turn(&mut self) -> Step {
+        if let Some(end) = self.end_of_loop(false) {
+            return end;
+        }
+        let (frequency, period) = self.pace();
+        if let Some(last) = self.last_tick {
+            let due_in = span_micros(last.saturating_add(period), self.clock.now(), frequency).unwrap_or(0);
+            if due_in > 0 {
+                self.clock.sleep(u32::try_from(due_in.saturating_add(999) / 1000).unwrap_or(u32::MAX));
+            }
+        }
+        self.tick_when_due(period);
+        Step::Running
+    }
+
     fn pace(&self) -> (i64, i64) {
         let frequency = self.clock.frequency();
         (frequency, frequency / if self.frame_high { FRAME_RATE_HIGH } else { FRAME_RATE })
@@ -584,6 +599,19 @@ mod tests {
         let mut app = app(fixture);
         app.run(&parser(&[]));
         assert_eq!(sleeps(&trace), ["clock.sleep(1)"]);
+    }
+
+    #[test]
+    fn a_turn_sleeps_until_the_tick_is_due_and_then_ticks() {
+        let fixture = paced(1_000_000, 1_000_000, 8_000);
+        let trace = fixture.trace.clone();
+        let mut app = app(fixture);
+        app.start(&parser(&[])).expect("starts");
+        assert_eq!(app.turn(), Step::Running);
+        assert_eq!(sleeps(&trace), Vec::<String>::new(), "the first turn is due at once");
+        assert_eq!(app.turn(), Step::Running);
+        assert_eq!(count(&trace, "am.execute"), 2);
+        assert_eq!(sleeps(&trace), ["clock.sleep(8)"], "15151 - 8000 = 7151 µs rounds up to 8 ms");
     }
 
     #[test]

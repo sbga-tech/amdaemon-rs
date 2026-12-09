@@ -69,7 +69,7 @@ pub use apm::{Apm, ApmGameExitReason};
 pub use backup::{BackupRecord, RecordBuffers};
 pub use board_io::BoardIO;
 pub use can::{Can, CanAck, CanPort, CanTarget, CanTargetProperty};
-pub use client::{Backup, Client, LIBRARY_VERSION};
+pub use client::{Backup, Client, LIBRARY_VERSION, Peer};
 pub use credit::{CoinInHook, Credit, CreditBookkeeping, CreditConfig, CreditSpecialDevice, CreditUnit};
 pub use emoney::{
     EMoney, EMoneyBrand, EMoneyOperation, EMoneyPayAmountHook, EMoneyReport, EMoneyResult, EMoneySound, EMoneySoundHook,
