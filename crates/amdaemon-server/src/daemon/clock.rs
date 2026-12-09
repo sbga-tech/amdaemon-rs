@@ -18,6 +18,10 @@ pub trait Clock: Debug {
 
     /// Sleeps for `milliseconds`; `0` gives up the rest of the time slice.
     fn sleep(&self, milliseconds: u32);
+
+    fn raise_timer_resolution(&self) {}
+
+    fn restore_timer_resolution(&self) {}
 }
 
 /// Ticks per second: nanoseconds of a `std::time::Instant`.

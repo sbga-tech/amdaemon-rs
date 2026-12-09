@@ -140,9 +140,9 @@ pub struct App {
     console: AppConsole,
     clock: Box<dyn Clock>,
     window: Box<dyn MessageWindow>,
-    /// `+0x00`: `-f` was applied by `initialize`. The original also raised the timer resolution with
-    /// `timeBeginPeriod(1)`; the clock's sleep is precise without it.
+    /// `+0x00`: `-f` was applied by `initialize`.
     frame_high: bool,
+    timer_raised: bool,
     /// A fatal condition ended the process in the original; nothing runs after it.
     crashed: bool,
     last_tick: Option<i64>,
@@ -205,6 +205,7 @@ impl App {
             clock,
             window,
             frame_high: false,
+            timer_raised: false,
             crashed: false,
             last_tick: None,
         })
@@ -251,6 +252,10 @@ impl App {
             arcade.initialize(args, APP_NAME, APP_VERSION, &mut hub)?;
         }
         self.frame_high = args.frame_high();
+        if self.frame_high {
+            self.clock.raise_timer_resolution();
+            self.timer_raised = true;
+        }
         Ok(())
     }
 
@@ -384,6 +389,9 @@ impl App {
     /// `ProcessController::preExecute` (which publishes "not running" and answers a pending Kill request), one
     /// `Server::execute`. It runs at the end of [`Self::run`] and again when the App is dropped.
     pub fn shutdown(&mut self) {
+        if std::mem::take(&mut self.timer_raised) {
+            self.clock.restore_timer_resolution();
+        }
         self.arcade.finalize();
         let Self { registry, server, arcade, .. } = self;
         let mut ctx = make_ctx(&mut **server, arcade.manager_mut());

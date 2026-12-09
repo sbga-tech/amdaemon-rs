@@ -17,6 +17,9 @@
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
+mod clock;
+#[cfg(windows)]
+#[allow(unsafe_code)]
 mod console;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -28,7 +31,6 @@ mod window;
 
 use amdaemon_proto::transport::{ServerTransport, amdipc};
 use amdaemon_server::daemon::app::{AppServices, SystemServices};
-use amdaemon_server::daemon::clock::StdClock;
 use amdaemon_server::daemon::log::{self, LogPath};
 use amdaemon_server::daemon::{ProcessEnvironment, run_process};
 use backend::Backend;
@@ -41,7 +43,7 @@ pub fn system_services() -> SystemServices {
     #[cfg(windows)]
     {
         SystemServices {
-            clock: Box::new(StdClock),
+            clock: Box::new(clock::TimerClock::default()),
             window: Box::new(window::HiddenWindow::new()),
             console: Box::new(console::ProcessConsole::default()),
             fatal: Box::new(fatal::Breakpoint),
@@ -49,6 +51,7 @@ pub fn system_services() -> SystemServices {
     }
     #[cfg(not(windows))]
     {
+        use amdaemon_server::daemon::clock::StdClock;
         use amdaemon_server::daemon::console::NoConsole;
         use amdaemon_server::daemon::window::NoWindow;
         use amdaemon_server::manager::StopDaemon;
