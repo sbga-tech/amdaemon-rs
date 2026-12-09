@@ -5,11 +5,19 @@
 //! [`CurlHttpClient`] independently implements ABaaS's HTTP-only curl policies; these must not inherit delivery
 //! redirects or certificate gates. Neither transport automatically decompresses responses.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+use std::time::Duration;
 
+use crate::Unsupported;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod delivery_tls;
 
 /// HTTP method.
@@ -143,16 +151,19 @@ pub trait CurlHttpClient {
 }
 
 /// Worker-backed curl-style transport. Each live request owns a cancellable current-thread Tokio runtime.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
 pub struct CurlHttp;
 
 /// Delivery and blocking HTTP(S) on ureq. Blocking consumers use native TLS, no proxy and no redirects;
 /// delivery workers use separate WinHTTP phase/redirect rules and optional supplied-OCSP/display-name gates.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone)]
 pub struct UreqHttp {
     agent: ureq::Agent,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl UreqHttp {
     /// A client with its own connection pool.
     pub fn new() -> Self {
@@ -168,12 +179,14 @@ impl UreqHttp {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for UreqHttp {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn with_headers<B>(mut builder: ureq::RequestBuilder<B>, headers: &[(String, String)]) -> ureq::RequestBuilder<B> {
     for (name, value) in headers {
         builder = builder.header(name.as_str(), value.as_str());
@@ -181,6 +194,7 @@ fn with_headers<B>(mut builder: ureq::RequestBuilder<B>, headers: &[(String, Str
     builder
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl HttpClient for UreqHttp {
     fn request(&mut self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
         let timeout = Some(request.timeout);
@@ -234,12 +248,14 @@ impl HttpClient for UreqHttp {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct DeliveryTransfer {
     result: Option<mpsc::Receiver<Result<HttpResponse, HttpError>>>,
     cancelled: Arc<AtomicBool>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl HttpTransfer for DeliveryTransfer {
     fn poll(&mut self) -> Option<Result<HttpResponse, HttpError>> {
         let receiver = self.result.as_ref()?;
@@ -262,9 +278,27 @@ impl HttpTransfer for DeliveryTransfer {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for DeliveryTransfer {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+/// A cabinet without a network: no connection is ever made.
+impl HttpClient for Unsupported {
+    fn request(&mut self, _request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        Err(HttpError::Connect)
+    }
+
+    fn start(&mut self, _request: HttpRequest, _options: DeliveryOptions) -> Result<Box<dyn HttpTransfer>, HttpError> {
+        Err(HttpError::Connect)
+    }
+}
+
+impl CurlHttpClient for Unsupported {
+    fn start(&mut self, _request: CurlRequest) -> Result<Box<dyn HttpTransfer>, HttpError> {
+        Err(HttpError::Connect)
     }
 }
 
@@ -283,6 +317,7 @@ impl HttpTransfer for CompletedTransfer {
 
 /// WinHTTP leaves DNS unbounded, limits connect to 60 s and each send/receive operation to 30 s. Redirects
 /// preserve the keychip User-Agent, follow at most ten hops, and never downgrade HTTPS to HTTP.
+#[cfg(not(target_arch = "wasm32"))]
 fn delivery_exchange(
     agent: ureq::Agent,
     mut request: HttpRequest,
@@ -350,6 +385,7 @@ fn delivery_exchange(
     unreachable!("redirect loop returns after its final hop")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn http_error(error: ureq::Error) -> HttpError {
     use std::io::ErrorKind;
     match error {
@@ -367,6 +403,7 @@ fn http_error(error: ureq::Error) -> HttpError {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct WorkerTransfer {
     result: mpsc::Receiver<Result<HttpResponse, HttpError>>,
@@ -374,6 +411,7 @@ struct WorkerTransfer {
     finished: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl HttpTransfer for WorkerTransfer {
     fn poll(&mut self) -> Option<Result<HttpResponse, HttpError>> {
         if self.finished {
@@ -400,12 +438,14 @@ impl HttpTransfer for WorkerTransfer {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for WorkerTransfer {
     fn drop(&mut self) {
         self.cancel();
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CurlHttpClient for CurlHttp {
     fn start(&mut self, request: CurlRequest) -> Result<Box<dyn HttpTransfer>, HttpError> {
         let (send, result) = mpsc::channel();
@@ -429,6 +469,7 @@ impl CurlHttpClient for CurlHttp {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn curl_proxy_url(url: &reqwest::Url, get: impl Fn(&str) -> Option<String>) -> Result<Option<reqwest::Url>, HttpError> {
     let bypass = get("no_proxy").or_else(|| get("NO_PROXY"));
     if bypass.as_deref().is_some_and(|list| curl_bypass(url.host_str().unwrap_or_default(), list)) {
@@ -463,6 +504,7 @@ fn curl_proxy_url(url: &reqwest::Url, get: impl Fn(&str) -> Option<String>) -> R
 }
 
 /// This curl build uses whole-label, case-insensitive suffix matching, not CIDR/port/glob extensions.
+#[cfg(not(target_arch = "wasm32"))]
 fn curl_bypass(host: &str, list: &str) -> bool {
     if list == "*" {
         return true;
@@ -476,16 +518,19 @@ fn curl_bypass(host: &str, list: &str) -> bool {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn limiter(rate: Option<u64>) -> Option<async_speed_limit::Limiter> {
     rate.filter(|&rate| rate != 0).map(|rate| async_speed_limit::Limiter::new(rate as f64))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
 struct ByteProgress {
     sent: AtomicU64,
     received: AtomicU64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn curl_request(request: CurlRequest) -> Result<HttpResponse, HttpError> {
     let progress = Arc::new(ByteProgress::default());
     let options = request.options;
@@ -525,6 +570,7 @@ async fn curl_request(request: CurlRequest) -> Result<HttpResponse, HttpError> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn curl_exchange(request: CurlRequest, progress: Arc<ByteProgress>) -> Result<HttpResponse, HttpError> {
     let mut url = reqwest::Url::parse(&request.url).map_err(|error| HttpError::Transfer(error.to_string()))?;
     if url.scheme() != "http" {
@@ -604,6 +650,7 @@ async fn curl_exchange(request: CurlRequest, progress: Arc<ByteProgress>) -> Res
     Ok(HttpResponse { status, headers, body })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn curl_error(error: reqwest::Error) -> HttpError {
     if error.is_timeout() {
         HttpError::Timeout
@@ -614,7 +661,7 @@ fn curl_error(error: reqwest::Error) -> HttpError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 

@@ -354,22 +354,32 @@ impl Default for Backend {
             #[cfg(all(feature = "preload", not(any(windows, target_os = "linux"))))]
             preload: Box::new(Unsupported),
 
-            #[cfg(feature = "http")]
+            #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
             http: Box::new(http::UreqHttp::new()),
-            #[cfg(feature = "http")]
+            #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
             abaas_http: Box::new(http::CurlHttp),
-            #[cfg(feature = "tls")]
+            #[cfg(all(feature = "http", target_arch = "wasm32"))]
+            http: Box::new(Unsupported),
+            #[cfg(all(feature = "http", target_arch = "wasm32"))]
+            abaas_http: Box::new(Unsupported),
+            #[cfg(all(feature = "tls", not(target_arch = "wasm32")))]
             tls: Box::new(tls::NativeTls::default()),
+            #[cfg(all(feature = "tls", target_arch = "wasm32"))]
+            tls: Box::new(Unsupported),
 
             #[cfg(all(feature = "dns", windows))]
             dns: Arc::new(windows::dns::WindowsDns),
-            #[cfg(all(feature = "dns", not(windows)))]
+            #[cfg(all(feature = "dns", not(any(windows, target_arch = "wasm32"))))]
             dns: Arc::new(dns::HickoryDns),
+            #[cfg(all(feature = "dns", target_arch = "wasm32"))]
+            dns: Arc::new(Unsupported),
 
             #[cfg(all(feature = "icmp", windows))]
             icmp: Arc::new(windows::icmp::WindowsIcmp),
-            #[cfg(all(feature = "icmp", not(windows)))]
+            #[cfg(all(feature = "icmp", not(any(windows, target_arch = "wasm32"))))]
             icmp: Arc::new(icmp::SurgePing),
+            #[cfg(all(feature = "icmp", target_arch = "wasm32"))]
+            icmp: Arc::new(Unsupported),
 
             #[cfg(all(feature = "adapters", windows))]
             adapters: Arc::new(windows::adapters::WindowsAdapters),
@@ -378,12 +388,18 @@ impl Default for Backend {
             #[cfg(all(feature = "adapters", not(any(windows, unix))))]
             adapters: Arc::new(Unsupported),
 
-            #[cfg(feature = "lan")]
+            #[cfg(all(feature = "lan", not(target_arch = "wasm32")))]
             lan: Arc::new(lan::StdLanNet::real()),
-            #[cfg(feature = "wlan")]
+            #[cfg(all(feature = "lan", target_arch = "wasm32"))]
+            lan: Arc::new(Unsupported),
+            #[cfg(all(feature = "wlan", not(target_arch = "wasm32")))]
             wlan: Box::new(wlan::UdpAnnounce::default()),
-            #[cfg(feature = "aime_db")]
+            #[cfg(all(feature = "wlan", target_arch = "wasm32"))]
+            wlan: Box::new(Unsupported),
+            #[cfg(all(feature = "aime_db", not(target_arch = "wasm32")))]
             aime_db: Arc::new(aime_db::TcpTransport::new()),
+            #[cfg(all(feature = "aime_db", target_arch = "wasm32"))]
+            aime_db: Arc::new(Unsupported),
 
             #[cfg(all(feature = "keychip", windows))]
             keychip: Box::new(windows::keychip::WindowsKeychip::new()),
@@ -402,8 +418,10 @@ impl Default for Backend {
             #[cfg(all(feature = "hid", not(any(windows, target_os = "linux", target_os = "macos"))))]
             hid: Box::new(Unsupported),
 
-            #[cfg(feature = "serial")]
+            #[cfg(all(feature = "serial", not(target_arch = "wasm32")))]
             serial: Rc::new(serial::SerialportPorts::new()),
+            #[cfg(all(feature = "serial", target_arch = "wasm32"))]
+            serial: Rc::new(Unsupported),
 
             #[cfg(all(feature = "video", windows))]
             video: Box::new(windows::video::WindowsVideoDriver),

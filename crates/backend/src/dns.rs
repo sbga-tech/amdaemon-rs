@@ -16,8 +16,13 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use crate::Unsupported;
+
+#[cfg(not(target_arch = "wasm32"))]
 use hickory_resolver::TokioResolver;
+#[cfg(not(target_arch = "wasm32"))]
 use hickory_resolver::config::ResolveHosts;
+#[cfg(not(target_arch = "wasm32"))]
 use hickory_resolver::proto::rr::{RData, RecordType};
 
 /// A lookup of the machine's DNS configuration. Blocking; callers that must not stall a frame run it
@@ -32,9 +37,11 @@ pub trait Dns: Send + Sync + fmt::Debug {
 
 /// System-resolver A lookup. One current-thread runtime per call, on the calling thread, so nothing is shared
 /// and nothing is cached between lookups.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HickoryDns;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Dns for HickoryDns {
     fn lookup_a(&self, host: &str, limit: Option<Duration>) -> Option<Ipv4Addr> {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().ok()?;
@@ -54,6 +61,13 @@ impl Dns for HickoryDns {
                 _ => None,
             })
         })
+    }
+}
+
+/// A cabinet without name resolution: no lookup answers.
+impl Dns for Unsupported {
+    fn lookup_a(&self, _host: &str, _limit: Option<Duration>) -> Option<Ipv4Addr> {
+        None
     }
 }
 

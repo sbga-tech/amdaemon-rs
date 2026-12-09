@@ -9,27 +9,56 @@
 //! This does not reproduce the old ClientHello byte-for-byte: modern extension/order differences and
 //! removed SHA-0 support cannot be restored by the binding. See the specification's capability notes.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
-use std::sync::{Arc, LazyLock};
+use std::net::Ipv4Addr;
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::TcpStream;
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::LazyLock;
 use std::time::Duration;
 
+use crate::Unsupported;
+
+#[cfg(not(target_arch = "wasm32"))]
 use openssl::error::ErrorStack;
+#[cfg(not(target_arch = "wasm32"))]
 use openssl::nid::Nid;
+#[cfg(not(target_arch = "wasm32"))]
 use openssl::pkey::Id;
+#[cfg(not(target_arch = "wasm32"))]
 use openssl::provider::Provider;
+#[cfg(not(target_arch = "wasm32"))]
 use openssl::ssl::{
     Ssl, SslContext, SslContextBuilder, SslMethod, SslOptions, SslRef, SslStream, SslVerifyMode, SslVersion, StatusType,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use openssl::stack::StackRef;
+#[cfg(not(target_arch = "wasm32"))]
 use openssl::x509::store::{X509Store, X509StoreBuilder};
+#[cfg(not(target_arch = "wasm32"))]
 use openssl::x509::verify::X509VerifyParam;
+#[cfg(not(target_arch = "wasm32"))]
 use openssl::x509::{X509, X509Ref, X509StoreContextRef, X509VerifyResult};
 
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 mod ffi;
+#[cfg(not(target_arch = "wasm32"))]
 mod observe;
+#[cfg(not(target_arch = "wasm32"))]
 mod ocsp;
+
+/// The certificate store of a connected session: the OpenSSL `X509Store` its handshake validated against, which
+/// CMS signer chains are validated against too.
+#[cfg(not(target_arch = "wasm32"))]
+pub use openssl::x509::store::X509Store as TrustStore;
+
+/// Targets without OpenSSL have no certificate store: no value of the type exists, so no session reports one.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug)]
+pub enum TrustStore {}
 
 #[cfg(test)]
 mod tests;
@@ -116,7 +145,7 @@ pub trait AllnetTls: Send {
     /// Exact DER trust anchors used by this successful session; never its leaf certificate.
     fn trust_anchors(&self) -> Vec<Vec<u8>>;
     /// The exact OpenSSL context trust store, retained independently for CMS signer-chain validation.
-    fn trust_store(&self) -> Option<Arc<X509Store>>;
+    fn trust_store(&self) -> Option<Arc<TrustStore>>;
     /// Closes and forgets all certificate material.
     fn close(&mut self);
 }
@@ -143,10 +172,12 @@ pub trait VerificationTime: Send + Sync + std::fmt::Debug {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The host's FILETIME/system-clock source.
 #[derive(Debug)]
 pub struct SystemVerificationTime;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl VerificationTime for SystemVerificationTime {
     fn unix_seconds(&self) -> u64 {
         self.unix_duration().as_secs()
@@ -156,17 +187,20 @@ impl VerificationTime for SystemVerificationTime {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Vendored OpenSSL transport with native ROOT and an independently injectable verification clock.
 pub struct NativeTls {
     time: Arc<dyn VerificationTime>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for NativeTls {
     fn default() -> Self {
         Self { time: Arc::new(SystemVerificationTime) }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TlsProvider for NativeTls {
     fn open(&self) -> Box<dyn AllnetTls> {
         Box::new(NativeSession { stream: None, chain: Vec::new(), store: None, time: Arc::clone(&self.time) })
@@ -183,6 +217,7 @@ impl TlsProvider for NativeTls {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Loads the default and legacy OpenSSL providers once, retaining them for all TLS/CMS operations.
 /// Legacy algorithms are built statically by openssl-src; no dynamic provider or network lookup is needed.
 pub fn initialize_crypto() -> Result<(), TlsError> {
@@ -191,6 +226,7 @@ pub fn initialize_crypto() -> Result<(), TlsError> {
     PROVIDERS.as_ref().map(|_| ()).map_err(|_| TlsError::Setup)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Builds a real OpenSSL store, with legacy authentication strength and the independent verification time.
 /// ROOT import intentionally stops, successfully, on the first certificate decode/store-add failure.
 pub fn store_from_der(roots: &[Vec<u8>], now: u64) -> Result<X509Store, TlsError> {
@@ -206,6 +242,7 @@ pub fn store_from_der(roots: &[Vec<u8>], now: u64) -> Result<X509Store, TlsError
     Ok(builder.build())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn set_store_time(builder: &mut X509StoreBuilder, now: u64) -> Result<(), TlsError> {
     let mut param = X509VerifyParam::new().map_err(|_| TlsError::Setup)?;
     param.set_time(now.try_into().map_err(|_| TlsError::Setup)?);
@@ -213,6 +250,7 @@ fn set_store_time(builder: &mut X509StoreBuilder, now: u64) -> Result<(), TlsErr
     builder.set_param(&param).map_err(|_| TlsError::Setup)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn trust_store(trust: TlsTrust<'_>, now: u64) -> Result<X509Store, TlsError> {
     initialize_crypto()?;
     let mut builder = X509StoreBuilder::new().map_err(|_| TlsError::Setup)?;
@@ -239,16 +277,18 @@ use crate::windows::tls::import_roots;
 use crate::macos::tls::import_roots;
 
 /// OpenSSL's own default certificate locations, where the platform has no folder of its own.
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_arch = "wasm32")))]
 fn import_roots(builder: &mut X509StoreBuilder) -> Result<(), TlsError> {
     builder.set_default_paths().map_err(|_| TlsError::Setup)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Sets a manual CMS/X.509 context's time from the provider seam, not the host wall clock.
 pub fn set_verification_time(context: &mut X509StoreContextRef, now: u64) -> Result<(), TlsError> {
     ffi::set_verification_time(context, now)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Matches the vendor's first-subject-CN rule, never SAN; empty patterns disable the check.
 /// The original raw ASN1 string is truncated to 255 bytes, and strcmp stops at the first NUL.
 pub fn common_name_matches(der: &[u8], pattern: &str) -> bool {
@@ -258,6 +298,7 @@ pub fn common_name_matches(der: &[u8], pattern: &str) -> bool {
     X509::from_der(der).is_ok_and(|cert| certificate_name_matches(&cert, pattern))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn certificate_name_matches(cert: &X509Ref, pattern: &str) -> bool {
     if pattern.is_empty() {
         return true;
@@ -274,6 +315,7 @@ fn certificate_name_matches(cert: &X509Ref, pattern: &str) -> bool {
                 && name.iter().position(|&c| c == b'.').is_some_and(|dot| name[dot..] == pattern[1..])))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Validates an OCSP staple against peer leaf/index-1 issuer and the exact trust anchors at provider time.
 pub fn verify_ocsp(
     response: &[u8],
@@ -290,7 +332,7 @@ pub fn verify_ocsp(
     ocsp::verify(response, &chain, &store, unix_seconds, true).map_err(|_| TlsError::Handshake)
 }
 
-#[cfg(feature = "http")]
+#[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 pub(crate) fn verify_ocsp_with_store(
     response: &[u8],
     chain: &[X509],
@@ -300,6 +342,7 @@ pub(crate) fn verify_ocsp_with_store(
     ocsp::verify(response, chain, store, now, false).map_err(|_| TlsError::Handshake)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The original EVP build has no EC/DSA methods. Apply that capability restriction to verified paths.
 pub fn supported_chain(chain: &StackRef<X509>) -> bool {
     chain.iter().enumerate().all(|(index, cert)| {
@@ -315,6 +358,7 @@ pub fn supported_chain(chain: &StackRef<X509>) -> bool {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn supported_signature_nid(nid: Nid) -> bool {
     matches!(
         nid,
@@ -332,6 +376,7 @@ fn supported_signature_nid(nid: Nid) -> bool {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn peer_chain(ssl: &SslRef) -> Result<Vec<X509>, TlsError> {
     let leaf = ssl.peer_certificate().ok_or(TlsError::Handshake)?;
     let mut chain = vec![leaf];
@@ -347,6 +392,7 @@ pub(crate) fn peer_chain(ssl: &SslRef) -> Result<Vec<X509>, TlsError> {
     Ok(chain)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn context(time: Arc<dyn VerificationTime>, ocsp_requested: bool, store: X509Store) -> Result<SslContext, TlsError> {
     initialize_crypto()?;
     let mut builder = SslContextBuilder::new(SslMethod::tls_client()).map_err(|_| TlsError::Setup)?;
@@ -380,6 +426,7 @@ fn context(time: Arc<dyn VerificationTime>, ocsp_requested: bool, store: X509Sto
     Ok(builder.build())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn verify_result(result: X509VerifyResult) -> Result<(), TlsError> {
     match result.as_raw() {
         0 => Ok(()),
@@ -388,11 +435,13 @@ fn verify_result(result: X509VerifyResult) -> Result<(), TlsError> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum Stream {
     Plain(TcpStream),
     Tls(SslStream<observe::ObservedTcp>),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct NativeSession {
     stream: Option<Stream>,
     chain: Vec<Vec<u8>>,
@@ -400,6 +449,7 @@ struct NativeSession {
     time: Arc<dyn VerificationTime>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn io_error(error: &std::io::Error) -> TlsError {
     match error.kind() {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => TlsError::Timeout,
@@ -407,6 +457,7 @@ fn io_error(error: &std::io::Error) -> TlsError {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn tcp(addr: Ipv4Addr, port: u16, timeout: Duration) -> Result<TcpStream, TlsError> {
     let stream =
         TcpStream::connect_timeout(&std::net::SocketAddr::from((addr, port)), timeout).map_err(|error| match error
@@ -420,6 +471,7 @@ fn tcp(addr: Ipv4Addr, port: u16, timeout: Duration) -> Result<TcpStream, TlsErr
     Ok(stream)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl AllnetTls for NativeSession {
     fn connect(
         &mut self,
@@ -503,7 +555,7 @@ impl AllnetTls for NativeSession {
             .map(|store| store.all_certificates().iter().filter_map(|cert| cert.to_der().ok()).collect())
             .unwrap_or_default()
     }
-    fn trust_store(&self) -> Option<Arc<X509Store>> {
+    fn trust_store(&self) -> Option<Arc<TrustStore>> {
         self.store.clone()
     }
     fn close(&mut self) {
@@ -511,4 +563,52 @@ impl AllnetTls for NativeSession {
         self.chain.clear();
         self.store = None;
     }
+}
+
+/// A cabinet without a network: no session connects, no root is imported, and the verification clock reads zero.
+impl TlsProvider for Unsupported {
+    fn open(&self) -> Box<dyn AllnetTls> {
+        Box::new(Unsupported)
+    }
+    fn trust_anchors(&self) -> Option<Vec<Vec<u8>>> {
+        None
+    }
+    fn verification_time(&self) -> Arc<dyn VerificationTime> {
+        Arc::new(Unsupported)
+    }
+    fn set_verification_time(&mut self, _source: Arc<dyn VerificationTime>) {}
+}
+
+impl VerificationTime for Unsupported {
+    fn unix_seconds(&self) -> u64 {
+        0
+    }
+}
+
+impl AllnetTls for Unsupported {
+    fn connect(&mut self, _addr: Ipv4Addr, _port: u16, _options: TlsOptions<'_>, _timeout: Duration) -> Result<(), TlsError> {
+        Err(TlsError::ConnectFailed)
+    }
+    fn set_io_timeout(&mut self, _timeout: Duration) -> Result<(), TlsError> {
+        Err(TlsError::Closed)
+    }
+    fn connect_plain(&mut self, _addr: Ipv4Addr, _port: u16, _timeout: Duration) -> Result<(), TlsError> {
+        Err(TlsError::ConnectFailed)
+    }
+    fn write(&mut self, _data: &[u8]) -> Result<(), TlsError> {
+        Err(TlsError::Closed)
+    }
+    fn read(&mut self, _buf: &mut [u8]) -> Result<usize, TlsError> {
+        Err(TlsError::Closed)
+    }
+    fn peer_chain(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+    fn trust_anchors(&self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+    fn trust_store(&self) -> Option<Arc<TrustStore>> {
+        None
+    }
+    fn close(&mut self) {}
 }

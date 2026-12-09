@@ -5,12 +5,21 @@
 //! UDP roles share a local port; sync listeners are recreated after every bounded receive cycle.
 
 use std::fmt;
-use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::io;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{Read, Write};
+use std::net::Ipv4Addr;
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_arch = "wasm32"))]
 use socket2::{Domain, Protocol, Socket, Type};
+
+use crate::Unsupported;
 
 /// UDP port of the beacon (`0x9CB0`).
 pub const BEACON_PORT: u16 = 40112;
@@ -44,6 +53,7 @@ pub trait LanNet: Send + Sync + fmt::Debug {
 }
 
 /// Sockets from `std::net`. The datagram goes to `target`, the sockets bind `bind_port` / `sync_port`.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 pub struct StdLanNet {
     bind_port: u16,
@@ -51,6 +61,7 @@ pub struct StdLanNet {
     target: SocketAddrV4,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl StdLanNet {
     /// The production ports: bind 40112, broadcast to `255.255.255.255:40112`, sync on 40110.
     pub fn real() -> Self {
@@ -63,12 +74,14 @@ impl StdLanNet {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct StdDatagram {
     socket: UdpSocket,
     target: SocketAddrV4,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Datagram for StdDatagram {
     fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.socket.send_to(bytes, self.target).map(drop)
@@ -88,12 +101,14 @@ impl Datagram for StdDatagram {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct StdSyncListener {
     listener: Option<TcpListener>,
     address: SocketAddr,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn sync_listener(address: SocketAddr) -> io::Result<TcpListener> {
     let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
     // Unix needs address reuse to reproduce Windows' immediate listener recreation after an accepted peer closes.
@@ -105,6 +120,7 @@ fn sync_listener(address: SocketAddr) -> io::Result<TcpListener> {
     Ok(socket.into())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl StdSyncListener {
     fn receive(&self, listener: &TcpListener) -> io::Result<Option<[u8; 4]>> {
         let deadline = Instant::now() + Duration::from_millis(1000);
@@ -138,6 +154,7 @@ impl StdSyncListener {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SyncListener for StdSyncListener {
     fn accept(&mut self) -> io::Result<Option<[u8; 4]>> {
         let result = match self.listener.take() {
@@ -150,6 +167,7 @@ impl SyncListener for StdSyncListener {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl LanNet for StdLanNet {
     fn open_udp(&self, local: Ipv4Addr, broadcast: bool) -> io::Result<Box<dyn Datagram>> {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -172,5 +190,20 @@ impl LanNet for StdLanNet {
             TcpStream::connect_timeout(&SocketAddr::from((server, self.sync_port)), Duration::from_millis(1000))?;
         stream.set_write_timeout(Some(Duration::from_millis(1000)))?;
         stream.write_all(&own.octets())
+    }
+}
+
+/// A cabinet without LAN sockets: nothing opens, listens or connects.
+impl LanNet for Unsupported {
+    fn open_udp(&self, _local: Ipv4Addr, _broadcast: bool) -> io::Result<Box<dyn Datagram>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn listen_sync(&self, _local: Ipv4Addr) -> io::Result<Box<dyn SyncListener>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn send_sync(&self, _server: Ipv4Addr, _own: Ipv4Addr) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }

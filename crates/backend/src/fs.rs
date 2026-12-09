@@ -117,7 +117,15 @@ pub trait Fs {
     /// Bytes available to the current user on the volume containing this mapped AMFS directory.
     /// Delivery compares against the unsigned expected-minus-existing image length before any request.
     fn available_space(&self, directory: &Path) -> io::Result<u64> {
-        fs2::available_space(directory)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            fs2::available_space(directory)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = directory;
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 
     /// Open with explicit access, sharing and disposition. Preserve `io::Error::raw_os_error()` rather than
@@ -334,14 +342,30 @@ impl Fs for NativeFs {
     }
 
     fn create_dir_link(&self, target: &Path, link: &Path) -> io::Result<()> {
-        if link.is_dir() {
-            std::fs::remove_dir(link)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if link.is_dir() {
+                std::fs::remove_dir(link)?;
+            }
+            symlink::symlink_dir(target, link)
         }
-        symlink::symlink_dir(target, link)
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (target, link);
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 
     fn remove_dir_link(&self, link: &Path) -> io::Result<()> {
-        symlink::remove_symlink_dir(link)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            symlink::remove_symlink_dir(link)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = link;
+            Err(io::ErrorKind::Unsupported.into())
+        }
     }
 }
 

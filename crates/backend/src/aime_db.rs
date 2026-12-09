@@ -5,10 +5,14 @@
 //! for, [`TcpTransport::fixed`] answers one fixed address (a server on another host or a local test server).
 
 use std::fmt;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read, Write};
-use std::net::{SocketAddr, SocketAddrV4, TcpStream};
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddrV4;
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 use dns_lookup::{AddrFamily, AddrInfoHints, SockType};
 
 use crate::Unsupported;
@@ -40,11 +44,13 @@ pub trait AimeDbTransport: Send + Sync + fmt::Debug {
 }
 
 /// Real TCP: connects to the resolved address, or to a fixed one.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Default)]
 pub struct TcpTransport {
     fixed: Option<SocketAddrV4>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TcpTransport {
     /// Resolves the requested name like `0x1403543D0` (`getaddrinfo`, `AF_INET`, `SOCK_STREAM`).
     pub fn new() -> Self {
@@ -68,8 +74,10 @@ impl AimeDbTransport for Unsupported {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct TcpIo(TcpStream);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl AimeDbStream for TcpIo {
     fn send(&mut self, data: &[u8]) -> std::io::Result<()> {
         self.0.write_all(data)
@@ -81,6 +89,7 @@ impl AimeDbStream for TcpIo {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl AimeDbTransport for TcpTransport {
     fn resolve(&self, host: &str, port: u16) -> std::io::Result<ServerAddr> {
         if let Some(addr) = self.fixed {

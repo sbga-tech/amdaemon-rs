@@ -123,7 +123,7 @@ impl Fs for SimFs {
     }
 
     fn available_space(&self, directory: &Path) -> io::Result<u64> {
-        self.available_bytes.map_or_else(|| fs2::available_space(directory), Ok)
+        self.available_bytes.map_or_else(|| NativeFs.available_space(directory), Ok)
     }
 
     fn drive_type(&self, letter: u8) -> DriveType {

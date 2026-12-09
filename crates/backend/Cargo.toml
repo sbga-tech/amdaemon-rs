@@ -38,6 +38,22 @@ mock = ["dep:encoding_rs"]
 
 [dependencies]
 thiserror = "2"
+# Code page 932 of the simulated registry's ANSI reads (`mock/registry.rs`).
+encoding_rs = { version = "0.8", optional = true }
+# Calendar arithmetic of the clock's conversions on every target (`clock.rs`) and the Thinca callback time
+# (`windows/thinca.rs`); the wall clock off Windows needs its `clock` feature, enabled below where an operating
+# system exists.
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
+
+# wasm32-unknown-unknown has no operating system: the portable implementations that need one are not compiled there
+# (`Backend::default` takes `Unsupported`, or a distro supplies the interface), so their dependencies are not either.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The wall clock off Windows (`clock.rs`; Windows reads the original's `GetLocalTime`/`GetSystemTime` and models its
+# CRT conversions, `clock/crt.rs`).
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"], optional = true }
+# The TLS adapters (`tls/ffi.rs`) and std OpenOptions' safe O_CREAT override, which supports read-only OPEN_ALWAYS
+# without extra write access (`unix/fs.rs`).
+libc = { version = "0.2", optional = true }
 # Default HTTP(S) client on worker threads (`http.rs`). HTTPS goes through the system's TLS library
 # (`native-tls`, SChannel on Windows) with the system root store, like the original's WinHTTP.
 # Exact pin: `http/delivery_tls.rs` uses `ureq::unversioned::transport`, which is exempt from semver
@@ -54,9 +70,6 @@ openssl-src = { workspace = true, optional = true }
 # Narrow ownership/time adapters for APIs not exposed by openssl's safe binding.
 openssl-sys = { version = "0.9", optional = true }
 foreign-types = { version = "0.3", optional = true }
-# The TLS adapters (`tls/ffi.rs`) and std OpenOptions' safe O_CREAT override, which supports read-only OPEN_ALWAYS
-# without extra write access (`unix/fs.rs`).
-libc = { version = "0.2", optional = true }
 # Default directory links (`fs.rs`); Windows writes the cabinet-specific empty-print-name payload directly.
 symlink = { version = "0.1", optional = true }
 # GetDiskFreeSpaceEx/statvfs through a mature pure-Rust wrapper; no MSVC C build script.
@@ -74,12 +87,6 @@ surge-ping = { version = "0.9", optional = true }
 serialport = { version = "4.10", default-features = false, optional = true }
 # LAN sockets need options before bind and an explicit TCP backlog; socket2 is pure Rust on MSVC.
 socket2 = { version = "0.6", optional = true }
-# Code page 932 of the simulated registry's ANSI reads (`mock/registry.rs`).
-encoding_rs = { version = "0.8", optional = true }
-# Calendar arithmetic and the wall clock off Windows (`clock.rs`; Windows reads the original's
-# `GetLocalTime`/`GetSystemTime` and models its CRT conversions, `clock/crt.rs`), and the Thinca callback time
-# (`windows/thinca.rs`).
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"], optional = true }
 # The machine-wide counter behind libam's boot clock and the AS-6DB seed (`clock.rs`).
 quanta = { version = "0.13", default-features = false, optional = true }
 
@@ -91,7 +98,7 @@ security-framework = { version = "3", optional = true }
 # The host name behind the computer name (`unix/system.rs`) and the page size of the preloader (`linux/preload.rs`).
 rustix = { version = "1", features = ["system", "param"], optional = true }
 
-[target.'cfg(not(windows))'.dependencies]
+[target.'cfg(not(any(windows, target_arch = "wasm32")))'.dependencies]
 # Adapter enumeration (`adapters.rs`) and read-back (`unix/adapters.rs`), with the `gateway` feature: gateways from
 # the routing table and DNS servers from the resolver configuration.
 netdev = { version = "0.46", optional = true }

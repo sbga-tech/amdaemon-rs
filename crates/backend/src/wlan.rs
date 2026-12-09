@@ -3,6 +3,8 @@
 //! [`UdpAnnounce`] is the default implementation: a non-blocking UDP socket bound to [`ANNOUNCE_PORT`] on every
 //! address.
 
+use crate::Unsupported;
+
 /// UDP port the alwifi socket binds (`htons(0x9C4A)`).
 pub const ANNOUNCE_PORT: u16 = 40010;
 
@@ -22,9 +24,11 @@ pub trait WlanSocket: Send {
 }
 
 /// The production socket: a non-blocking UDP socket bound to [`ANNOUNCE_PORT`] on every address.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
 pub struct UdpAnnounce(Option<std::net::UdpSocket>);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl WlanSocket for UdpAnnounce {
     fn open(&mut self) -> bool {
         let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, ANNOUNCE_PORT))
@@ -41,5 +45,18 @@ impl WlanSocket for UdpAnnounce {
         let mut buffer = [0u8; MAX_DATAGRAM];
         let (length, _) = self.0.as_ref()?.recv_from(&mut buffer).ok()?;
         Some(buffer[..length].to_vec())
+    }
+}
+
+/// A cabinet without a Wi-Fi unit: the socket never opens and nothing arrives.
+impl WlanSocket for Unsupported {
+    fn open(&mut self) -> bool {
+        false
+    }
+
+    fn close(&mut self) {}
+
+    fn receive(&mut self) -> Option<Vec<u8>> {
+        None
     }
 }

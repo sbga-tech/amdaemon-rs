@@ -21,8 +21,13 @@ pub(crate) mod crt;
 
 use std::fmt::Debug;
 use std::rc::Rc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::LazyLock;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
+
+use crate::Unsupported;
 
 /// A broken-down UTC or local time of the wall clock and the clock setters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -86,7 +91,14 @@ pub trait Clock: Debug {
 
 /// The clocks of the platform being compiled for.
 pub fn native() -> Rc<dyn Clock> {
-    Rc::new(NativeClock)
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Rc::new(NativeClock)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Rc::new(Unsupported)
+    }
 }
 
 /// The clocks of the platform being compiled for (see the [module documentation](self)).
@@ -95,9 +107,11 @@ pub fn native() -> Rc<dyn Clock> {
 /// `quanta::Clock::raw`: the CPU's invariant timestamp counter, or the operating system's monotonic counter scaled
 /// to nanoseconds where the CPU has none. Sleeping is `std::thread::sleep`, which sleeps at least the requested
 /// time, as the original's re-sleeping loop guarantees (`core.md` C.7).
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NativeClock;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Clock for NativeClock {
     fn tick_ms(&self) -> u64 {
         static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -183,7 +197,6 @@ impl Clock for NativeClock {
     }
 }
 
-#[cfg(not(windows))]
 fn reading(time: impl chrono::Datelike + chrono::Timelike) -> ClockReading {
     ClockReading {
         time: WallTime {
@@ -195,5 +208,44 @@ fn reading(time: impl chrono::Datelike + chrono::Timelike) -> ClockReading {
             second: time.second() as u16,
         },
         microsecond: time.nanosecond() / 1000,
+    }
+}
+
+/// A cabinet whose clocks stand still: the tick count stays zero, there is no performance counter, sleeping returns
+/// at once, and every reading is the Unix epoch in a zone without offset.
+impl Clock for Unsupported {
+    fn tick_ms(&self) -> u64 {
+        0
+    }
+
+    fn performance_counter(&self) -> Option<i64> {
+        None
+    }
+
+    fn sleep_ms(&self, _ms: u64) {}
+
+    fn local_now(&self) -> ClockReading {
+        self.utc_now()
+    }
+
+    fn utc_now(&self) -> ClockReading {
+        reading(chrono::DateTime::UNIX_EPOCH)
+    }
+
+    fn local_time_of(&self, time: SystemTime) -> Option<WallTime> {
+        Some(reading(chrono::DateTime::<chrono::Utc>::from(time)).time)
+    }
+
+    fn system_time(&self) -> SystemTime {
+        SystemTime::UNIX_EPOCH
+    }
+
+    fn local_from_unix(&self, seconds: i64) -> Option<WallTime> {
+        Some(reading(chrono::DateTime::from_timestamp(seconds, 0)?).time)
+    }
+
+    fn unix_from_local(&self, local: WallTime) -> Option<i64> {
+        let date = chrono::NaiveDate::from_ymd_opt(i32::from(local.year), u32::from(local.month), u32::from(local.day))?;
+        Some(date.and_hms_opt(u32::from(local.hour), u32::from(local.minute), u32::from(local.second))?.and_utc().timestamp())
     }
 }

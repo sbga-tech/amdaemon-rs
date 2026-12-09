@@ -5,15 +5,20 @@
 //! platform (`netdev_nics`, shared by the Windows and Unix implementations).
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::Ipv4Addr;
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::{IpAddr, UdpSocket};
 
+#[cfg(not(target_arch = "wasm32"))]
 use netdev::interface::state::OperState;
+#[cfg(not(target_arch = "wasm32"))]
 use netdev::interface::types::InterfaceType;
 
 use crate::Unsupported;
 
 /// Connecting a UDP socket here (the documentation range, the discard port) selects the default route and sends
 /// nothing.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const ROUTE_PROBE: (Ipv4Addr, u16) = (Ipv4Addr::new(192, 0, 2, 1), 9);
 
 /// An adapter the engine has chosen: interface index, the GUID name `ipconfig` and `netsh` use, and its MAC.
@@ -171,6 +176,7 @@ impl Adapters for Unsupported {
 }
 
 /// Every interface `netdev` enumerates, one [`Nic`] each. Ordering and the Sega-OUI cap are the engine's.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn netdev_nics() -> Vec<Nic> {
     netdev::get_interfaces()
         .into_iter()
@@ -198,6 +204,7 @@ pub(crate) fn netdev_nics() -> Vec<Nic> {
 }
 
 /// The local address of the default route.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn default_route_address() -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket.connect(ROUTE_PROBE).ok()?;

@@ -6,12 +6,22 @@
 //! silent. Windows cabinets use `windows::icmp::WindowsIcmp` (`IcmpSendEcho2`).
 
 use std::fmt;
-use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::{Duration, Instant};
+use std::net::Ipv4Addr;
+use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::ErrorKind;
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::IpAddr;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU16, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+
+#[cfg(not(target_arch = "wasm32"))]
 use surge_ping::{Client, Config, IcmpPacket, PingIdentifier, PingSequence, SurgeError};
+
+use crate::Unsupported;
 
 /// What one echo was answered with: the four reply classes of `0x1403F08D0`. libam's traceroute reply
 /// (`libam::allnet::trace::Reply`) is these same outcomes.
@@ -61,9 +71,11 @@ pub trait Icmp: Send + Sync + fmt::Debug {
 }
 
 /// ICMP echo through the operating system's ICMP sockets (`surge-ping`).
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SurgePing;
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Icmp for SurgePing {
     fn echo(&self, target: Ipv4Addr, ttl: u8, timeout: Duration) -> Result<EchoReply, IcmpError> {
         // A raw socket sees every probe's replies, so concurrent probes need distinct sequence numbers.
@@ -97,6 +109,7 @@ impl Icmp for SurgePing {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The reply class of an ICMPv4 type and code, the same table as the Windows ICMP helper's IP statuses: echo
 /// reply; net, host, protocol and port unreachable; time exceeded in transit or in reassembly.
 fn status_of(kind: u8, code: u8) -> EchoStatus {
@@ -105,5 +118,12 @@ fn status_of(kind: u8, code: u8) -> EchoStatus {
         (3, 0..=3) => EchoStatus::Unreachable,
         (11, 0 | 1) => EchoStatus::Expired,
         _ => EchoStatus::Silent,
+    }
+}
+
+/// A cabinet without ICMP sockets: no echo handle can be created.
+impl Icmp for Unsupported {
+    fn echo(&self, _target: Ipv4Addr, _ttl: u8, _timeout: Duration) -> Result<EchoReply, IcmpError> {
+        Err(IcmpError::Unavailable)
     }
 }

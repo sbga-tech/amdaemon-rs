@@ -15,11 +15,19 @@
 //! selector and the panel accept it too), [`SerialportPorts::named`] takes any mapping (e.g. `/dev/ttyS<n-1>`).
 
 use std::fmt::Debug;
-use std::io::{self, Read, Write};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::io;
+use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Arc, Condvar, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
+
+#[cfg(not(target_arch = "wasm32"))]
 use serialport::ClearBuffer;
 
 use crate::Unsupported;
@@ -172,10 +180,12 @@ pub trait SerialPort: Debug {
 }
 
 /// Opens COM ports through `serialport`, by the device name a mapping gives each COM number.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct SerialportPorts {
     name: Box<dyn Fn(u16) -> String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SerialportPorts {
     /// The Windows COM ports, `\\.\COM<n>`.
     pub fn new() -> Self {
@@ -188,18 +198,21 @@ impl SerialportPorts {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Default for SerialportPorts {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Debug for SerialportPorts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SerialportPorts").field("com1", &(self.name)(1)).finish()
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SerialPorts for SerialportPorts {
     fn open(&self, com: u16, settings: &SerialSettings) -> io::Result<Box<dyn SerialPort>> {
         let mut builder = serialport::new((self.name)(com), settings.baud)
@@ -230,6 +243,7 @@ impl SerialPorts for SerialportPorts {
 }
 
 /// Queue generation and completion state shared with the synchronous writer.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
 struct Shared {
     queued: usize,
@@ -239,12 +253,14 @@ struct Shared {
     active: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct WriteJob {
     generation: u64,
     data: Vec<u8>,
 }
 
 /// One open port: the writer duplicate is joined on close so it cannot retain exclusive ownership.
+#[cfg(not(target_arch = "wasm32"))]
 struct Port {
     read: Box<dyn serialport::SerialPort>,
     jobs: Option<std::sync::mpsc::Sender<WriteJob>>,
@@ -252,6 +268,7 @@ struct Port {
     worker: Option<thread::JoinHandle<()>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Debug for Port {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let queued = self.shared.0.lock().map(|guard| guard.queued).unwrap_or(0);
@@ -259,6 +276,7 @@ impl std::fmt::Debug for Port {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Port {
     fn drop(&mut self) {
         {
@@ -275,6 +293,7 @@ impl Drop for Port {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SerialPort for Port {
     fn bytes_to_read(&mut self) -> io::Result<usize> {
         Ok(self.read.bytes_to_read().map_err(io::Error::from)? as usize)
@@ -362,6 +381,7 @@ impl SerialPort for Port {
 }
 
 /// Sends only current-generation jobs; a purge must observe active I/O complete before it returns.
+#[cfg(not(target_arch = "wasm32"))]
 fn writer_loop(
     mut port: Box<dyn serialport::SerialPort>,
     jobs: std::sync::mpsc::Receiver<WriteJob>,
@@ -393,6 +413,7 @@ fn writer_loop(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn data_bits(bits: DataBits) -> serialport::DataBits {
     match bits {
         DataBits::Eight => serialport::DataBits::Eight,
@@ -400,6 +421,7 @@ fn data_bits(bits: DataBits) -> serialport::DataBits {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parity(parity: Parity) -> serialport::Parity {
     match parity {
         Parity::None => serialport::Parity::None,
@@ -408,6 +430,7 @@ fn parity(parity: Parity) -> serialport::Parity {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn stop_bits(bits: StopBits) -> serialport::StopBits {
     match bits {
         StopBits::One => serialport::StopBits::One,
@@ -415,6 +438,7 @@ fn stop_bits(bits: StopBits) -> serialport::StopBits {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn flow(flow: FlowControl) -> serialport::FlowControl {
     match flow {
         FlowControl::None => serialport::FlowControl::None,

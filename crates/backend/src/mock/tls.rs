@@ -6,7 +6,11 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::tls::{AllnetTls, SystemVerificationTime, TlsError, TlsOptions, TlsProvider, TlsTrust, VerificationTime};
+#[cfg(target_arch = "wasm32")]
+use crate::Unsupported;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::tls::SystemVerificationTime;
+use crate::tls::{AllnetTls, TlsError, TlsOptions, TlsProvider, TlsTrust, TrustStore, VerificationTime};
 
 /// The computation of a [`Responder`].
 pub type Answer = dyn Fn(&[u8]) -> Vec<u8> + Send + Sync;
@@ -106,7 +110,7 @@ impl TlsProvider for SimTls {
     }
 
     fn verification_time(&self) -> Arc<dyn VerificationTime> {
-        self.lock().time.clone().unwrap_or_else(|| Arc::new(SystemVerificationTime))
+        self.lock().time.clone().unwrap_or_else(default_time)
     }
 
     fn set_verification_time(&mut self, source: Arc<dyn VerificationTime>) {
@@ -209,27 +213,47 @@ impl AllnetTls for SimSession {
         let Some(index) = self.index else { return Vec::new() };
         let state = self.shared.lock();
         match &state.connections[index].trust_pem {
+            #[cfg(not(target_arch = "wasm32"))]
             Some(pem) => openssl::x509::X509::stack_from_pem(pem)
                 .unwrap_or_default()
                 .iter()
                 .filter_map(|cert| cert.to_der().ok())
                 .collect(),
+            #[cfg(target_arch = "wasm32")]
+            Some(_) => Vec::new(),
             None if state.connections[index].tls => state.anchors.clone().unwrap_or_default(),
             None => Vec::new(),
         }
     }
 
-    fn trust_store(&self) -> Option<Arc<openssl::x509::store::X509Store>> {
-        let index = self.index?;
-        if !self.shared.lock().connections[index].tls {
-            return None;
+    fn trust_store(&self) -> Option<Arc<TrustStore>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let index = self.index?;
+            if !self.shared.lock().connections[index].tls {
+                return None;
+            }
+            crate::tls::store_from_der(&self.trust_anchors(), self.shared.verification_time().unix_seconds())
+                .ok()
+                .map(Arc::new)
         }
-        crate::tls::store_from_der(&self.trust_anchors(), self.shared.verification_time().unix_seconds())
-            .ok()
-            .map(Arc::new)
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
     }
 
     fn close(&mut self) {
         self.index = None;
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn default_time() -> Arc<dyn VerificationTime> {
+    Arc::new(SystemVerificationTime)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn default_time() -> Arc<dyn VerificationTime> {
+    Arc::new(Unsupported)
 }

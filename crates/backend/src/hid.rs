@@ -10,6 +10,7 @@ use crate::Unsupported;
 pub const REPORT_LEN: usize = 64;
 
 /// The report id of a control-pipe input report.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const INPUT_REPORT_ID: u8 = 1;
 
 /// One HID report: byte 0 = report id, byte 1 = command / status, bytes 2..63 = data.
