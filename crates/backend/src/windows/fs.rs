@@ -15,7 +15,8 @@ use windows_sys::Win32::Storage::FileSystem::{CopyFileW, GetDriveTypeW, GetVolum
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 use crate::fs::{
-    DriveType, File, FileAccess, FileDisposition, FileOpen, Fs, Metadata, NativeFs, ReadDir, mount_point_reparse,
+    DirEntry, DriveType, File, FileAccess, FileDisposition, FileOpen, Fs, Metadata, NativeFs, ReadDir,
+    mount_point_reparse,
 };
 
 /// The Windows part of a `NativeFs` open: the share mode, write-through, and a read-only `OPEN_ALWAYS` (std's
@@ -27,8 +28,8 @@ pub(crate) fn open_options(open: &mut OpenOptions, options: FileOpen) {
     open.share_mode(options.share.bits()).custom_flags(if options.write_through { 0x8000_0000 } else { 0 });
 }
 
-pub(crate) fn is_system(metadata: &fs::Metadata) -> bool {
-    metadata.file_attributes() & 0x4 != 0
+fn describe(metadata: &fs::Metadata) -> Metadata {
+    Metadata { system: metadata.file_attributes() & 0x4 != 0, ..Metadata::from(metadata) }
 }
 
 /// Cabinet paths are host paths. Volumes are inspected in cabinet drive-letter space; junctions preserve the
@@ -51,15 +52,15 @@ impl Fs for WindowsFs {
     }
 
     fn metadata(&self, path: &Path) -> io::Result<Metadata> {
-        self.0.metadata(path)
+        fs::metadata(path).map(|metadata| describe(&metadata))
     }
 
     fn attributes(&self, path: &Path) -> io::Result<Metadata> {
-        self.0.attributes(path)
+        fs::metadata(path).map(|metadata| describe(&metadata))
     }
 
     fn link_metadata(&self, path: &Path) -> io::Result<Metadata> {
-        self.0.link_metadata(path)
+        fs::symlink_metadata(path).map(|metadata| describe(&metadata))
     }
 
     fn create_dir(&self, path: &Path) -> io::Result<()> {
@@ -71,7 +72,9 @@ impl Fs for WindowsFs {
     }
 
     fn read_dir(&self, path: &Path) -> io::Result<ReadDir> {
-        self.0.read_dir(path)
+        Ok(ReadDir::new(fs::read_dir(path)?.map(|entry| {
+            entry.map(|entry| DirEntry { path: entry.path(), metadata: entry.metadata().map(|metadata| describe(&metadata)) })
+        })))
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {

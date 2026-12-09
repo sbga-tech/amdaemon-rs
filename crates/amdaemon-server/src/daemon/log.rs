@@ -9,7 +9,7 @@
 //! [`subscriber`] is the daemon's `tracing` subscriber (`tracing-subscriber`'s formatter with local timestamps
 //! from chrono). The original's log format, exception kinds and debugger output are not reproduced.
 
-use std::io::{self, Seek, SeekFrom, Stderr, Write};
+use std::io::{self, Stderr, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -37,8 +37,6 @@ const PRIORITY_APP_ROOT: i32 = 1;
 const LOG_EXTENSION: &str = ".log";
 /// File name used when the module name is unavailable (`0x1405FF8F8`).
 const FALLBACK_FILE_NAME: &str = "amdaemon.log";
-
-static APPEND: Mutex<()> = Mutex::new(());
 
 /// Filter applied when `RUST_LOG` is unset or invalid.
 const DEFAULT_FILTER: &str = "info";
@@ -165,11 +163,7 @@ pub enum LogWriter {
 impl Write for LogWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Self::File(file) => {
-                let _append = APPEND.lock().unwrap_or_else(PoisonError::into_inner);
-                file.seek(SeekFrom::End(0))?;
-                file.write(buf)
-            }
+            Self::File(file) => file.write(buf),
             Self::Stderr(stderr) => stderr.write(buf),
             Self::Discard => Ok(buf.len()),
         }
@@ -194,7 +188,7 @@ impl<'a> MakeWriter<'a> for LogPath {
             return LogWriter::Stderr(io::stderr());
         }
         let options = FileOpen {
-            access: FileAccess::Write,
+            access: FileAccess::Append,
             share: ShareMode::ALL,
             disposition: FileDisposition::OpenAlways,
             write_through: false,
