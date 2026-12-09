@@ -41,7 +41,10 @@ blowfish = "0.9"
 flate2 = "1.1"
 md-5 = "0.11"
 base64 = "0.23"
-# ALL.Net Auth 2.0 CMS/X.509 use the TLS session's OpenSSL store (allnet.md part 6).
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# ALL.Net Auth 2.0 CMS/X.509 use the TLS session's OpenSSL store (allnet.md part 6). wasm32-unknown-unknown has no
+# OpenSSL: no TLS session there offers a store (`backend::tls::TrustStore` is uninhabited), so `allnet/verify.rs`
+# refuses every CMS object and the dependency is not built.
 openssl.workspace = true
 # Narrow adapters for CMS's NULL-output verification and borrowed signer/content access missing from openssl.
 openssl-sys = "0.9"
@@ -49,8 +52,13 @@ foreign-types = "0.3"
 # The independent SAMA signatures (allnet.md part 10).
 rsa = { version = "0.9.10", features = ["hazmat"] }
 # `alAuthRandom` (the Auth 2.0 fallback packet): the operating system's generator, `BCryptGenRandom` family on
-# Windows (allnet.md `alAuthRandom`).
+# Windows (allnet.md `alAuthRandom`). wasm32-unknown-unknown has none and getrandom cannot compile there without
+# JavaScript, so the fallback fails the way a failed generator does.
 getrandom = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The same SAMA signatures without rsa's `std`, which enables a random source SAMA verification does not use.
+rsa = { version = "0.9.10", default-features = false, features = ["hazmat", "pem"] }
 
 [dev-dependencies]
 # Evidence-ledger check: PE section ranges of the sample image and the TOML ledgers.

@@ -1631,10 +1631,16 @@ impl Auth {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn random_bytes(n: usize) -> Result<Vec<u8>, getrandom::Error> {
     let mut buf = vec![0u8; n];
     getrandom::fill(&mut buf)?;
     Ok(buf)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn random_bytes(_n: usize) -> Result<Vec<u8>, ()> {
+    Err(())
 }
 
 impl std::fmt::Debug for Auth {

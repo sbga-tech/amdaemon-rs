@@ -9,12 +9,11 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use openssl::x509::store::X509Store;
 
 use super::abex::lenient_base64;
 use super::exchange::{Exchange, Poll, Target, parse_http};
 use super::verify::verify_auth_data;
-use backend::tls::{TlsError, TlsProvider};
+use backend::tls::{TlsError, TlsProvider, TrustStore};
 
 /// The host of the Auth 2.0 server.
 pub const HOST: &str = "at.auth.sys-all.net";
@@ -83,7 +82,7 @@ pub struct AlAuth {
     exchange: Option<Exchange>,
     raw: Vec<u8>,
     chain: Vec<Vec<u8>>,
-    store: Option<Arc<X509Store>>,
+    store: Option<Arc<TrustStore>>,
     pending_cookie: Option<String>,
 }
 

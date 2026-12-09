@@ -6,10 +6,13 @@
 //! identify signers but are not added to that chain pool. Certificate time comes from the TLS provider's
 //! independent FILETIME-derived clock, not the calendar clock used for renewal and offline grace.
 
+use backend::tls::TrustStore;
+#[cfg(not(target_arch = "wasm32"))]
 use openssl::cms::CmsContentInfo;
+#[cfg(not(target_arch = "wasm32"))]
 use openssl::stack::Stack;
+#[cfg(not(target_arch = "wasm32"))]
 use openssl::x509::X509;
-use openssl::x509::store::X509StoreRef;
 
 /// Unix time (UTC seconds) the validity dates are compared with.
 pub type UnixSeconds = u64;
@@ -21,10 +24,11 @@ pub const CONTENT_CAP: usize = 256;
 ///
 /// `store` must be the connected session's store, never a store implicitly trusting its peer leaf. All signer
 /// signatures must verify; trust requires only one signer chain. Trailing input bytes are deliberately ignored.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn verify_auth_data(
     encoded: &[u8],
     peer_chain: &[Vec<u8>],
-    store: &X509StoreRef,
+    store: &TrustStore,
     now: UnixSeconds,
 ) -> Option<Vec<u8>> {
     if peer_chain.is_empty() {
@@ -43,9 +47,22 @@ pub fn verify_auth_data(
     (content.len() <= CONTENT_CAP).then(|| content.to_vec())
 }
 
+/// Without OpenSSL no CMS object verifies. No [`TrustStore`] exists on this target either, so no session offers
+/// evidence and Auth 2.0 answers are refused before this is reached.
+#[cfg(target_arch = "wasm32")]
+pub fn verify_auth_data(
+    _encoded: &[u8],
+    _peer_chain: &[Vec<u8>],
+    store: &TrustStore,
+    _now: UnixSeconds,
+) -> Option<Vec<u8>> {
+    match *store {}
+}
+
 // The binding's safe CMS_verify always allocates an output BIO, even when no output is requested, and lacks
 // CMS_get0_signers/CMS_get0_content. This narrow adapter preserves the original NULL output and ownership;
 // parsing, cryptographic algorithms and X.509 path validation remain entirely OpenSSL's implementation.
+#[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 mod native {
     use std::ptr;

@@ -801,7 +801,7 @@ impl Reporter {
         self.receiver = Some(receiver);
         let clock = Arc::new(AtomicI64::new(link.continuous_seconds.unwrap_or(-1)));
         self.report_clock = Some(Arc::clone(&clock));
-        std::thread::spawn(move || {
+        let _ = std::thread::Builder::new().spawn(move || {
             let mut report_link = report_link;
             let outcome = run_report(
                 &job,

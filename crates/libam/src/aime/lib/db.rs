@@ -98,7 +98,7 @@ where
     let (tx, rx) = mpsc::channel();
     let abort = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&abort);
-    std::thread::spawn(move || {
+    let _ = std::thread::Builder::new().spawn(move || {
         let _ = tx.send(job(flag));
     });
     Pending { rx, abort, done: None }

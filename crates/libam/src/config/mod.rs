@@ -33,8 +33,6 @@ mod reader;
 mod relation;
 
 use std::fmt;
-use std::sync::LazyLock;
-use std::time::Instant;
 
 pub use self::am_config::{
     AbaasLogConfig, AimeConfig, AimePayConfig, AimeUnit, AllnetAccountingConfig, AllnetAuthConfig, AllnetVersion,
@@ -148,8 +146,16 @@ pub struct Config {
 /// The name of the synthetic key the merge adds to every appended `input` / `output` device object. Only its
 /// uniqueness matters (the validators read back the same string); it is visible in the `-m` dump.
 fn tag_key() -> String {
-    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    let ticks = START.elapsed().as_nanos();
+    #[cfg(not(target_arch = "wasm32"))]
+    let ticks = {
+        static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+        START.elapsed().as_nanos()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let ticks = {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    };
     format!("__jvs_node_count.{ticks}")
 }
 

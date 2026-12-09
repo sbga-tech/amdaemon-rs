@@ -9,8 +9,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
-use backend::tls::{AllnetTls, TlsError, TlsOptions, TlsTrust};
-use openssl::x509::store::X509Store;
+use backend::tls::{AllnetTls, TlsError, TlsOptions, TlsTrust, TrustStore};
 
 /// Connect, send and receive timeout of both clients.
 pub const TIMEOUT: Duration = Duration::from_millis(60_000);
@@ -62,7 +61,7 @@ pub struct Exchange {
     response: Vec<u8>,
     framing: Option<Framing>,
     chain: Vec<Vec<u8>>,
-    store: Option<Arc<X509Store>>,
+    store: Option<Arc<TrustStore>>,
 }
 
 struct Worker {
@@ -79,7 +78,7 @@ struct Reply {
     result: Result<usize, TlsError>,
     bytes: [u8; 1024],
     chain: Vec<Vec<u8>>,
-    store: Option<Arc<X509Store>>,
+    store: Option<Arc<TrustStore>>,
 }
 
 fn transport(
@@ -202,7 +201,7 @@ impl Exchange {
     }
 
     /// Moves the connected session's peer chain and exact OpenSSL trust store to its CMS consumer.
-    pub fn take_certificate_evidence(&mut self) -> (Vec<Vec<u8>>, Option<Arc<X509Store>>) {
+    pub fn take_certificate_evidence(&mut self) -> (Vec<Vec<u8>>, Option<Arc<TrustStore>>) {
         (std::mem::take(&mut self.chain), self.store.take())
     }
 
