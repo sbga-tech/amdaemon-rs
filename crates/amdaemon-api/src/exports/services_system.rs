@@ -21,7 +21,7 @@ fn serial<R>(
 #[unsafe(no_mangle)]
 pub extern "C" fn Apm_exitGame(test: u8) -> bool {
     state::with(|api| {
-        let result = api.client.apm().exit_game(abi::flag(test));
+        let result = api.client.apm().try_exit_game(abi::flag(test));
         api.or_raise(result, false)
     })
 }
@@ -43,7 +43,7 @@ pub unsafe extern "C" fn Apm_startGame(appVersionValue: u32, gameId: *const u16,
             api.raise(Error::logic("APM game id is null"));
             return false;
         };
-        let result = api.client.apm().start_game(Version::from_raw(appVersionValue), id, abi::flag(withAime));
+        let result = api.client.apm().try_start_game(Version::from_raw(appVersionValue), id, abi::flag(withAime));
         api.or_raise(result, false)
     })
 }
@@ -69,7 +69,7 @@ pub unsafe extern "C" fn AppImage_findOptionInfo(optionName: *const u16) -> *mut
         let image = api.client.app_image();
         let index = name.and_then(|name| {
             (0..image.option_count())
-                .find(|&i| image.option_info(i).is_ok_and(|item| item.name().as_slice() == name.as_slice()))
+                .find(|&i| image.try_option_info(i).is_ok_and(|item| item.name().as_slice() == name.as_slice()))
         });
         index.map_or(std::ptr::null_mut(), |i| api.handles.get("OptionImageInfo", [i, 0, 0]))
     })
@@ -93,7 +93,7 @@ pub extern "C" fn AppImage_getOptionCount() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn AppImage_getOptionInfo(index: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.app_image().option_info(index as u32).map(|_| index as u32);
+        let result = api.client.app_image().try_option_info(index as u32).map(|_| index as u32);
         let index = api.or_raise(result, u32::MAX);
         api.handles.get("OptionImageInfo", [index, 0, 0])
     })
@@ -154,7 +154,9 @@ pub unsafe extern "C" fn OptionImageInfo_creationTime_get(info: *const c_void) -
     state::with(|api| {
         api.handles
             .decode(info, "OptionImageInfo")
-            .and_then(|[i, _, _]| api.client.app_image().option_info(i).ok().map(|item| item.creation_time().micros()))
+            .and_then(|[i, _, _]| {
+                api.client.app_image().try_option_info(i).ok().map(|item| item.creation_time().micros())
+            })
             .unwrap_or(0)
     })
 }
@@ -167,7 +169,7 @@ pub unsafe extern "C" fn OptionImageInfo_name_get(info: *const c_void) -> *const
     state::with(|api| {
         api.handles
             .decode(info, "OptionImageInfo")
-            .and_then(|[i, _, _]| api.client.app_image().option_info(i).ok().map(|item| item.name().as_ptr()))
+            .and_then(|[i, _, _]| api.client.app_image().try_option_info(i).ok().map(|item| item.name().as_ptr()))
             .unwrap_or(u16cstr!("").as_ptr())
     })
 }
@@ -180,7 +182,7 @@ pub unsafe extern "C" fn Resolution_height_get(resolution: *const c_void) -> i32
     state::with(|api| {
         api.handles
             .decode(resolution, "Resolution")
-            .and_then(|[i, _, _]| api.client.system().resolution(i).ok())
+            .and_then(|[i, _, _]| api.client.system().try_resolution(i).ok())
             .map_or(0, |r| r.height as i32)
     })
 }
@@ -193,7 +195,7 @@ pub unsafe extern "C" fn Resolution_width_get(resolution: *const c_void) -> i32 
     state::with(|api| {
         api.handles
             .decode(resolution, "Resolution")
-            .and_then(|[i, _, _]| api.client.system().resolution(i).ok())
+            .and_then(|[i, _, _]| api.client.system().try_resolution(i).ok())
             .map_or(0, |r| r.width as i32)
     })
 }
@@ -279,7 +281,7 @@ pub extern "C" fn System_getRegionCode() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn System_getResolution(monitorIndex: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.system().resolution(monitorIndex as u32).map(|_| monitorIndex as u32);
+        let result = api.client.system().try_resolution(monitorIndex as u32).map(|_| monitorIndex as u32);
         let index = api.or_raise(result, u32::MAX);
         api.handles.get("Resolution", [index, 0, 0])
     })
@@ -327,7 +329,7 @@ pub unsafe extern "C" fn abaas_Log_putErrorMessage(message: *const u16) -> bool 
             api.raise(Error::logic("ABaaS error message is null"));
             return false;
         };
-        let result = api.client.abaas_log().put_error_message(message);
+        let result = api.client.abaas_log().try_put_error_message(message);
         api.or_raise(result, false)
     })
 }

@@ -93,7 +93,12 @@ impl AimePay<'_> {
         received!(self.client.server(), aime_pay).deal_result().count()
     }
     /// Returning-exception fallback: zero result record.
-    pub fn deal_result(&self, index: u32) -> Result<AimePayDealResult<'_>, Error> {
+    pub fn deal_result(&self, index: u32) -> AimePayDealResult<'_> {
+        let index = crate::error::or(deal_result(self.client.server(), Some(index)).map(|_| index), u32::MAX);
+        AimePayDealResult { server: self.client.server(), index: Some(index) }
+    }
+
+    pub fn try_deal_result(&self, index: u32) -> Result<AimePayDealResult<'_>, Error> {
         deal_result(self.client.server(), Some(index))?;
         Ok(AimePayDealResult { server: self.client.server(), index: Some(index) })
     }
@@ -101,7 +106,12 @@ impl AimePay<'_> {
         received!(self.client.server(), aime_pay).deal_summary().count()
     }
     /// Returning-exception fallback: zero summary record.
-    pub fn deal_summary(&self, index: u32) -> Result<AimePayDealSummary<'_>, Error> {
+    pub fn deal_summary(&self, index: u32) -> AimePayDealSummary<'_> {
+        let index = crate::error::or(summary(self.client.server(), index).map(|_| index), u32::MAX);
+        AimePayDealSummary { server: self.client.server(), index }
+    }
+
+    pub fn try_deal_summary(&self, index: u32) -> Result<AimePayDealSummary<'_>, Error> {
         summary(self.client.server(), index)?;
         Ok(AimePayDealSummary { server: self.client.server(), index })
     }
@@ -179,39 +189,75 @@ impl AimePayDealResult<'_> {
         deal_result(self.server, self.index)
     }
     /// Returning-exception fallback: false on a history selection error.
-    pub fn valid(&self) -> Result<bool, Error> {
+    pub fn valid(&self) -> bool {
+        crate::error::or(self.try_valid(), false)
+    }
+
+    pub fn try_valid(&self) -> Result<bool, Error> {
         Ok(self.data()?.valid())
     }
     /// Returning-exception fallback: zero.
-    pub fn status(&self) -> Result<u32, Error> {
+    pub fn status(&self) -> u32 {
+        crate::error::or(self.try_status(), 0)
+    }
+
+    pub fn try_status(&self) -> Result<u32, Error> {
         Ok(self.data()?.status())
     }
     /// Returning-exception fallback: default DateTime; raw time bits are preserved.
-    pub fn time(&self) -> Result<DateTime, Error> {
+    pub fn time(&self) -> DateTime {
+        crate::error::or(self.try_time(), DateTime::default())
+    }
+
+    pub fn try_time(&self) -> Result<DateTime, Error> {
         Ok(DateTime::from_micros(self.data()?.time() as u64))
     }
     /// Returning-exception fallback: empty string.
-    pub fn error_code(&self) -> Result<&U16CStr, Error> {
+    pub fn error_code(&self) -> &U16CStr {
+        crate::error::or(self.try_error_code(), widestring::u16cstr!(""))
+    }
+
+    pub fn try_error_code(&self) -> Result<&U16CStr, Error> {
         Ok(self.data()?.error_code())
     }
     /// Returning-exception fallback: zero AccessCode.
-    pub fn access_code(&self) -> Result<AccessCode, Error> {
+    pub fn access_code(&self) -> AccessCode {
+        crate::error::or(self.try_access_code(), AccessCode([0; 10]))
+    }
+
+    pub fn try_access_code(&self) -> Result<AccessCode, Error> {
         Ok(AccessCode::from_bytes(*self.data()?.access_code()))
     }
     /// Returning-exception fallback: empty string.
-    pub fn item_id(&self) -> Result<&U16CStr, Error> {
+    pub fn item_id(&self) -> &U16CStr {
+        crate::error::or(self.try_item_id(), widestring::u16cstr!(""))
+    }
+
+    pub fn try_item_id(&self) -> Result<&U16CStr, Error> {
         Ok(self.data()?.item_id())
     }
     /// Returning-exception fallback: zero.
-    pub fn item_count(&self) -> Result<u32, Error> {
+    pub fn item_count(&self) -> u32 {
+        crate::error::or(self.try_item_count(), 0)
+    }
+
+    pub fn try_item_count(&self) -> Result<u32, Error> {
         Ok(self.data()?.item_count())
     }
     /// Returning-exception fallback: zero.
-    pub fn amount(&self) -> Result<i32, Error> {
+    pub fn amount(&self) -> i32 {
+        crate::error::or(self.try_amount(), 0)
+    }
+
+    pub fn try_amount(&self) -> Result<i32, Error> {
         Ok(self.data()?.amount())
     }
     /// Returning-exception fallback: zero.
-    pub fn receipt_id(&self) -> Result<u64, Error> {
+    pub fn receipt_id(&self) -> u64 {
+        crate::error::or(self.try_receipt_id(), 0)
+    }
+
+    pub fn try_receipt_id(&self) -> Result<u64, Error> {
         Ok(self.data()?.receipt_id())
     }
 }
@@ -230,13 +276,25 @@ pub struct AimePayDealSummary<'a> {
     index: u32,
 }
 impl AimePayDealSummary<'_> {
-    pub fn date(&self) -> Result<DateTime, Error> {
+    pub fn date(&self) -> DateTime {
+        crate::error::or(self.try_date(), DateTime::default())
+    }
+
+    pub fn try_date(&self) -> Result<DateTime, Error> {
         Ok(DateTime::from_micros(summary(self.server, self.index)?.date() as u64))
     }
-    pub fn amount(&self) -> Result<u32, Error> {
+    pub fn amount(&self) -> u32 {
+        crate::error::or(self.try_amount(), 0)
+    }
+
+    pub fn try_amount(&self) -> Result<u32, Error> {
         Ok(summary(self.server, self.index)?.amount())
     }
-    pub fn count(&self) -> Result<u32, Error> {
+    pub fn count(&self) -> u32 {
+        crate::error::or(self.try_count(), 0)
+    }
+
+    pub fn try_count(&self) -> Result<u32, Error> {
         Ok(summary(self.server, self.index)?.count())
     }
 }
@@ -286,7 +344,11 @@ impl AimePayOperation<'_> {
         self.is_busy() && self.data().cancellable()
     }
     /// Returning-exception fallback: false.
-    pub fn cancel(&mut self) -> Result<bool, Error> {
+    pub fn cancel(&mut self) -> bool {
+        crate::error::or(self.try_cancel(), false)
+    }
+
+    pub fn try_cancel(&mut self) -> Result<bool, Error> {
         if !self.available() || !self.is_cancellable() {
             return Ok(false);
         }
@@ -301,7 +363,11 @@ impl AimePayOperation<'_> {
     /// WithParam accepts exactly four decimal digits, without exceptions for invalid parameters.
     /// Accept uses an empty string for None and truncates other parameters to four units.
     /// Returning-exception fallback for blocking readiness failure: false.
-    pub fn accept_confirm(&mut self, param: Option<&U16Str>) -> Result<bool, Error> {
+    pub fn accept_confirm(&mut self, param: Option<&U16Str>) -> bool {
+        crate::error::or(self.try_accept_confirm(param), false)
+    }
+
+    pub fn try_accept_confirm(&mut self, param: Option<&U16Str>) -> Result<bool, Error> {
         let param = param.map(until_nul);
         if !self.available() {
             return Ok(false);
@@ -343,22 +409,38 @@ impl AimePayOperation<'_> {
         request(self.client, task, Info::default())
     }
     /// Returning-exception fallback: false.
-    pub fn check_display(&mut self) -> Result<bool, Error> {
+    pub fn check_display(&mut self) -> bool {
+        crate::error::or(self.try_check_display(), false)
+    }
+
+    pub fn try_check_display(&mut self) -> Result<bool, Error> {
         self.idle_request(AimePayTask::DisplayCheck)
     }
     /// No requirement that activation is currently absent. Returning-exception fallback: false.
-    pub fn activate(&mut self) -> Result<bool, Error> {
+    pub fn activate(&mut self) -> bool {
+        crate::error::or(self.try_activate(), false)
+    }
+
+    pub fn try_activate(&mut self) -> Result<bool, Error> {
         self.idle_request(AimePayTask::Activate)
     }
     /// Returning-exception fallback: false.
-    pub fn deactivate(&mut self) -> Result<bool, Error> {
+    pub fn deactivate(&mut self) -> bool {
+        crate::error::or(self.try_deactivate(), false)
+    }
+
+    pub fn try_deactivate(&mut self) -> Result<bool, Error> {
         if !received!(self.client.server(), aime_pay).activated_location().valid() {
             return Ok(false);
         }
         self.idle_request(AimePayTask::Deactivate)
     }
     /// Does not check test mode or e-money conflict. Returning-exception fallback: false.
-    pub fn request_user_setting(&mut self, aime: AimeId) -> Result<bool, Error> {
+    pub fn request_user_setting(&mut self, aime: AimeId) -> bool {
+        crate::error::or(self.try_request_user_setting(aime), false)
+    }
+
+    pub fn try_request_user_setting(&mut self, aime: AimeId) -> Result<bool, Error> {
         validate_aime(aime)?;
         if !self.available() || !self.is_deal_available() || self.is_busy() {
             return Ok(false);
@@ -368,7 +450,11 @@ impl AimePayOperation<'_> {
         request(self.client, AimePayTask::UserSetting, info)
     }
     /// Returning-exception fallback: false.
-    pub fn pay_to_coin(&mut self, player: u32, aime: AimeId, access: AccessCode, coin: u32) -> Result<bool, Error> {
+    pub fn pay_to_coin(&mut self, player: u32, aime: AimeId, access: AccessCode, coin: u32) -> bool {
+        crate::error::or(self.try_pay_to_coin(player, aime, access, coin), false)
+    }
+
+    pub fn try_pay_to_coin(&mut self, player: u32, aime: AimeId, access: AccessCode, coin: u32) -> Result<bool, Error> {
         validate_coin(self.client, player, coin)?;
         validate_aime(aime)?;
         validate_access(access)?;
@@ -388,12 +474,27 @@ impl AimePayOperation<'_> {
         request(self.client, AimePayTask::CoinPay, info)
     }
     /// Only validates arguments and calls the credit predicate. Returning-exception fallback: false.
-    pub fn can_add_coin(&self, player: u32, coin: u32) -> Result<bool, Error> {
+    pub fn can_add_coin(&self, player: u32, coin: u32) -> bool {
+        crate::error::or(self.try_can_add_coin(player, coin), false)
+    }
+
+    pub fn try_can_add_coin(&self, player: u32, coin: u32) -> Result<bool, Error> {
         validate_coin(self.client, player, coin)?;
         Ok(CreditCtrl::can_add_coin(self.client.server(), self.client.player_count(), player, coin))
     }
     /// The signed option number is passed unchanged, without validation. Returning-exception fallback: false.
     pub fn pay_amount(
+        &mut self,
+        aime: AimeId,
+        access: AccessCode,
+        item: &U16Str,
+        count: u32,
+        option_number: i64,
+    ) -> bool {
+        crate::error::or(self.try_pay_amount(aime, access, item, count, option_number), false)
+    }
+
+    pub fn try_pay_amount(
         &mut self,
         aime: AimeId,
         access: AccessCode,

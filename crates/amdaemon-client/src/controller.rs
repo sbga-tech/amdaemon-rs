@@ -11,8 +11,6 @@
 
 use amdaemon_proto::schema::image::{ClientImage, ServerIoMirror, ServerMirror};
 
-use crate::error::Error;
-
 /// The roots a controller stage works on.
 #[derive(Debug)]
 pub(crate) struct Io<'a> {
@@ -22,8 +20,6 @@ pub(crate) struct Io<'a> {
     pub client: &'a mut ClientImage,
     /// Last accepted ServerIO body.
     pub server_io: &'a ServerIoMirror,
-    /// Errors raised while the library runs on its own, drained by `Client::take_errors`.
-    pub errors: &'a mut Vec<Error>,
     /// Set by the JVS and USBIO controllers when their device set changed (the Manager callback `0x563C90`): the
     /// pump resets and re-activates Input and Output right after the signalling controller's stage.
     pub devices_changed: &'a mut bool,

@@ -1,10 +1,14 @@
 //! Errors of the library (`amdaemon::Exception`, `spec/client/core.md` §7).
 //!
 //! The original raises one exception type with a category for every failure, from an invalid argument to a
-//! daemon of another protocol version. Here an operation that fails returns `Err(Error)`; a failure found while
-//! the library runs on its own (inside [`Client::execute`](crate::Client::execute)) is queued and drained with
-//! [`Client::take_errors`](crate::Client::take_errors). The category is kept because it is behaviour: a `Fatal`
-//! error means the library cannot continue (the original breaks into the debugger and terminates).
+//! daemon of another protocol version, through one function (`0x567830`). Here every failure goes through
+//! [`raise`] too: the hook registered with [`Client::set_exception_hook`](crate::Client::set_exception_hook) runs
+//! with the [`Error`], then the facade that found the failure returns its own fallback value. A `Fatal` or
+//! `Unknown` error means the library cannot continue (the original breaks into the debugger and terminates), so it
+//! panics after the hook returns. Without a hook the original throws, so every category panics.
+
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use std::borrow::Cow;
 use std::fmt;
@@ -88,6 +92,37 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// The callback of [`Client::set_exception_hook`](crate::Client::set_exception_hook).
+pub type ExceptionHook = Rc<dyn Fn(&Error)>;
+
+thread_local! {
+    static HOOK: RefCell<Option<ExceptionHook>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn set_hook(hook: Option<ExceptionHook>) {
+    HOOK.with_borrow_mut(|slot| *slot = hook);
+}
+
+/// `0x567830`: the hook sees `error`; a returning hook lets the caller continue with its fallback, except for a
+/// `Fatal` or `Unknown` error, which ends the process. With no hook the original throws; every category panics.
+pub(crate) fn raise(error: Error) {
+    let Some(hook) = HOOK.with_borrow(Clone::clone) else {
+        panic!("amdaemon exception: {error}");
+    };
+    hook(&error);
+    if matches!(error.category(), Category::Fatal | Category::Unknown) {
+        panic!("amdaemon exception: {error}");
+    }
+}
+
+/// `result`'s value, or the [`raise`]d error's `fallback`.
+pub(crate) fn or<T>(result: Result<T, Error>, fallback: T) -> T {
+    result.unwrap_or_else(|error| {
+        raise(error);
+        fallback
+    })
+}
 
 /// The error every request needs when the daemon has not become ready (`RequestableCtrlBase.h:136`).
 #[track_caller]

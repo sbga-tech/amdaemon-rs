@@ -95,7 +95,11 @@ impl Log<'_> {
     /// Submit a nonempty message, truncating to 1024 UTF-16 units, and wait for the daemon response.
     /// Target thunk `0x443A6D` resolves to blocking wrapper `0x5AE420`.
     /// Empty/not-ready returning-hook fallback: false.
-    pub fn put_error_message(&mut self, message: &U16Str) -> Result<bool, Error> {
+    pub fn put_error_message(&mut self, message: &U16Str) -> bool {
+        crate::error::or(self.try_put_error_message(message), false)
+    }
+
+    pub fn try_put_error_message(&mut self, message: &U16Str) -> Result<bool, Error> {
         let message = until_nul(message);
         if message.is_empty() {
             return Err(Error::logic("ABaaS error message is empty"));

@@ -25,12 +25,12 @@ export!(AimePay_getOperation() -> *mut c_void, |api| api.handles.get("AimePayOpe
 export!(AimePay_getDealResultCount() -> i32, |api| api.client.aime_pay().deal_result_count() as i32);
 export!(AimePay_getDealSummaryCount() -> i32, |api| api.client.aime_pay().deal_summary_count() as i32);
 export!(AimePay_getDealResult(index: i32) -> *mut c_void, |api| {
-    let result = api.client.aime_pay().deal_result(index as u32).map(|_| index as u32);
+    let result = api.client.aime_pay().try_deal_result(index as u32).map(|_| index as u32);
     let index = api.or_raise(result, 5);
     api.handles.get("AimePayDealResult", [index, 0, 0])
 });
 export!(AimePay_getDealSummary(index: i32) -> *mut c_void, |api| {
-    let result = api.client.aime_pay().deal_summary(index as u32).map(|_| index as u32);
+    let result = api.client.aime_pay().try_deal_summary(index as u32).map(|_| index as u32);
     let index = api.or_raise(result, 7);
     api.handles.get("AimePayDealSummary", [index, 0, 0])
 });
@@ -43,41 +43,86 @@ export!(AimePayLocationInfo_valid(info: *const c_void) -> bool, |api| {
 export!(AimePayLocationInfo_getName(info: *const c_void) -> *const u16, |api| {
     let activated = index(api, info, "AimePayLocationInfo") == 1;
     let aime = api.client.aime_pay();
-    if activated { aime.activated_location_info().name().as_ptr() } else { aime.current_location_info().name().as_ptr() }
+    if activated {
+        aime.activated_location_info().name().as_ptr()
+    } else {
+        aime.current_location_info().name().as_ptr()
+    }
 });
 export!(AimePayLocationInfo_getCompanyName(info: *const c_void) -> *const u16, |api| {
     let activated = index(api, info, "AimePayLocationInfo") == 1;
     let aime = api.client.aime_pay();
-    if activated { aime.activated_location_info().company_name().as_ptr() } else { aime.current_location_info().company_name().as_ptr() }
+    if activated {
+        aime.activated_location_info().company_name().as_ptr()
+    } else {
+        aime.current_location_info().company_name().as_ptr()
+    }
 });
 
-export!(AimePayOperation_isDealAvailable(_operation: *const c_void) -> bool, |api| api.client.aime_pay().operation().is_deal_available());
-export!(AimePayOperation_canOperateDeal(_operation: *const c_void) -> bool, |api| api.client.aime_pay().operation().can_operate_deal());
+export!(AimePayOperation_isDealAvailable(_operation: *const c_void) -> bool, |api| api
+    .client
+    .aime_pay()
+    .operation()
+    .is_deal_available());
+export!(AimePayOperation_canOperateDeal(_operation: *const c_void) -> bool, |api| api
+    .client
+    .aime_pay()
+    .operation()
+    .can_operate_deal());
 export!(AimePayOperation_isBusy(_operation: *const c_void) -> bool, |api| api.client.aime_pay().operation().is_busy());
-export!(AimePayOperation_isCancellable(_operation: *const c_void) -> bool, |api| api.client.aime_pay().operation().is_cancellable());
-export!(AimePayOperation_hasConfirm(_operation: *const c_void) -> bool, |api| api.client.aime_pay().operation().has_confirm());
-export!(AimePayOperation_getConfirm(_operation: *const c_void) -> i32, |api| api.client.aime_pay().operation().confirm() as i32);
-export!(AimePayOperation_isErrorOccurred(_operation: *const c_void) -> bool, |api| api.client.aime_pay().operation().is_error_occurred());
-export!(AimePayOperation_hasDealResult(_operation: *const c_void) -> bool, |api| api.client.aime_pay().operation().has_deal_result());
-export!(AimePayOperation_getUserSetting(_operation: *const c_void) -> *mut c_void, |api| api.handles.get("AimePayUserSetting", [0; 3]));
-export!(AimePayOperation_getDealResult(_operation: *const c_void) -> *mut c_void, |api| api.handles.get("AimePayDealResult", [u32::MAX, 0, 0]));
+export!(AimePayOperation_isCancellable(_operation: *const c_void) -> bool, |api| api
+    .client
+    .aime_pay()
+    .operation()
+    .is_cancellable());
+export!(AimePayOperation_hasConfirm(_operation: *const c_void) -> bool, |api| api
+    .client
+    .aime_pay()
+    .operation()
+    .has_confirm());
+export!(
+    AimePayOperation_getConfirm(_operation: *const c_void) -> i32,
+    |api| api.client.aime_pay().operation().confirm() as i32
+);
+export!(AimePayOperation_isErrorOccurred(_operation: *const c_void) -> bool, |api| api
+    .client
+    .aime_pay()
+    .operation()
+    .is_error_occurred());
+export!(AimePayOperation_hasDealResult(_operation: *const c_void) -> bool, |api| api
+    .client
+    .aime_pay()
+    .operation()
+    .has_deal_result());
+export!(AimePayOperation_getUserSetting(_operation: *const c_void) -> *mut c_void, |api| api
+    .handles
+    .get("AimePayUserSetting", [0; 3]));
+export!(AimePayOperation_getDealResult(_operation: *const c_void) -> *mut c_void, |api| api
+    .handles
+    .get("AimePayDealResult", [u32::MAX, 0, 0]));
 export!(AimePayOperation_cancel(_operation: *const c_void) -> bool, |api| {
-    let result = api.client.aime_pay().operation().cancel(); api.or_raise(result, false)
+    let result = api.client.aime_pay().operation().try_cancel();
+    api.or_raise(result, false)
 });
 export!(AimePayOperation_checkDisplay(_operation: *const c_void) -> bool, |api| {
-    let result = api.client.aime_pay().operation().check_display(); api.or_raise(result, false)
+    let result = api.client.aime_pay().operation().try_check_display();
+    api.or_raise(result, false)
 });
 export!(AimePayOperation_activate(_operation: *const c_void) -> bool, |api| {
-    let result = api.client.aime_pay().operation().activate(); api.or_raise(result, false)
+    let result = api.client.aime_pay().operation().try_activate();
+    api.or_raise(result, false)
 });
 export!(AimePayOperation_deactivate(_operation: *const c_void) -> bool, |api| {
-    let result = api.client.aime_pay().operation().deactivate(); api.or_raise(result, false)
+    let result = api.client.aime_pay().operation().try_deactivate();
+    api.or_raise(result, false)
 });
 export!(AimePayOperation_requestUserSetting(_operation: *const c_void, aime_id: u32) -> bool, |api| {
-    let result = api.client.aime_pay().operation().request_user_setting(AimeId(aime_id)); api.or_raise(result, false)
+    let result = api.client.aime_pay().operation().try_request_user_setting(AimeId(aime_id));
+    api.or_raise(result, false)
 });
 export!(AimePayOperation_canAddCoin(_operation: *const c_void, player_index: i32, coin: u32) -> bool, |api| {
-    let result = api.client.aime_pay().operation().can_add_coin(player_index as u32, coin); api.or_raise(result, false)
+    let result = api.client.aime_pay().operation().try_can_add_coin(player_index as u32, coin);
+    api.or_raise(result, false)
 });
 
 /// # Safety
@@ -87,7 +132,7 @@ pub unsafe extern "C" fn AimePayOperation_acceptConfirm(_operation: *const c_voi
     // SAFETY: the caller supplies the optional terminated UTF-16 string.
     let param = unsafe { abi::text(param) };
     state::with(|api| {
-        let result = api.client.aime_pay().operation().accept_confirm(param);
+        let result = api.client.aime_pay().operation().try_accept_confirm(param);
         api.or_raise(result, false)
     })
 }
@@ -119,7 +164,8 @@ pub unsafe extern "C" fn AimePayOperation_payToCoin(
     let bytes = unsafe { abi::bytes(access_code_bytes, access_code_size) };
     state::with(|api| {
         let access = access_code(api, bytes);
-        let result = api.client.aime_pay().operation().pay_to_coin(player_index as u32, AimeId(aime_id), access, coin);
+        let result =
+            api.client.aime_pay().operation().try_pay_to_coin(player_index as u32, AimeId(aime_id), access, coin);
         api.or_raise(result, false)
     })
 }
@@ -146,15 +192,37 @@ pub unsafe extern "C" fn AimePayOperation_payAmount(
             api.raise(Error::logic("the item id is null"));
             return false;
         };
-        let result = api.client.aime_pay().operation().pay_amount(AimeId(aime_id), access, item, count, option_number);
+        let result =
+            api.client.aime_pay().operation().try_pay_amount(AimeId(aime_id), access, item, count, option_number);
         api.or_raise(result, false)
     })
 }
 
-export!(AimePayUserSetting_valid(_setting: *const c_void) -> bool, |api| api.client.aime_pay().operation().user_setting().valid());
-export!(AimePayUserSetting_getAimeId(_setting: *const c_void) -> u32, |api| api.client.aime_pay().operation().user_setting().aime_id().raw());
-export!(AimePayUserSetting_isCreditCardAvailable(_setting: *const c_void) -> bool, |api| api.client.aime_pay().operation().user_setting().is_credit_card_available());
-export!(AimePayUserSetting_canSkipAimeHold(_setting: *const c_void) -> bool, |api| api.client.aime_pay().operation().user_setting().can_skip_aime_hold());
+export!(AimePayUserSetting_valid(_setting: *const c_void) -> bool, |api| api
+    .client
+    .aime_pay()
+    .operation()
+    .user_setting()
+    .valid());
+export!(AimePayUserSetting_getAimeId(_setting: *const c_void) -> u32, |api| api
+    .client
+    .aime_pay()
+    .operation()
+    .user_setting()
+    .aime_id()
+    .raw());
+export!(AimePayUserSetting_isCreditCardAvailable(_setting: *const c_void) -> bool, |api| api
+    .client
+    .aime_pay()
+    .operation()
+    .user_setting()
+    .is_credit_card_available());
+export!(AimePayUserSetting_canSkipAimeHold(_setting: *const c_void) -> bool, |api| api
+    .client
+    .aime_pay()
+    .operation()
+    .user_setting()
+    .can_skip_aime_hold());
 
 fn result<T>(
     client: &mut Client,
@@ -166,7 +234,7 @@ fn result<T>(
         let operation = aime.operation();
         read(&operation.deal_result())
     } else {
-        read(&aime.deal_result(index)?)
+        read(&aime.try_deal_result(index)?)
     }
 }
 fn result_field<T>(
@@ -180,21 +248,42 @@ fn result_field<T>(
     api.or_raise(result, fallback)
 }
 
-export!(AimePayDealResult_valid(result: *const c_void) -> bool, |api| result_field(api, result, false, |result| result.valid()));
-export!(AimePayDealResult_getStatus(result: *const c_void) -> i32, |api| result_field(api, result, 0, |result| result.status().map(|value| value as i32)));
-export!(AimePayDealResult_getTime(result: *const c_void) -> u64, |api| result_field(api, result, 0, |result| result.time().map(|time| time.micros())));
-export!(AimePayDealResult_getErrorCode(result: *const c_void) -> *const u16, |api| result_field(api, result, u16cstr!("").as_ptr(), |result| result.error_code().map(|text| text.as_ptr())));
-export!(AimePayDealResult_getItemId(result: *const c_void) -> *const u16, |api| result_field(api, result, u16cstr!("").as_ptr(), |result| result.item_id().map(|text| text.as_ptr())));
-export!(AimePayDealResult_getItemCount(result: *const c_void) -> u32, |api| result_field(api, result, 0, |result| result.item_count()));
-export!(AimePayDealResult_getAmount(result: *const c_void) -> i32, |api| result_field(api, result, 0, |result| result.amount()));
-export!(AimePayDealResult_getReceiptId(result: *const c_void) -> u64, |api| result_field(api, result, 0, |result| result.receipt_id()));
+export!(AimePayDealResult_valid(result: *const c_void) -> bool, |api| result_field(api, result, false, |result| {
+    result.try_valid()
+}));
+export!(AimePayDealResult_getStatus(result: *const c_void) -> i32, |api| result_field(api, result, 0, |result| result
+    .try_status()
+    .map(|value| value as i32)));
+export!(AimePayDealResult_getTime(result: *const c_void) -> u64, |api| result_field(api, result, 0, |result| result
+    .try_time()
+    .map(|time| time.micros())));
+export!(AimePayDealResult_getErrorCode(result: *const c_void) -> *const u16, |api| result_field(
+    api,
+    result,
+    u16cstr!("").as_ptr(),
+    |result| result.try_error_code().map(|text| text.as_ptr())
+));
+export!(AimePayDealResult_getItemId(result: *const c_void) -> *const u16, |api| result_field(
+    api,
+    result,
+    u16cstr!("").as_ptr(),
+    |result| result.try_item_id().map(|text| text.as_ptr())
+));
+export!(AimePayDealResult_getItemCount(result: *const c_void) -> u32, |api| result_field(api, result, 0, |result| {
+    result.try_item_count()
+}));
+export!(AimePayDealResult_getAmount(result: *const c_void) -> i32, |api| result_field(api, result, 0, |result| result
+    .try_amount()));
+export!(AimePayDealResult_getReceiptId(result: *const c_void) -> u64, |api| result_field(api, result, 0, |result| {
+    result.try_receipt_id()
+}));
 
 /// # Safety
 /// `dest` is null or exclusively writable for `dest_size` bytes. A successful copy writes exactly ten bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn AimePayDealResult_getAccessCode(result: *const c_void, dest: *mut u8, dest_size: i32) {
     state::with(|api| {
-        let access = result_field(api, result, AccessCode::default(), |result| result.access_code());
+        let access = result_field(api, result, AccessCode::default(), |result| result.try_access_code());
         if dest_size < 0 {
             api.raise(Error::logic("the destination size is less than zero"));
             return;
@@ -214,16 +303,17 @@ pub unsafe extern "C" fn AimePayDealResult_getAccessCode(result: *const c_void, 
 
 export!(AimePayDealSummary_getDate(summary: *const c_void) -> u64, |api| {
     let index = index(api, summary, "AimePayDealSummary");
-    let result = api.client.aime_pay().deal_summary(index).and_then(|summary| summary.date()).map(|date| date.micros());
+    let result =
+        api.client.aime_pay().try_deal_summary(index).and_then(|summary| summary.try_date()).map(|date| date.micros());
     api.or_raise(result, 0)
 });
 export!(AimePayDealSummary_getAmount(summary: *const c_void) -> u32, |api| {
     let index = index(api, summary, "AimePayDealSummary");
-    let result = api.client.aime_pay().deal_summary(index).and_then(|summary| summary.amount());
+    let result = api.client.aime_pay().try_deal_summary(index).and_then(|summary| summary.try_amount());
     api.or_raise(result, 0)
 });
 export!(AimePayDealSummary_getCount(summary: *const c_void) -> u32, |api| {
     let index = index(api, summary, "AimePayDealSummary");
-    let result = api.client.aime_pay().deal_summary(index).and_then(|summary| summary.count());
+    let result = api.client.aime_pay().try_deal_summary(index).and_then(|summary| summary.try_count());
     api.or_raise(result, 0)
 });

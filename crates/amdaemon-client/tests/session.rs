@@ -77,5 +77,4 @@ fn a_client_becomes_ready_gets_answers_and_follows_a_daemon_restart() {
     run_until(&mut daemon, &mut client, "the restart reset", |client| !client.is_ready());
     run_until(&mut daemon, &mut client, "readiness after the restart", Client::is_ready);
     assert!(!client.preload_data_section().is_valid(), "the preload latch survives a daemon restart");
-    assert!(client.take_errors().is_empty());
 }

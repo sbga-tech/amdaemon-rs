@@ -200,7 +200,11 @@ impl EMoney<'_> {
         self.client.controllers.emoney.sound_hook = None;
     }
     /// Returning-exception fallback: false.
-    pub fn is_brand_available(&self, id: u32, balance: bool) -> Result<bool, Error> {
+    pub fn is_brand_available(&self, id: u32, balance: bool) -> bool {
+        crate::error::or(self.try_is_brand_available(id, balance), false)
+    }
+
+    pub fn try_is_brand_available(&self, id: u32, balance: bool) -> Result<bool, Error> {
         let id = validate_brand(id)?;
         Ok(self.client.controllers.emoney.brands(balance).contains(&id))
     }
@@ -208,7 +212,11 @@ impl EMoney<'_> {
         self.client.controllers.emoney.brands(balance).len() as u32
     }
     /// Returning-exception fallback: invalid-brand facade.
-    pub fn available_brand(&self, index: u32, balance: bool) -> Result<EMoneyBrand<'_>, Error> {
+    pub fn available_brand(&self, index: u32, balance: bool) -> EMoneyBrand<'_> {
+        crate::error::or(self.try_available_brand(index, balance), self.invalid_brand())
+    }
+
+    pub fn try_available_brand(&self, index: u32, balance: bool) -> Result<EMoneyBrand<'_>, Error> {
         let ids = self.client.controllers.emoney.brands(balance);
         if index as usize >= ids.len() {
             return Err(Error::logic("the brand index is out of range"));
@@ -216,7 +224,15 @@ impl EMoney<'_> {
         Ok(EMoneyBrand { server: self.client.server(), selector: BrandSelector::List(index), ids })
     }
     /// Returning-exception fallback: invalid-brand facade.
-    pub fn brand(&self, id: u32) -> Result<EMoneyBrand<'_>, Error> {
+    pub fn brand(&self, id: u32) -> EMoneyBrand<'_> {
+        crate::error::or(self.try_brand(id), self.invalid_brand())
+    }
+
+    fn invalid_brand(&self) -> EMoneyBrand<'_> {
+        EMoneyBrand { server: self.client.server(), selector: BrandSelector::List(u32::MAX), ids: &[] }
+    }
+
+    pub fn try_brand(&self, id: u32) -> Result<EMoneyBrand<'_>, Error> {
         let id = validate_brand(id)?;
         Ok(EMoneyBrand { server: self.client.server(), selector: BrandSelector::Explicit(id), ids: &[] })
     }
@@ -227,7 +243,11 @@ impl EMoney<'_> {
         received!(self.client.server(), emoney).deal_result().count()
     }
     /// Returning-exception fallback: history selector 20 backed by a zero result.
-    pub fn deal_result(&self, index: u32) -> Result<EMoneyResult<'_>, Error> {
+    pub fn deal_result(&self, index: u32) -> EMoneyResult<'_> {
+        crate::error::or(self.try_deal_result(index), EMoneyResult { server: self.client.server(), index: Some(20) })
+    }
+
+    pub fn try_deal_result(&self, index: u32) -> Result<EMoneyResult<'_>, Error> {
         if index >= self.deal_result_count() || index >= 20 {
             return Err(Error::logic("the result index is out of range"));
         }
@@ -241,7 +261,11 @@ impl EMoney<'_> {
         0
     }
     /// Always deprecated (Operation error), for every index. Returning-exception fallback: inert report.
-    pub fn report(&self, _index: u32) -> Result<EMoneyReport, Error> {
+    pub fn report(&self, _index: u32) -> EMoneyReport {
+        crate::error::or(self.try_report(_index), EMoneyReport)
+    }
+
+    pub fn try_report(&self, _index: u32) -> Result<EMoneyReport, Error> {
         Err(Error::operation("e-money reporting is deprecated"))
     }
 }
@@ -270,7 +294,11 @@ pub struct EMoneyBrand<'a> {
 }
 impl EMoneyBrand<'_> {
     /// Resolves the live id. Returning-exception fallback: -1.
-    pub fn id(&self) -> Result<EMoneyBrandId, Error> {
+    pub fn id(&self) -> Option<EMoneyBrandId> {
+        crate::error::or(self.try_id().map(Some), None)
+    }
+
+    pub fn try_id(&self) -> Result<EMoneyBrandId, Error> {
         match self.selector {
             BrandSelector::List(index) => {
                 self.ids.get(index as usize).copied().ok_or_else(|| Error::logic("the brand index is out of range"))
@@ -280,18 +308,30 @@ impl EMoneyBrand<'_> {
         }
     }
     fn data(&self) -> Result<wire::ServerBrandRef<'_>, Error> {
-        Ok(received!(self.server, emoney).brands().get(self.id()? as usize).expect("a validated brand slot"))
+        Ok(received!(self.server, emoney).brands().get(self.try_id()? as usize).expect("a validated brand slot"))
     }
     /// Returning-exception fallback: empty string.
-    pub fn name(&self) -> Result<&U16CStr, Error> {
+    pub fn name(&self) -> &U16CStr {
+        crate::error::or(self.try_name(), widestring::u16cstr!(""))
+    }
+
+    pub fn try_name(&self) -> Result<&U16CStr, Error> {
         Ok(self.data()?.name())
     }
     /// Returning-exception fallback: empty string.
-    pub fn icon_file_path(&self) -> Result<&U16CStr, Error> {
+    pub fn icon_file_path(&self) -> &U16CStr {
+        crate::error::or(self.try_icon_file_path(), widestring::u16cstr!(""))
+    }
+
+    pub fn try_icon_file_path(&self) -> Result<&U16CStr, Error> {
         Ok(self.data()?.icon_file_path())
     }
     /// Returning-exception fallback: false.
-    pub fn has_balance(&self) -> Result<bool, Error> {
+    pub fn has_balance(&self) -> bool {
+        crate::error::or(self.try_has_balance(), false)
+    }
+
+    pub fn try_has_balance(&self) -> Result<bool, Error> {
         Ok(self.data()?.balance() != 0)
     }
 }
@@ -333,7 +373,11 @@ impl EMoneyOperation<'_> {
         EMoneyResult { server: self.client.server(), index: None }
     }
     /// Returning-exception fallback: false.
-    pub fn cancel(&mut self) -> Result<bool, Error> {
+    pub fn cancel(&mut self) -> bool {
+        crate::error::or(self.try_cancel(), false)
+    }
+
+    pub fn try_cancel(&mut self) -> Result<bool, Error> {
         if !self.available() || !self.is_cancellable() {
             return Ok(false);
         }
@@ -346,19 +390,35 @@ impl EMoneyOperation<'_> {
         request(self.client, task, Info::default())
     }
     /// Returning-exception fallback: false.
-    pub fn check_display(&mut self) -> Result<bool, Error> {
+    pub fn check_display(&mut self) -> bool {
+        crate::error::or(self.try_check_display(), false)
+    }
+
+    pub fn try_check_display(&mut self) -> Result<bool, Error> {
         self.idle_request(EMoneyTask::DisplayCheck)
     }
     /// Returning-exception fallback: false.
-    pub fn auth_terminal(&mut self) -> Result<bool, Error> {
+    pub fn auth_terminal(&mut self) -> bool {
+        crate::error::or(self.try_auth_terminal(), false)
+    }
+
+    pub fn try_auth_terminal(&mut self) -> Result<bool, Error> {
         self.idle_request(EMoneyTask::TerminalAuth)
     }
     /// Returning-exception fallback: false.
-    pub fn remove_terminal(&mut self) -> Result<bool, Error> {
+    pub fn remove_terminal(&mut self) -> bool {
+        crate::error::or(self.try_remove_terminal(), false)
+    }
+
+    pub fn try_remove_terminal(&mut self) -> Result<bool, Error> {
         self.idle_request(EMoneyTask::TerminalRemove)
     }
     /// Returning-exception fallback: false.
-    pub fn request_balance(&mut self, id: u32) -> Result<bool, Error> {
+    pub fn request_balance(&mut self, id: u32) -> bool {
+        crate::error::or(self.try_request_balance(id), false)
+    }
+
+    pub fn try_request_balance(&mut self, id: u32) -> Result<bool, Error> {
         let id = validate_brand(id)?;
         if !self.available() || !self.can_operate_deal() || !self.client.controllers.emoney.balance.contains(&id) {
             return Ok(false);
@@ -369,6 +429,17 @@ impl EMoneyOperation<'_> {
     }
     /// Installs the completion hook only after a successful start. Returning-exception fallback: false.
     pub fn pay_amount(
+        &mut self,
+        id: u32,
+        item: &U16Str,
+        amount: i32,
+        count: u32,
+        hook: Option<EMoneyPayAmountHook>,
+    ) -> bool {
+        crate::error::or(self.try_pay_amount(id, item, amount, count, hook), false)
+    }
+
+    pub fn try_pay_amount(
         &mut self,
         id: u32,
         item: &U16Str,
@@ -400,7 +471,11 @@ impl EMoneyOperation<'_> {
         Ok(succeeded)
     }
     /// Returning-exception fallback: false.
-    pub fn pay_to_coin(&mut self, player: u32, id: u32, coin: u32) -> Result<bool, Error> {
+    pub fn pay_to_coin(&mut self, player: u32, id: u32, coin: u32) -> bool {
+        crate::error::or(self.try_pay_to_coin(player, id, coin), false)
+    }
+
+    pub fn try_pay_to_coin(&mut self, player: u32, id: u32, coin: u32) -> Result<bool, Error> {
         validate_coin(self.client, player, coin)?;
         let id = validate_brand(id)?;
         if !self.available()
@@ -419,7 +494,11 @@ impl EMoneyOperation<'_> {
         request(self.client, EMoneyTask::CoinPay, info)
     }
     /// Only argument validation and the credit predicate; not a payment-readiness check. Returning-exception fallback: false.
-    pub fn can_add_coin(&self, player: u32, coin: u32) -> Result<bool, Error> {
+    pub fn can_add_coin(&self, player: u32, coin: u32) -> bool {
+        crate::error::or(self.try_can_add_coin(player, coin), false)
+    }
+
+    pub fn try_can_add_coin(&self, player: u32, coin: u32) -> Result<bool, Error> {
         validate_coin(self.client, player, coin)?;
         Ok(CreditCtrl::can_add_coin(self.client.server(), self.client.player_count(), player, coin))
     }
@@ -451,38 +530,70 @@ impl EMoneyResult<'_> {
         result(self.server, self.index)
     }
     /// Returning-exception fallback: false (history selection errors).
-    pub fn valid(&self) -> Result<bool, Error> {
+    pub fn valid(&self) -> bool {
+        crate::error::or(self.try_valid(), false)
+    }
+
+    pub fn try_valid(&self) -> Result<bool, Error> {
         Ok(self.data()?.valid())
     }
     /// Returning-exception fallback: zero.
-    pub fn status(&self) -> Result<u32, Error> {
+    pub fn status(&self) -> u32 {
+        crate::error::or(self.try_status(), 0)
+    }
+
+    pub fn try_status(&self) -> Result<u32, Error> {
         Ok(self.data()?.status())
     }
     /// Returning-exception fallback: default DateTime.
-    pub fn time(&self) -> Result<DateTime, Error> {
+    pub fn time(&self) -> DateTime {
+        crate::error::or(self.try_time(), DateTime::default())
+    }
+
+    pub fn try_time(&self) -> Result<DateTime, Error> {
         Ok(DateTime::from_micros(self.data()?.time() as u64))
     }
     pub fn brand(&self) -> EMoneyBrand<'_> {
         EMoneyBrand { server: self.server, selector: BrandSelector::Result(self.index), ids: &[] }
     }
     /// Returning-exception fallback: empty string.
-    pub fn deal_number(&self) -> Result<&U16CStr, Error> {
+    pub fn deal_number(&self) -> &U16CStr {
+        crate::error::or(self.try_deal_number(), widestring::u16cstr!(""))
+    }
+
+    pub fn try_deal_number(&self) -> Result<&U16CStr, Error> {
         Ok(self.data()?.deal_number())
     }
     /// Returning-exception fallback: empty string.
-    pub fn card_number(&self) -> Result<&U16CStr, Error> {
+    pub fn card_number(&self) -> &U16CStr {
+        crate::error::or(self.try_card_number(), widestring::u16cstr!(""))
+    }
+
+    pub fn try_card_number(&self) -> Result<&U16CStr, Error> {
         Ok(self.data()?.card_number())
     }
     /// Returning-exception fallback: zero.
-    pub fn amount(&self) -> Result<i32, Error> {
+    pub fn amount(&self) -> i32 {
+        crate::error::or(self.try_amount(), 0)
+    }
+
+    pub fn try_amount(&self) -> Result<i32, Error> {
         Ok(self.data()?.amount())
     }
     /// Returning-exception fallback: zero.
-    pub fn balance_before(&self) -> Result<i32, Error> {
+    pub fn balance_before(&self) -> i32 {
+        crate::error::or(self.try_balance_before(), 0)
+    }
+
+    pub fn try_balance_before(&self) -> Result<i32, Error> {
         Ok(self.data()?.balance_before())
     }
     /// Returning-exception fallback: zero.
-    pub fn balance_after(&self) -> Result<i32, Error> {
+    pub fn balance_after(&self) -> i32 {
+        crate::error::or(self.try_balance_after(), 0)
+    }
+
+    pub fn try_balance_after(&self) -> Result<i32, Error> {
         Ok(self.data()?.balance_after())
     }
 }

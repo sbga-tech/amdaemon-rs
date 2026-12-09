@@ -62,7 +62,7 @@ pub extern "C" fn Backup_isSetupSucceeded() -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn Backup_getRecordStatus(record_index: i32) -> i32 {
     state::with(|api| {
-        let result = api.client.backup().record_status(record_index as usize).map(|status| status as i32);
+        let result = api.client.backup().try_record_status(record_index as usize).map(|status| status as i32);
         api.or_raise(result, -1)
     })
 }
@@ -70,7 +70,7 @@ pub extern "C" fn Backup_getRecordStatus(record_index: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn Backup_saveRecord(record_index: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.backup().save_record(record_index as usize);
+        let result = api.client.backup().try_save_record(record_index as usize);
         let request = api.or_raise(result, RequestState::empty());
         api.request_handle("BackupSaveRecord", [0; 3], request)
     })
@@ -79,7 +79,7 @@ pub extern "C" fn Backup_saveRecord(record_index: i32) -> *mut c_void {
 #[unsafe(no_mangle)]
 pub extern "C" fn Backup_saveAllRecords() -> *mut c_void {
     state::with(|api| {
-        let result = api.client.backup().save_all_records();
+        let result = api.client.backup().try_save_all_records();
         let request = api.or_raise(result, RequestState::empty());
         api.request_handle("BackupSaveAllRecords", [0; 3], request)
     })
@@ -88,7 +88,7 @@ pub extern "C" fn Backup_saveAllRecords() -> *mut c_void {
 #[unsafe(no_mangle)]
 pub extern "C" fn Backup_executeSave() -> bool {
     state::with(|api| {
-        let result = api.client.backup().execute_save();
+        let result = api.client.backup().try_execute_save();
         api.or_raise(result, false)
     })
 }
@@ -137,7 +137,7 @@ pub unsafe extern "C" fn Backup_setupRecords(records: *const u8, count: i32, gam
                 descriptors.push(BackupRecord { size: size as u32, device });
                 buffers.push((address, size));
             }
-            api.client.backup().setup_records(&descriptors, Box::new(Buffers(buffers)), game_id)
+            api.client.backup().try_setup_records(&descriptors, Box::new(Buffers(buffers)), game_id)
         })();
         let request = api.or_raise(result, RequestState::empty());
         api.request_handle("BackupSetupRecords", [0; 3], request)

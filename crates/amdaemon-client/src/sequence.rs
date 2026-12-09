@@ -49,7 +49,11 @@ impl PlayParamHolder {
     }
     /// Cost index 0..7 and multiplier 1..99. Original invalid-argument category is **Fatal**;
     /// the returning-hook fallback leaves the parameters unchanged.
-    pub fn set_game_cost(&mut self, index: u32, count: u32) -> Result<(), Error> {
+    pub fn set_game_cost(&mut self, index: u32, count: u32) -> () {
+        crate::error::or(self.try_set_game_cost(index, count), ())
+    }
+
+    pub fn try_set_game_cost(&mut self, index: u32, count: u32) -> Result<(), Error> {
         if index >= 8 || !(1..=99).contains(&count) {
             return Err(Error::fatal("invalid game cost index or count"));
         }
@@ -58,20 +62,32 @@ impl PlayParamHolder {
         Ok(())
     }
     /// Begin-accounting codes (kind <=654, status <=99). Returning-hook fallback: no mutation.
-    pub fn set_accounting_begin(&mut self, kind: u32, status: u32) -> Result<(), Error> {
+    pub fn set_accounting_begin(&mut self, kind: u32, status: u32) -> () {
+        crate::error::or(self.try_set_accounting_begin(kind, status), ())
+    }
+
+    pub fn try_set_accounting_begin(&mut self, kind: u32, status: u32) -> Result<(), Error> {
         validate_accounting(kind, status, 0)?;
         self.info.accounting_begin =
             PlayAccounting { valid: true, kind_code: kind, status_code: status, item_count: 0 };
         Ok(())
     }
     /// End-accounting codes and count (<=255). Returning-hook fallback: no mutation.
-    pub fn set_accounting_end(&mut self, kind: u32, status: u32, item_count: u32) -> Result<(), Error> {
+    pub fn set_accounting_end(&mut self, kind: u32, status: u32, item_count: u32) -> () {
+        crate::error::or(self.try_set_accounting_end(kind, status, item_count), ())
+    }
+
+    pub fn try_set_accounting_end(&mut self, kind: u32, status: u32, item_count: u32) -> Result<(), Error> {
         validate_accounting(kind, status, item_count)?;
         self.info.accounting_end = PlayAccounting { valid: true, kind_code: kind, status_code: status, item_count };
         Ok(())
     }
     /// Aime identity; zero and UINT32_MAX are invalid. Returning-hook fallback: no mutation.
-    pub fn set_aime_id(&mut self, id: u32) -> Result<(), Error> {
+    pub fn set_aime_id(&mut self, id: u32) -> () {
+        crate::error::or(self.try_set_aime_id(id), ())
+    }
+
+    pub fn try_set_aime_id(&mut self, id: u32) -> Result<(), Error> {
         if id == 0 || id == u32::MAX {
             return Err(Error::logic("invalid playing Aime id"));
         }
@@ -199,7 +215,11 @@ impl Sequence<'_> {
         SequenceBookkeeping { data: received!(self.client.server(), sequence).bookkeeping() }
     }
     /// Whether `player` is playing outside test mode. Invalid-index returning-hook fallback: false.
-    pub fn is_playing(&self, player: u32) -> Result<bool, Error> {
+    pub fn is_playing(&self, player: u32) -> bool {
+        crate::error::or(self.try_is_playing(player), false)
+    }
+
+    pub fn try_is_playing(&self, player: u32) -> Result<bool, Error> {
         self.check_player(player)?;
         let server = received!(self.client.server(), sequence);
         Ok(!server.test() && server.players().get(player as usize).is_some_and(|p| p.playing()))
@@ -210,14 +230,22 @@ impl Sequence<'_> {
         !server.test() && server.players().iter().take(self.player_count() as usize).any(|player| player.playing())
     }
     /// Playing with a nonzero accounting handle. Invalid-index returning-hook fallback: false.
-    pub fn is_accounting_playing(&self, player: u32) -> Result<bool, Error> {
+    pub fn is_accounting_playing(&self, player: u32) -> bool {
+        crate::error::or(self.try_is_accounting_playing(player), false)
+    }
+
+    pub fn try_is_accounting_playing(&self, player: u32) -> Result<bool, Error> {
         self.check_player(player)?;
         let server = received!(self.client.server(), sequence);
         Ok(!server.test()
             && server.players().get(player as usize).is_some_and(|p| p.playing() && p.accounting_handle() != 0))
     }
     /// Aime id of a playing player, otherwise UINT32_MAX. Invalid-index returning-hook fallback: UINT32_MAX.
-    pub fn playing_aime_id(&self, player: u32) -> Result<u32, Error> {
+    pub fn playing_aime_id(&self, player: u32) -> u32 {
+        crate::error::or(self.try_playing_aime_id(player), 0)
+    }
+
+    pub fn try_playing_aime_id(&self, player: u32) -> Result<u32, Error> {
         self.check_player(player)?;
         let server = received!(self.client.server(), sequence);
         Ok(server
@@ -232,7 +260,11 @@ impl Sequence<'_> {
     }
     /// Begin play and wait for the daemon; `error_id` follows the original output-reference contract even on
     /// rejection. Returning-hook fallback: false, error InvalidArgument or InvalidState as appropriate.
-    pub fn begin_play(
+    pub fn begin_play(&mut self, player: u32, param: &PlayParamHolder, error_id: &mut PlayErrorId) -> bool {
+        crate::error::or(self.try_begin_play(player, param, error_id), false)
+    }
+
+    pub fn try_begin_play(
         &mut self,
         player: u32,
         param: &PlayParamHolder,
@@ -241,7 +273,11 @@ impl Sequence<'_> {
         self.play(SequenceTask::PlayBegin, player, param, error_id)
     }
     /// Continue a playing player. Returning-hook fallback and output semantics match [`Self::begin_play`].
-    pub fn continue_play(
+    pub fn continue_play(&mut self, player: u32, param: &PlayParamHolder, error_id: &mut PlayErrorId) -> bool {
+        crate::error::or(self.try_continue_play(player, param, error_id), false)
+    }
+
+    pub fn try_continue_play(
         &mut self,
         player: u32,
         param: &PlayParamHolder,
@@ -250,7 +286,11 @@ impl Sequence<'_> {
         self.play(SequenceTask::PlayContinue, player, param, error_id)
     }
     /// End (or cancel) a playing player. Returning-hook fallback and output semantics match [`Self::begin_play`].
-    pub fn end_play(
+    pub fn end_play(&mut self, player: u32, param: &PlayParamHolder, error_id: &mut PlayErrorId) -> bool {
+        crate::error::or(self.try_end_play(player, param, error_id), false)
+    }
+
+    pub fn try_end_play(
         &mut self,
         player: u32,
         param: &PlayParamHolder,
@@ -259,14 +299,22 @@ impl Sequence<'_> {
         self.play(SequenceTask::PlayEnd, player, param, error_id)
     }
     /// Enter test mode, waiting for completion. Already-test returning-hook fallback: false.
-    pub fn begin_test(&mut self) -> Result<bool, Error> {
+    pub fn begin_test(&mut self) -> bool {
+        crate::error::or(self.try_begin_test(), false)
+    }
+
+    pub fn try_begin_test(&mut self) -> Result<bool, Error> {
         if self.is_test() {
             return Err(Error::logic("test mode has already begun"));
         }
         self.request(SequenceTask::TestBegin, Info::default())
     }
     /// Leave test mode, waiting for completion. Not-test returning-hook fallback: false.
-    pub fn end_test(&mut self) -> Result<bool, Error> {
+    pub fn end_test(&mut self) -> bool {
+        crate::error::or(self.try_end_test(), false)
+    }
+
+    pub fn try_end_test(&mut self) -> Result<bool, Error> {
         if !self.is_test() {
             return Err(Error::logic("test mode is not active"));
         }
@@ -274,7 +322,11 @@ impl Sequence<'_> {
     }
     /// Clear bookkeeping through task 0; blocking inference from DLL `0x1800CA330`.
     /// Not-ready returning-hook fallback: false.
-    pub fn clear_backup(&mut self) -> Result<bool, Error> {
+    pub fn clear_backup(&mut self) -> bool {
+        crate::error::or(self.try_clear_backup(), false)
+    }
+
+    pub fn try_clear_backup(&mut self) -> Result<bool, Error> {
         self.request(SequenceTask::Clear, Info::default())
     }
     fn check_player(&self, player: u32) -> Result<(), Error> {
@@ -293,7 +345,7 @@ impl Sequence<'_> {
     ) -> Result<bool, Error> {
         *error_id = PlayErrorId::InvalidArgument;
         self.check_player(player)?;
-        let playing = self.is_playing(player)?;
+        let playing = self.try_is_playing(player)?;
         if playing == (task == SequenceTask::PlayBegin) {
             *error_id = PlayErrorId::InvalidState;
             return Err(if task == SequenceTask::PlayEnd {
@@ -318,7 +370,7 @@ impl Sequence<'_> {
             }
         }
         let timing = self.play_accounting_timing();
-        let accounting = self.is_accounting_playing(player)?;
+        let accounting = self.try_is_accounting_playing(player)?;
         let require_pair = match (timing, task) {
             (PlayAccountingTiming::Begin, SequenceTask::PlayBegin | SequenceTask::PlayContinue)
             | (PlayAccountingTiming::End, SequenceTask::PlayContinue) => true,
@@ -408,7 +460,11 @@ impl SequenceBookkeeping<'_> {
         self.data.time_histogram_count()
     }
     /// Histogram bucket. Invalid-index returning-hook fallback: zero bucket.
-    pub fn time_histogram(&self, index: u32) -> Result<TimeHistogramItem, Error> {
+    pub fn time_histogram(&self, index: u32) -> TimeHistogramItem {
+        crate::error::or(self.try_time_histogram(index), TimeHistogramItem { lower: 0, upper: 0, count: 0 })
+    }
+
+    pub fn try_time_histogram(&self, index: u32) -> Result<TimeHistogramItem, Error> {
         if index >= self.time_histogram_count() {
             return Err(Error::logic("time histogram index is out of range"));
         }
@@ -421,7 +477,11 @@ impl SequenceBookkeeping<'_> {
     /// A physical histogram slot, independently of the published active count.
     /// The DLL fixed-array wrapper (`0x180012060`) permits every index below 32.
     /// Invalid-index returning-hook fallback: zero bucket.
-    pub fn time_histogram_slot(&self, index: u32) -> Result<TimeHistogramItem, Error> {
+    pub fn time_histogram_slot(&self, index: u32) -> TimeHistogramItem {
+        crate::error::or(self.try_time_histogram_slot(index), TimeHistogramItem { lower: 0, upper: 0, count: 0 })
+    }
+
+    pub fn try_time_histogram_slot(&self, index: u32) -> Result<TimeHistogramItem, Error> {
         self.data
             .time_histogram()
             .get(index as usize)

@@ -18,7 +18,10 @@ use crate::can::AckCache;
 use crate::client::Client;
 use crate::controller::{Controller, Io, Setup};
 use crate::error::Error;
-use crate::io_id::{Id, SYSTEM_SELECTOR, copy_id, id_to_u16, selector_index, validate_endpoints};
+use crate::io_id::{
+    Id, SYSTEM_SELECTOR, bound_id, check_endpoints, copy_id, id_to_u16, player_selector, selector_index,
+    validate_endpoints,
+};
 use crate::received::{received, received_io};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -683,11 +686,14 @@ impl Input<'_> {
 
     /// Selects one published player.
     /// The original returning-hook fallback binds player selector -1.
-    pub fn player(&mut self, index: u32) -> Result<InputUnit<'_>, Error> {
-        if index >= self.client.player_count() || index >= 8 {
-            return Err(Error::logic("playerIndex is out of range"));
-        }
-        Ok(InputUnit { client: self.client, selector: index as u16 })
+    pub fn player(&mut self, index: u32) -> InputUnit<'_> {
+        let selector = crate::error::or(player_selector(self.client.player_count(), index), SYSTEM_SELECTOR);
+        InputUnit { client: self.client, selector }
+    }
+
+    pub fn try_player(&mut self, index: u32) -> Result<InputUnit<'_>, Error> {
+        let selector = player_selector(self.client.player_count(), index)?;
+        Ok(InputUnit { client: self.client, selector })
     }
 
     /// Tests whether an ID is present in the selected system relation set.
@@ -696,41 +702,79 @@ impl Input<'_> {
     }
     /// Returns the processed system value.
     /// The original returning-hook fallback is zero.
-    pub fn value(&self, id: &U16Str) -> Result<i64, Error> {
+    pub fn value(&self, id: &U16Str) -> i64 {
+        crate::error::or(self.try_value(id), 0)
+    }
+
+    pub fn try_value(&self, id: &U16Str) -> Result<i64, Error> {
         self.client.controllers.input.value(SYSTEM_SELECTOR, id)
     }
     /// Returns the processed value delta from the latest sample.
     /// The original returning-hook fallback is zero.
-    pub fn delta(&self, id: &U16Str) -> Result<i64, Error> {
+    pub fn delta(&self, id: &U16Str) -> i64 {
+        crate::error::or(self.try_delta(id), 0)
+    }
+
+    pub fn try_delta(&self, id: &U16Str) -> Result<i64, Error> {
         self.client.controllers.input.delta(SYSTEM_SELECTOR, id)
     }
     /// Returns the raw system value.
     /// The original returning-hook fallback is zero.
-    pub fn direct_value(&self, id: &U16Str) -> Result<i64, Error> {
+    pub fn direct_value(&self, id: &U16Str) -> i64 {
+        crate::error::or(self.try_direct_value(id), 0)
+    }
+
+    pub fn try_direct_value(&self, id: &U16Str) -> Result<i64, Error> {
         self.client.controllers.input.direct_value(SYSTEM_SELECTOR, id)
     }
     /// Returns the selected edge-counter delta.
     /// The original returning-hook fallback is -1.
-    pub fn switch_flip_delta(&self, id: &U16Str, on: bool) -> Result<i64, Error> {
+    pub fn switch_flip_delta(&self, id: &U16Str, on: bool) -> i64 {
+        crate::error::or(self.try_switch_flip_delta(id, on), 0)
+    }
+
+    pub fn try_switch_flip_delta(&self, id: &U16Str, on: bool) -> Result<i64, Error> {
         self.client.controllers.input.flip_delta(SYSTEM_SELECTOR, id, on)
     }
     /// Returns the cached minimum.
     /// The original returning-hook fallback is zero.
-    pub fn min_value(&self, id: &U16Str) -> Result<i64, Error> {
+    pub fn min_value(&self, id: &U16Str) -> i64 {
+        crate::error::or(self.try_min_value(id), 0)
+    }
+
+    pub fn try_min_value(&self, id: &U16Str) -> Result<i64, Error> {
         self.client.controllers.input.min_value(SYSTEM_SELECTOR, id)
     }
     /// Returns the cached maximum.
     /// The original returning-hook fallback is zero.
-    pub fn max_value(&self, id: &U16Str) -> Result<i64, Error> {
+    pub fn max_value(&self, id: &U16Str) -> i64 {
+        crate::error::or(self.try_max_value(id), 0)
+    }
+
+    pub fn try_max_value(&self, id: &U16Str) -> Result<i64, Error> {
         self.client.controllers.input.max_value(SYSTEM_SELECTOR, id)
     }
     /// Binds a switch facade to a system ID.
-    pub fn switch_input(&mut self, id: &U16Str) -> Result<SwitchInput<'_>, Error> {
+    pub fn switch_input(&mut self, id: &U16Str) -> SwitchInput<'_> {
+        SwitchInput { unit: InputUnit { client: self.client, selector: SYSTEM_SELECTOR }, id: bound_id(id) }
+    }
+
+    pub fn try_switch_input(&mut self, id: &U16Str) -> Result<SwitchInput<'_>, Error> {
         Ok(SwitchInput { unit: InputUnit { client: self.client, selector: SYSTEM_SELECTOR }, id: copy_id(id)? })
     }
     /// Binds an analog facade to a system ID.
     /// If the original exception hook returns, non-finite endpoint values remain stored.
-    pub fn analog_input(&mut self, id: &U16Str, min_value: f64, max_value: f64) -> Result<AnalogInput<'_>, Error> {
+    pub fn analog_input(&mut self, id: &U16Str, min_value: f64, max_value: f64) -> AnalogInput<'_> {
+        check_endpoints(min_value, max_value);
+        AnalogInput {
+            unit: InputUnit { client: self.client, selector: SYSTEM_SELECTOR },
+            id: bound_id(id),
+            min_value,
+            max_value,
+        }
+    }
+
+    pub fn try_analog_input(&mut self, id: &U16Str, min_value: f64, max_value: f64) -> Result<AnalogInput<'_>, Error> {
         validate_endpoints(min_value, max_value)?;
         Ok(AnalogInput {
             unit: InputUnit { client: self.client, selector: SYSTEM_SELECTOR },
@@ -755,42 +799,77 @@ impl InputUnit<'_> {
     }
     /// Returns the processed value.
     /// The original returning-hook fallback is zero.
-    pub fn value(&self, id: &U16Str) -> Result<i64, Error> {
+    pub fn value(&self, id: &U16Str) -> i64 {
+        crate::error::or(self.try_value(id), 0)
+    }
+
+    pub fn try_value(&self, id: &U16Str) -> Result<i64, Error> {
         self.client.controllers.input.value(self.selector, id)
     }
     /// Returns the processed value delta.
     /// The original returning-hook fallback is zero.
-    pub fn delta(&self, id: &U16Str) -> Result<i64, Error> {
+    pub fn delta(&self, id: &U16Str) -> i64 {
+        crate::error::or(self.try_delta(id), 0)
+    }
+
+    pub fn try_delta(&self, id: &U16Str) -> Result<i64, Error> {
         self.client.controllers.input.delta(self.selector, id)
     }
     /// Returns the raw value.
     /// The original returning-hook fallback is zero.
-    pub fn direct_value(&self, id: &U16Str) -> Result<i64, Error> {
+    pub fn direct_value(&self, id: &U16Str) -> i64 {
+        crate::error::or(self.try_direct_value(id), 0)
+    }
+
+    pub fn try_direct_value(&self, id: &U16Str) -> Result<i64, Error> {
         self.client.controllers.input.direct_value(self.selector, id)
     }
     /// Returns the selected edge-counter delta.
     /// The original returning-hook fallback is -1.
-    pub fn switch_flip_delta(&self, id: &U16Str, on: bool) -> Result<i64, Error> {
+    pub fn switch_flip_delta(&self, id: &U16Str, on: bool) -> i64 {
+        crate::error::or(self.try_switch_flip_delta(id, on), 0)
+    }
+
+    pub fn try_switch_flip_delta(&self, id: &U16Str, on: bool) -> Result<i64, Error> {
         self.client.controllers.input.flip_delta(self.selector, id, on)
     }
     /// Returns the cached minimum.
     /// The original returning-hook fallback is zero.
-    pub fn min_value(&self, id: &U16Str) -> Result<i64, Error> {
+    pub fn min_value(&self, id: &U16Str) -> i64 {
+        crate::error::or(self.try_min_value(id), 0)
+    }
+
+    pub fn try_min_value(&self, id: &U16Str) -> Result<i64, Error> {
         self.client.controllers.input.min_value(self.selector, id)
     }
     /// Returns the cached maximum.
     /// The original returning-hook fallback is zero.
-    pub fn max_value(&self, id: &U16Str) -> Result<i64, Error> {
+    pub fn max_value(&self, id: &U16Str) -> i64 {
+        crate::error::or(self.try_max_value(id), 0)
+    }
+
+    pub fn try_max_value(&self, id: &U16Str) -> Result<i64, Error> {
         self.client.controllers.input.max_value(self.selector, id)
     }
     /// Binds a switch facade.
-    pub fn switch_input(&mut self, id: &U16Str) -> Result<SwitchInput<'_>, Error> {
+    pub fn switch_input(&mut self, id: &U16Str) -> SwitchInput<'_> {
+        let selector = self.selector;
+        SwitchInput { unit: InputUnit { client: self.client, selector }, id: bound_id(id) }
+    }
+
+    pub fn try_switch_input(&mut self, id: &U16Str) -> Result<SwitchInput<'_>, Error> {
         let selector = self.selector;
         Ok(SwitchInput { unit: InputUnit { client: self.client, selector }, id: copy_id(id)? })
     }
     /// Binds an analog facade.
     /// If the original exception hook returns, non-finite endpoint values remain stored.
-    pub fn analog_input(&mut self, id: &U16Str, min_value: f64, max_value: f64) -> Result<AnalogInput<'_>, Error> {
+    pub fn analog_input(&mut self, id: &U16Str, min_value: f64, max_value: f64) -> AnalogInput<'_> {
+        check_endpoints(min_value, max_value);
+        let selector = self.selector;
+        AnalogInput { unit: InputUnit { client: self.client, selector }, id: bound_id(id), min_value, max_value }
+    }
+
+    pub fn try_analog_input(&mut self, id: &U16Str, min_value: f64, max_value: f64) -> Result<AnalogInput<'_>, Error> {
         validate_endpoints(min_value, max_value)?;
         let selector = self.selector;
         Ok(AnalogInput { unit: InputUnit { client: self.client, selector }, id: copy_id(id)?, min_value, max_value })

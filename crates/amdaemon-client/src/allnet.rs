@@ -66,7 +66,11 @@ impl Auth<'_> {
     /// Number of nickname parts.
     pub const LOCATION_NICKNAME_PART_COUNT: usize = 2;
     /// Nickname part. Invalid-index returning-hook fallback: null.
-    pub fn location_nickname(&self, part: u32) -> Result<&U16CStr, Error> {
+    pub fn location_nickname(&self, part: u32) -> &U16CStr {
+        crate::error::or(self.try_location_nickname(part), widestring::u16cstr!(""))
+    }
+
+    pub fn try_location_nickname(&self, part: u32) -> Result<&U16CStr, Error> {
         self.data()
             .location_nicknames()
             .get(part as usize)
@@ -79,7 +83,11 @@ impl Auth<'_> {
     /// Number of region-name parts.
     pub const REGION_NAME_PART_COUNT: usize = 4;
     /// Region-name part. Invalid-index returning-hook fallback: null.
-    pub fn region_name(&self, part: u32) -> Result<&U16CStr, Error> {
+    pub fn region_name(&self, part: u32) -> &U16CStr {
+        crate::error::or(self.try_region_name(part), widestring::u16cstr!(""))
+    }
+
+    pub fn try_region_name(&self, part: u32) -> Result<&U16CStr, Error> {
         self.data().region_names().get(part as usize).ok_or_else(|| Error::logic("region name part is out of range"))
     }
     /// Published country code, without ISO validation.
@@ -227,7 +235,14 @@ impl Accounting<'_> {
         self.time_until_report().micros() == 0
     }
     /// Monthly item 0=current, 1=last, 2=before-last. Invalid-month returning-hook fallback: zero item.
-    pub fn play_count_item(&self, month: u32) -> Result<AccountingPlayCountItem, Error> {
+    pub fn play_count_item(&self, month: u32) -> AccountingPlayCountItem {
+        crate::error::or(
+            self.try_play_count_item(month),
+            AccountingPlayCountItem { month: DateTime::default(), count: 0 },
+        )
+    }
+
+    pub fn try_play_count_item(&self, month: u32) -> Result<AccountingPlayCountItem, Error> {
         let counts = self.data().play_count();
         let item = match month {
             0 => counts.current(),
@@ -255,7 +270,11 @@ impl Accounting<'_> {
     }
     /// Change near-full reporting, waiting for completion; equal published values succeed without a request.
     /// Original not-ready returning-hook fallback: false.
-    pub fn set_near_full_enabled(&mut self, enabled: bool) -> Result<bool, Error> {
+    pub fn set_near_full_enabled(&mut self, enabled: bool) -> bool {
+        crate::error::or(self.try_set_near_full_enabled(enabled), false)
+    }
+
+    pub fn try_set_near_full_enabled(&mut self, enabled: bool) -> Result<bool, Error> {
         if !self.is_available() {
             return Ok(false);
         }
@@ -271,7 +290,17 @@ impl Accounting<'_> {
         if self.is_available() { self.client.player_count() } else { 0 }
     }
     /// Player-key facade. Invalid-index returning-hook fallback: a unit keyed by UINT32_MAX, not null.
-    pub fn player(&mut self, index: u32) -> Result<AccountingUnit<'_>, Error> {
+    pub fn player(&mut self, index: u32) -> AccountingUnit<'_> {
+        let index = if index < self.player_count() {
+            index
+        } else {
+            crate::error::raise(Error::logic("accounting player index is out of range"));
+            u32::MAX
+        };
+        AccountingUnit { client: self.client, index }
+    }
+
+    pub fn try_player(&mut self, index: u32) -> Result<AccountingUnit<'_>, Error> {
         if index >= self.player_count() {
             return Err(Error::logic("accounting player index is out of range"));
         }
@@ -358,7 +387,11 @@ impl AccountingUnit<'_> {
     }
     /// Begin accounting and return the daemon's handle after successful completion.
     /// Invalid-argument/not-ready returning-hook fallback: handle 0.
-    pub fn begin_play(&mut self, kind: u32, status: u32) -> Result<AccountingHandle, Error> {
+    pub fn begin_play(&mut self, kind: u32, status: u32) -> AccountingHandle {
+        crate::error::or(self.try_begin_play(kind, status), AccountingHandle(0))
+    }
+
+    pub fn try_begin_play(&mut self, kind: u32, status: u32) -> Result<AccountingHandle, Error> {
         if !self.validate(kind, status)? {
             return Ok(AccountingHandle::INVALID);
         }
@@ -367,7 +400,11 @@ impl AccountingUnit<'_> {
         Ok(self.handle_result(succeeded))
     }
     /// End accounting. Count <=255 and handle !=0; returning-hook fallback: false.
-    pub fn end_play(
+    pub fn end_play(&mut self, handle: AccountingHandle, kind: u32, status: u32, item_count: u32) -> bool {
+        crate::error::or(self.try_end_play(handle, kind, status, item_count), false)
+    }
+
+    pub fn try_end_play(
         &mut self,
         handle: AccountingHandle,
         kind: u32,
@@ -391,6 +428,21 @@ impl AccountingUnit<'_> {
         item_count: u32,
         next_kind: u32,
         next_status: u32,
+    ) -> AccountingHandle {
+        crate::error::or(
+            self.try_continue_play(handle, kind, status, item_count, next_kind, next_status),
+            AccountingHandle(0),
+        )
+    }
+
+    pub fn try_continue_play(
+        &mut self,
+        handle: AccountingHandle,
+        kind: u32,
+        status: u32,
+        item_count: u32,
+        next_kind: u32,
+        next_status: u32,
     ) -> Result<AccountingHandle, Error> {
         if !self.validate(kind, status)? {
             return Ok(AccountingHandle::INVALID);
@@ -404,7 +456,11 @@ impl AccountingUnit<'_> {
         Ok(self.handle_result(succeeded))
     }
     /// Account an item. Count <=255; invalid-argument/not-ready returning-hook fallback: false.
-    pub fn account_item(&mut self, kind: u32, status: u32, item_count: u32) -> Result<bool, Error> {
+    pub fn account_item(&mut self, kind: u32, status: u32, item_count: u32) -> bool {
+        crate::error::or(self.try_account_item(kind, status, item_count), false)
+    }
+
+    pub fn try_account_item(&mut self, kind: u32, status: u32, item_count: u32) -> Result<bool, Error> {
         if !self.validate(kind, status)? {
             return Ok(false);
         }
@@ -415,7 +471,11 @@ impl AccountingUnit<'_> {
         accounting_request(self.client, 4, info)
     }
     /// Put a quantity (<=7679), with status_code zero. Returning-hook fallback: false.
-    pub fn put_quantity(&mut self, kind: u32, quantity: u32) -> Result<bool, Error> {
+    pub fn put_quantity(&mut self, kind: u32, quantity: u32) -> bool {
+        crate::error::or(self.try_put_quantity(kind, quantity), false)
+    }
+
+    pub fn try_put_quantity(&mut self, kind: u32, quantity: u32) -> Result<bool, Error> {
         if !self.validate(kind, 0)? {
             return Ok(false);
         }
@@ -427,7 +487,11 @@ impl AccountingUnit<'_> {
     }
     /// Put a general id: nonempty, <=127 units, every unit ASCII 0..9 (`0x5A18B0`).
     /// Invalid-argument/not-ready returning-hook fallback: false.
-    pub fn put_general_id(&mut self, kind: u32, id: &U16Str) -> Result<bool, Error> {
+    pub fn put_general_id(&mut self, kind: u32, id: &U16Str) -> bool {
+        crate::error::or(self.try_put_general_id(kind, id), false)
+    }
+
+    pub fn try_put_general_id(&mut self, kind: u32, id: &U16Str) -> Result<bool, Error> {
         if !self.validate(kind, 0)? {
             return Ok(false);
         }
@@ -536,7 +600,11 @@ impl WiFi<'_> {
     }
     /// Slots below 10 but beyond unit_count return a zero unit silently; >=10 returns an error.
     /// Original returning-hook fallback: zero unit.
-    pub fn unit(&self, index: u32) -> Result<WiFiUnit<'_>, Error> {
+    pub fn unit(&self, index: u32) -> WiFiUnit<'_> {
+        crate::error::or(self.try_unit(index), WiFiUnit { client: self.client, index: Self::MAX_UNIT_COUNT as u32 })
+    }
+
+    pub fn try_unit(&self, index: u32) -> Result<WiFiUnit<'_>, Error> {
         if index >= 10 {
             return Err(Error::logic("WiFi unit index is out of range"));
         }
@@ -680,7 +748,11 @@ impl Air<'_> {
         received!(self.client.server(), allnet_air).payload().text()
     }
     /// Explicit Clear request. This target's daemon accepts the task but has no additional effect.
-    pub fn clear(&mut self) -> Result<bool, Error> {
+    pub fn clear(&mut self) -> bool {
+        crate::error::or(self.try_clear(), false)
+    }
+
+    pub fn try_clear(&mut self) -> Result<bool, Error> {
         let state = self.client.controllers.air.executor.enqueue(0, ());
         self.client.execute_blocking(ControllerId::Air, state, |c| &mut c.air.executor)
     }

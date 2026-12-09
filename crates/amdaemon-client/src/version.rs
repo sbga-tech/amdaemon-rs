@@ -27,7 +27,11 @@ impl Version {
     }
 
     /// `make(major, minor, patch)` (`0x5E0CA0`).
-    pub fn from_parts(major: u32, minor: u32, patch: u32) -> Result<Self, Error> {
+    pub fn from_parts(major: u32, minor: u32, patch: u32) -> Self {
+        crate::error::or(Self::try_from_parts(major, minor, patch), Self(0))
+    }
+
+    pub fn try_from_parts(major: u32, minor: u32, patch: u32) -> Result<Self, Error> {
         if major > Self::MAJOR_LIMIT || minor > Self::MINOR_LIMIT || patch > Self::PATCH_LIMIT {
             return Err(Error::logic(format!("version parts {major}.{minor}.{patch} are out of range")));
         }
@@ -36,7 +40,11 @@ impl Version {
 
     /// `make(string)` (`0x5E0DA0`): ASCII decimal `major.minor` or `major.minor.patch` (patch defaults to 0),
     /// at most 5 major digits and 3 minor/patch digits, nothing else.
-    pub fn parse(text: &str) -> Result<Self, Error> {
+    pub fn parse(text: &str) -> Self {
+        crate::error::or(Self::try_parse(text), Self(0))
+    }
+
+    pub fn try_parse(text: &str) -> Result<Self, Error> {
         let invalid = || Error::logic(format!("`{text}` is not a version"));
         let mut parts = text.split('.');
         let mut part = |max_digits: usize| -> Result<Option<u32>, Error> {
@@ -52,7 +60,7 @@ impl Version {
         if parts.next().is_some() {
             return Err(invalid());
         }
-        Self::from_parts(major, minor, patch)
+        Self::try_from_parts(major, minor, patch)
     }
 
     /// Major part.

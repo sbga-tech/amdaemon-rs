@@ -217,7 +217,7 @@ pub extern "C" fn BoardIO_getPushSwitchBits() -> u16 {
 #[unsafe(no_mangle)]
 pub extern "C" fn BoardIO_isCurrentLedStateOn(index: i32) -> bool {
     state::with(|api| {
-        let result = api.client.board_io().is_current_led_state_on(index as usize);
+        let result = api.client.board_io().try_is_current_led_state_on(index as usize);
         api.or_raise(result, false)
     })
 }
@@ -225,7 +225,7 @@ pub extern "C" fn BoardIO_isCurrentLedStateOn(index: i32) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn BoardIO_isDipSwitchOn(index: i32) -> bool {
     state::with(|api| {
-        let result = api.client.board_io().is_dip_switch_on(index as usize);
+        let result = api.client.board_io().try_is_dip_switch_on(index as usize);
         api.or_raise(result, false)
     })
 }
@@ -233,7 +233,7 @@ pub extern "C" fn BoardIO_isDipSwitchOn(index: i32) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn BoardIO_isPushSwitchOn(index: i32) -> bool {
     state::with(|api| {
-        let result = api.client.board_io().is_push_switch_on(index as usize);
+        let result = api.client.board_io().try_is_push_switch_on(index as usize);
         api.or_raise(result, false)
     })
 }
@@ -241,7 +241,7 @@ pub extern "C" fn BoardIO_isPushSwitchOn(index: i32) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn BoardIO_setLedState(index: i32, on: u8, force_update: u8) {
     state::with(|api| {
-        let result = api.client.board_io().set_led_state(index as usize, abi::flag(on), abi::flag(force_update));
+        let result = api.client.board_io().try_set_led_state(index as usize, abi::flag(on), abi::flag(force_update));
         api.or_raise(result, ())
     })
 }
@@ -259,7 +259,7 @@ pub extern "C" fn UsbDevice_isReconnectBusy() -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn UsbDevice_startReconnect(vendor_id: u16, product_id: u16) -> bool {
     state::with(|api| {
-        let result = api.client.usb_device().start_reconnect(vendor_id, product_id);
+        let result = api.client.usb_device().try_start_reconnect(vendor_id, product_id);
         api.or_raise(result, false)
     })
 }
@@ -277,7 +277,7 @@ pub extern "C" fn Can_getPortCount() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn Can_getPort(port_index: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.can().port(port_index as usize).map(|_| port_index as u32);
+        let result = api.client.can().try_port(port_index as usize).map(|_| port_index as u32);
         let index = api.or_raise(result, INVALID);
         api.handles.get("CanPort", [index, 0, 0])
     })
@@ -296,7 +296,7 @@ pub extern "C" fn Jvs_getNodeCount() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn Jvs_getNode(node_index: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.jvs().node(node_index as usize).map(|_| node_index as u32);
+        let result = api.client.jvs().try_node(node_index as usize).map(|_| node_index as u32);
         let index = api.or_raise(result, INVALID);
         api.handles.get("JvsNode", [index, 0, 0])
     })
@@ -315,7 +315,7 @@ pub extern "C" fn UsbIO_getNodeCount() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn UsbIO_getNode(node_index: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.usb_io().node(node_index as usize).map(|_| node_index as u32);
+        let result = api.client.usb_io().try_node(node_index as usize).map(|_| node_index as u32);
         let index = api.or_raise(result, INVALID);
         api.handles.get("UsbIONode", [index, 0, 0])
     })
@@ -404,8 +404,8 @@ pub unsafe extern "C" fn UsbIONode_getUniqueOutput(node: *const c_void) -> *mut 
 pub unsafe extern "C" fn JvsSwitchInput_getPlayerCount(input: *const c_void) -> i32 {
     object(input, "JvsSwitchInput", 0, |client, indices| {
         let mut bus = client.jvs();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().player_count().map(|value| value as i32)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_player_count().map(|value| value as i32)
     })
 }
 
@@ -415,8 +415,8 @@ pub unsafe extern "C" fn JvsSwitchInput_getPlayerCount(input: *const c_void) -> 
 pub unsafe extern "C" fn JvsSwitchInput_getPlayerBits(input: *const c_void, player_index: i32) -> u64 {
     object(input, "JvsSwitchInput", 0, |client, indices| {
         let mut bus = client.jvs();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().player_bits(player_index as usize)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_player_bits(player_index as usize)
     })
 }
 
@@ -426,8 +426,8 @@ pub unsafe extern "C" fn JvsSwitchInput_getPlayerBits(input: *const c_void, play
 pub unsafe extern "C" fn JvsSwitchInput_isPlayerOn(input: *const c_void, player_index: i32, bit_index: i32) -> bool {
     object(input, "JvsSwitchInput", false, |client, indices| {
         let mut bus = client.jvs();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().is_player_on(player_index as usize, bit_index as usize)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_is_player_on(player_index as usize, bit_index as usize)
     })
 }
 
@@ -442,8 +442,8 @@ pub unsafe extern "C" fn JvsSwitchInput_getPlayerFlipCount(
 ) -> u8 {
     object(input, "JvsSwitchInput", 0, |client, indices| {
         let mut bus = client.jvs();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().player_flip_count(player_index as usize, bit_index as usize, abi::flag(to_on))
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_player_flip_count(player_index as usize, bit_index as usize, abi::flag(to_on))
     })
 }
 
@@ -453,8 +453,8 @@ pub unsafe extern "C" fn JvsSwitchInput_getPlayerFlipCount(
 pub unsafe extern "C" fn JvsAnalogInput_getChannelCount(input: *const c_void) -> i32 {
     object(input, "JvsAnalogInput", 0, |client, indices| {
         let mut bus = client.jvs();
-        let node = bus.node(indices[0] as usize)?;
-        node.analog_input().channel_count().map(|value| value as i32)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.analog_input().try_channel_count().map(|value| value as i32)
     })
 }
 
@@ -464,8 +464,8 @@ pub unsafe extern "C" fn JvsAnalogInput_getChannelCount(input: *const c_void) ->
 pub unsafe extern "C" fn JvsAnalogInput_getValidBitCount(input: *const c_void) -> i32 {
     object(input, "JvsAnalogInput", 0, |client, indices| {
         let mut bus = client.jvs();
-        let node = bus.node(indices[0] as usize)?;
-        node.analog_input().valid_bit_count().map(|value| value as i32)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.analog_input().try_valid_bit_count().map(|value| value as i32)
     })
 }
 
@@ -475,8 +475,8 @@ pub unsafe extern "C" fn JvsAnalogInput_getValidBitCount(input: *const c_void) -
 pub unsafe extern "C" fn JvsAnalogInput_getValue(input: *const c_void, channel_index: i32) -> u16 {
     object(input, "JvsAnalogInput", 0, |client, indices| {
         let mut bus = client.jvs();
-        let node = bus.node(indices[0] as usize)?;
-        node.analog_input().value(channel_index as usize)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.analog_input().try_value(channel_index as usize)
     })
 }
 
@@ -486,8 +486,8 @@ pub unsafe extern "C" fn JvsAnalogInput_getValue(input: *const c_void, channel_i
 pub unsafe extern "C" fn JvsRotaryInput_getChannelCount(input: *const c_void) -> i32 {
     object(input, "JvsRotaryInput", 0, |client, indices| {
         let mut bus = client.jvs();
-        let node = bus.node(indices[0] as usize)?;
-        node.rotary_input().channel_count().map(|value| value as i32)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.rotary_input().try_channel_count().map(|value| value as i32)
     })
 }
 
@@ -497,8 +497,8 @@ pub unsafe extern "C" fn JvsRotaryInput_getChannelCount(input: *const c_void) ->
 pub unsafe extern "C" fn JvsRotaryInput_getValue(input: *const c_void, channel_index: i32) -> u16 {
     object(input, "JvsRotaryInput", 0, |client, indices| {
         let mut bus = client.jvs();
-        let node = bus.node(indices[0] as usize)?;
-        node.rotary_input().value(channel_index as usize)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.rotary_input().try_value(channel_index as usize)
     })
 }
 
@@ -508,8 +508,8 @@ pub unsafe extern "C" fn JvsRotaryInput_getValue(input: *const c_void, channel_i
 pub unsafe extern "C" fn JvsGeneralOutput_getCurrentBits(output: *const c_void) -> u64 {
     object(output, "JvsGeneralOutput", 0, |client, indices| {
         let mut bus = client.jvs();
-        let mut node = bus.node(indices[0] as usize)?;
-        node.general_output().current_bits()
+        let mut node = bus.try_node(indices[0] as usize)?;
+        node.general_output().try_current_bits()
     })
 }
 
@@ -519,8 +519,8 @@ pub unsafe extern "C" fn JvsGeneralOutput_getCurrentBits(output: *const c_void) 
 pub unsafe extern "C" fn JvsGeneralOutput_setBits(output: *const c_void, bits: u64, force_update: u8) {
     object(output, "JvsGeneralOutput", (), |client, indices| {
         let mut bus = client.jvs();
-        let mut node = bus.node(indices[0] as usize)?;
-        node.general_output().set_bits(bits, abi::flag(force_update))
+        let mut node = bus.try_node(indices[0] as usize)?;
+        node.general_output().try_set_bits(bits, abi::flag(force_update))
     })
 }
 
@@ -530,8 +530,8 @@ pub unsafe extern "C" fn JvsGeneralOutput_setBits(output: *const c_void, bits: u
 pub unsafe extern "C" fn JvsGeneralOutput_setBit(output: *const c_void, bit_index: i32, on: u8, force_update: u8) {
     object(output, "JvsGeneralOutput", (), |client, indices| {
         let mut bus = client.jvs();
-        let mut node = bus.node(indices[0] as usize)?;
-        node.general_output().set_bit(bit_index as usize, abi::flag(on), abi::flag(force_update))
+        let mut node = bus.try_node(indices[0] as usize)?;
+        node.general_output().try_set_bit(bit_index as usize, abi::flag(on), abi::flag(force_update))
     })
 }
 
@@ -541,8 +541,8 @@ pub unsafe extern "C" fn JvsGeneralOutput_setBit(output: *const c_void, bit_inde
 pub unsafe extern "C" fn JvsGeneralOutput_resetBits(output: *const c_void, force_update: u8) {
     object(output, "JvsGeneralOutput", (), |client, indices| {
         let mut bus = client.jvs();
-        let mut node = bus.node(indices[0] as usize)?;
-        node.general_output().reset_bits(abi::flag(force_update))
+        let mut node = bus.try_node(indices[0] as usize)?;
+        node.general_output().try_reset_bits(abi::flag(force_update))
     })
 }
 
@@ -552,8 +552,8 @@ pub unsafe extern "C" fn JvsGeneralOutput_resetBits(output: *const c_void, force
 pub unsafe extern "C" fn UsbIOSwitchInput_getPlayerCount(input: *const c_void) -> i32 {
     object(input, "UsbIOSwitchInput", 0, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().player_count().map(|value| value as i32)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_player_count().map(|value| value as i32)
     })
 }
 
@@ -563,8 +563,8 @@ pub unsafe extern "C" fn UsbIOSwitchInput_getPlayerCount(input: *const c_void) -
 pub unsafe extern "C" fn UsbIOSwitchInput_getPlayerBits(input: *const c_void, player_index: i32) -> u64 {
     object(input, "UsbIOSwitchInput", 0, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().player_bits(player_index as usize)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_player_bits(player_index as usize)
     })
 }
 
@@ -574,8 +574,8 @@ pub unsafe extern "C" fn UsbIOSwitchInput_getPlayerBits(input: *const c_void, pl
 pub unsafe extern "C" fn UsbIOSwitchInput_isPlayerOn(input: *const c_void, player_index: i32, bit_index: i32) -> bool {
     object(input, "UsbIOSwitchInput", false, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().is_player_on(player_index as usize, bit_index as usize)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_is_player_on(player_index as usize, bit_index as usize)
     })
 }
 
@@ -590,8 +590,8 @@ pub unsafe extern "C" fn UsbIOSwitchInput_getPlayerFlipCount(
 ) -> u8 {
     object(input, "UsbIOSwitchInput", 0, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().player_flip_count(player_index as usize, bit_index as usize, abi::flag(to_on))
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_player_flip_count(player_index as usize, bit_index as usize, abi::flag(to_on))
     })
 }
 
@@ -601,8 +601,8 @@ pub unsafe extern "C" fn UsbIOSwitchInput_getPlayerFlipCount(
 pub unsafe extern "C" fn UsbIOAnalogInput_getChannelCount(input: *const c_void) -> i32 {
     object(input, "UsbIOAnalogInput", 0, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.analog_input().channel_count().map(|value| value as i32)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.analog_input().try_channel_count().map(|value| value as i32)
     })
 }
 
@@ -612,8 +612,8 @@ pub unsafe extern "C" fn UsbIOAnalogInput_getChannelCount(input: *const c_void) 
 pub unsafe extern "C" fn UsbIOAnalogInput_getValidBitCount(input: *const c_void) -> i32 {
     object(input, "UsbIOAnalogInput", 0, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.analog_input().valid_bit_count().map(|value| value as i32)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.analog_input().try_valid_bit_count().map(|value| value as i32)
     })
 }
 
@@ -623,8 +623,8 @@ pub unsafe extern "C" fn UsbIOAnalogInput_getValidBitCount(input: *const c_void)
 pub unsafe extern "C" fn UsbIOAnalogInput_getValue(input: *const c_void, channel_index: i32) -> u16 {
     object(input, "UsbIOAnalogInput", 0, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.analog_input().value(channel_index as usize)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.analog_input().try_value(channel_index as usize)
     })
 }
 
@@ -634,8 +634,8 @@ pub unsafe extern "C" fn UsbIOAnalogInput_getValue(input: *const c_void, channel
 pub unsafe extern "C" fn UsbIORotaryInput_getChannelCount(input: *const c_void) -> i32 {
     object(input, "UsbIORotaryInput", 0, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.rotary_input().channel_count().map(|value| value as i32)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.rotary_input().try_channel_count().map(|value| value as i32)
     })
 }
 
@@ -645,8 +645,8 @@ pub unsafe extern "C" fn UsbIORotaryInput_getChannelCount(input: *const c_void) 
 pub unsafe extern "C" fn UsbIORotaryInput_getValue(input: *const c_void, channel_index: i32) -> u16 {
     object(input, "UsbIORotaryInput", 0, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.rotary_input().value(channel_index as usize)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.rotary_input().try_value(channel_index as usize)
     })
 }
 
@@ -656,8 +656,8 @@ pub unsafe extern "C" fn UsbIORotaryInput_getValue(input: *const c_void, channel
 pub unsafe extern "C" fn UsbIOGeneralOutput_getCurrentBits(output: *const c_void) -> u64 {
     object(output, "UsbIOGeneralOutput", 0, |client, indices| {
         let mut bus = client.usb_io();
-        let mut node = bus.node(indices[0] as usize)?;
-        node.general_output().current_bits()
+        let mut node = bus.try_node(indices[0] as usize)?;
+        node.general_output().try_current_bits()
     })
 }
 
@@ -667,8 +667,8 @@ pub unsafe extern "C" fn UsbIOGeneralOutput_getCurrentBits(output: *const c_void
 pub unsafe extern "C" fn UsbIOGeneralOutput_setBits(output: *const c_void, bits: u64, force_update: u8) -> *mut c_void {
     request(output, "UsbIOGeneralOutput", "UsbIOGeneralRequest", None, |client, indices| {
         let mut bus = client.usb_io();
-        let mut node = bus.node(indices[0] as usize)?;
-        node.general_output().set_bits(bits, abi::flag(force_update))
+        let mut node = bus.try_node(indices[0] as usize)?;
+        node.general_output().try_set_bits(bits, abi::flag(force_update))
     })
 }
 
@@ -683,8 +683,8 @@ pub unsafe extern "C" fn UsbIOGeneralOutput_setBit(
 ) -> *mut c_void {
     request(output, "UsbIOGeneralOutput", "UsbIOGeneralRequest", None, |client, indices| {
         let mut bus = client.usb_io();
-        let mut node = bus.node(indices[0] as usize)?;
-        node.general_output().set_bit(bit_index as usize, abi::flag(on), abi::flag(force_update))
+        let mut node = bus.try_node(indices[0] as usize)?;
+        node.general_output().try_set_bit(bit_index as usize, abi::flag(on), abi::flag(force_update))
     })
 }
 
@@ -694,8 +694,8 @@ pub unsafe extern "C" fn UsbIOGeneralOutput_setBit(
 pub unsafe extern "C" fn UsbIOGeneralOutput_resetBits(output: *const c_void, force_update: u8) -> *mut c_void {
     request(output, "UsbIOGeneralOutput", "UsbIOGeneralRequest", None, |client, indices| {
         let mut bus = client.usb_io();
-        let mut node = bus.node(indices[0] as usize)?;
-        node.general_output().reset_bits(abi::flag(force_update))
+        let mut node = bus.try_node(indices[0] as usize)?;
+        node.general_output().try_reset_bits(abi::flag(force_update))
     })
 }
 
@@ -705,8 +705,8 @@ pub unsafe extern "C" fn UsbIOGeneralOutput_resetBits(output: *const c_void, for
 pub unsafe extern "C" fn JvsSwitchInput_getSystemBits(input: *const c_void) -> u16 {
     object(input, "JvsSwitchInput", 0, |client, indices| {
         let mut bus = client.jvs();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().system_bits()
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_system_bits()
     })
 }
 
@@ -716,8 +716,8 @@ pub unsafe extern "C" fn JvsSwitchInput_getSystemBits(input: *const c_void) -> u
 pub unsafe extern "C" fn JvsSwitchInput_isSystemOn(input: *const c_void, bit_index: i32) -> bool {
     object(input, "JvsSwitchInput", false, |client, indices| {
         let mut bus = client.jvs();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().is_system_on(bit_index as usize)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_is_system_on(bit_index as usize)
     })
 }
 
@@ -727,8 +727,8 @@ pub unsafe extern "C" fn JvsSwitchInput_isSystemOn(input: *const c_void, bit_ind
 pub unsafe extern "C" fn JvsSwitchInput_getSystemFlipCount(input: *const c_void, bit_index: i32, to_on: u8) -> u8 {
     object(input, "JvsSwitchInput", 0, |client, indices| {
         let mut bus = client.jvs();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().system_flip_count(bit_index as usize, abi::flag(to_on))
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_system_flip_count(bit_index as usize, abi::flag(to_on))
     })
 }
 
@@ -738,8 +738,8 @@ pub unsafe extern "C" fn JvsSwitchInput_getSystemFlipCount(input: *const c_void,
 pub unsafe extern "C" fn UsbIOSwitchInput_isTestOn(input: *const c_void) -> bool {
     object(input, "UsbIOSwitchInput", false, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().is_test_on()
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_is_test_on()
     })
 }
 
@@ -749,8 +749,8 @@ pub unsafe extern "C" fn UsbIOSwitchInput_isTestOn(input: *const c_void) -> bool
 pub unsafe extern "C" fn UsbIOSwitchInput_isTiltOn(input: *const c_void) -> bool {
     object(input, "UsbIOSwitchInput", false, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().is_tilt_on()
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_is_tilt_on()
     })
 }
 
@@ -760,8 +760,8 @@ pub unsafe extern "C" fn UsbIOSwitchInput_isTiltOn(input: *const c_void) -> bool
 pub unsafe extern "C" fn UsbIOSwitchInput_getTestFlipCount(input: *const c_void, to_on: u8) -> u8 {
     object(input, "UsbIOSwitchInput", 0, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().test_flip_count(abi::flag(to_on))
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_test_flip_count(abi::flag(to_on))
     })
 }
 
@@ -771,8 +771,8 @@ pub unsafe extern "C" fn UsbIOSwitchInput_getTestFlipCount(input: *const c_void,
 pub unsafe extern "C" fn UsbIOSwitchInput_getTiltFlipCount(input: *const c_void, to_on: u8) -> u8 {
     object(input, "UsbIOSwitchInput", 0, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.switch_input().tilt_flip_count(abi::flag(to_on))
+        let node = bus.try_node(indices[0] as usize)?;
+        node.switch_input().try_tilt_flip_count(abi::flag(to_on))
     })
 }
 
@@ -782,8 +782,8 @@ pub unsafe extern "C" fn UsbIOSwitchInput_getTiltFlipCount(input: *const c_void,
 pub unsafe extern "C" fn UsbIOPwmOutput_getSlotCount(output: *const c_void) -> i32 {
     object(output, "UsbIOPwmOutput", 0, |client, indices| {
         let mut bus = client.usb_io();
-        let mut node = bus.node(indices[0] as usize)?;
-        node.pwm_output().slot_count().map(|value| value as i32)
+        let mut node = bus.try_node(indices[0] as usize)?;
+        node.pwm_output().try_slot_count().map(|value| value as i32)
     })
 }
 
@@ -793,8 +793,8 @@ pub unsafe extern "C" fn UsbIOPwmOutput_getSlotCount(output: *const c_void) -> i
 pub unsafe extern "C" fn UsbIOPwmOutput_getCurrentDuty(output: *const c_void, slot_index: i32) -> u8 {
     object(output, "UsbIOPwmOutput", 0, |client, indices| {
         let mut bus = client.usb_io();
-        let mut node = bus.node(indices[0] as usize)?;
-        node.pwm_output().current_duty(slot_index as usize)
+        let mut node = bus.try_node(indices[0] as usize)?;
+        node.pwm_output().try_current_duty(slot_index as usize)
     })
 }
 
@@ -809,8 +809,8 @@ pub unsafe extern "C" fn UsbIOPwmOutput_setDuty(
 ) -> *mut c_void {
     request(output, "UsbIOPwmOutput", "UsbIOPwmRequest", None, |client, indices| {
         let mut bus = client.usb_io();
-        let mut node = bus.node(indices[0] as usize)?;
-        node.pwm_output().set_duty(slot_index as usize, duty, abi::flag(force_update))
+        let mut node = bus.try_node(indices[0] as usize)?;
+        node.pwm_output().try_set_duty(slot_index as usize, duty, abi::flag(force_update))
     })
 }
 
@@ -820,8 +820,8 @@ pub unsafe extern "C" fn UsbIOPwmOutput_setDuty(
 pub unsafe extern "C" fn UsbIOPwmOutput_resetDuties(output: *const c_void, force_update: u8) -> *mut c_void {
     request(output, "UsbIOPwmOutput", "UsbIOPwmRequest", None, |client, indices| {
         let mut bus = client.usb_io();
-        let mut node = bus.node(indices[0] as usize)?;
-        node.pwm_output().reset_duties(abi::flag(force_update))
+        let mut node = bus.try_node(indices[0] as usize)?;
+        node.pwm_output().try_reset_duties(abi::flag(force_update))
     })
 }
 
@@ -831,8 +831,8 @@ pub unsafe extern "C" fn UsbIOPwmOutput_resetDuties(output: *const c_void, force
 pub unsafe extern "C" fn UsbIOUniqueInput_isSupported(input: *const c_void, command: u8) -> bool {
     object(input, "UsbIOUniqueInput", false, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.unique_input().is_supported(command)
+        let node = bus.try_node(indices[0] as usize)?;
+        node.unique_input().try_is_supported(command)
     })
 }
 
@@ -842,8 +842,8 @@ pub unsafe extern "C" fn UsbIOUniqueInput_isSupported(input: *const c_void, comm
 pub unsafe extern "C" fn UsbIOUniqueOutput_isSupported(output: *const c_void, command: u8) -> bool {
     object(output, "UsbIOUniqueOutput", false, |client, indices| {
         let mut bus = client.usb_io();
-        let mut node = bus.node(indices[0] as usize)?;
-        node.unique_output().is_supported(command)
+        let mut node = bus.try_node(indices[0] as usize)?;
+        node.unique_output().try_is_supported(command)
     })
 }
 
@@ -853,8 +853,8 @@ pub unsafe extern "C" fn UsbIOUniqueOutput_isSupported(output: *const c_void, co
 pub unsafe extern "C" fn UsbIOUniqueInput_get_dataSize(input: *const c_void, command: u8) -> i32 {
     object(input, "UsbIOUniqueInput", -1, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
-        node.unique_input().get(command).map(|data| data.map_or(-1, |data| data.len() as i32))
+        let node = bus.try_node(indices[0] as usize)?;
+        node.unique_input().try_get(command).map(|data| data.map_or(-1, |data| data.len() as i32))
     })
 }
 
@@ -866,9 +866,9 @@ pub unsafe extern "C" fn UsbIOUniqueInput_get(input: *const c_void, command: u8,
     let dest = unsafe { abi::bytes_mut(dest, dest_size) };
     object(input, "UsbIOUniqueInput", -1, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
+        let node = bus.try_node(indices[0] as usize)?;
         let input = node.unique_input();
-        match input.get(command)? {
+        match input.try_get(command)? {
             Some(data) => copy_bytes(data, dest, dest_size),
             None => Ok(-1),
         }
@@ -883,9 +883,9 @@ pub unsafe extern "C" fn UsbIOUniqueInput_getRaw(input: *const c_void, dest: *mu
     let dest = unsafe { abi::bytes_mut(dest, dest_size) };
     object(input, "UsbIOUniqueInput", -1, |client, indices| {
         let mut bus = client.usb_io();
-        let node = bus.node(indices[0] as usize)?;
+        let node = bus.try_node(indices[0] as usize)?;
         let input = node.unique_input();
-        copy_bytes(input.raw()?, dest, dest_size)
+        copy_bytes(input.try_raw()?, dest, dest_size)
     })
 }
 
@@ -906,9 +906,9 @@ pub unsafe extern "C" fn UsbIOUniqueOutput_getCurrent(
     let dest = unsafe { abi::bytes_mut(dest, dest_size) };
     object(output, "UsbIOUniqueOutput", -1, |client, indices| {
         let mut bus = client.usb_io();
-        let mut node = bus.node(indices[0] as usize)?;
+        let mut node = bus.try_node(indices[0] as usize)?;
         let output = node.unique_output();
-        let source = output.current(command)?;
+        let source = output.try_current(command)?;
         copy_bytes(&source[..(dest_size as usize).min(62)], dest, dest_size)
     })
 }
@@ -925,11 +925,13 @@ pub unsafe extern "C" fn UsbIOPwmOutput_getCurrentDuties(output: *const c_void, 
     let dest = unsafe { abi::bytes_mut(dest, dest_size) };
     object(output, "UsbIOPwmOutput", -1, |client, indices| {
         let mut bus = client.usb_io();
-        let mut node = bus.node(indices[0] as usize)?;
+        let mut node = bus.try_node(indices[0] as usize)?;
         let output = node.pwm_output();
-        let count = (output.slot_count()? as usize).min(dest_size as usize);
-        let source =
-            output.current_duties()?.get(..count).ok_or_else(|| Error::logic("published PWM count exceeds buffer"))?;
+        let count = (output.try_slot_count()? as usize).min(dest_size as usize);
+        let source = output
+            .try_current_duties()?
+            .get(..count)
+            .ok_or_else(|| Error::logic("published PWM count exceeds buffer"))?;
         copy_bytes(source, dest, dest_size)
     })
 }
@@ -947,9 +949,9 @@ pub unsafe extern "C" fn UsbIOPwmOutput_setDuties(
     let duties = unsafe { abi::bytes(duties, slot_count) };
     request(output, "UsbIOPwmOutput", "UsbIOPwmRequest", None, |client, indices| {
         let mut bus = client.usb_io();
-        let mut node = bus.node(indices[0] as usize)?;
+        let mut node = bus.try_node(indices[0] as usize)?;
         let duties = duties.ok_or_else(|| Error::logic("duties is null or slotCount is out of range"))?;
-        node.pwm_output().set_duties(duties, abi::flag(force_update))
+        node.pwm_output().try_set_duties(duties, abi::flag(force_update))
     })
 }
 
@@ -966,9 +968,9 @@ pub unsafe extern "C" fn UsbIOUniqueOutput_set(
     let data = unsafe { abi::bytes(data, data_size) };
     request(output, "UsbIOUniqueOutput", "UsbIOUniqueRequest", None, |client, indices| {
         let mut bus = client.usb_io();
-        let mut node = bus.node(indices[0] as usize)?;
+        let mut node = bus.try_node(indices[0] as usize)?;
         let data = source_bytes(data, data_size, 62)?;
-        node.unique_output().set(command, data)
+        node.unique_output().try_set(command, data)
     })
 }
 
@@ -978,7 +980,7 @@ pub unsafe extern "C" fn UsbIOUniqueOutput_set(
 pub unsafe extern "C" fn CanPort_getTargetCount(port: *const c_void) -> i32 {
     object(port, "CanPort", 0, |client, indices| {
         let mut bus = client.can();
-        bus.port(indices[0] as usize)?.target_count().map(|count| count as i32)
+        bus.try_port(indices[0] as usize)?.try_target_count().map(|count| count as i32)
     })
 }
 
@@ -990,8 +992,8 @@ pub unsafe extern "C" fn CanPort_getTarget(port: *const c_void, target_index: i3
         let indices = api.handles.decode(port, "CanPort").unwrap_or([INVALID; 3]);
         let mut bus = api.client.can();
         let result = (|| {
-            let mut port = bus.port(indices[0] as usize)?;
-            port.target(target_index as usize).map(|_| [indices[0], target_index as u32, 0])
+            let mut port = bus.try_port(indices[0] as usize)?;
+            port.try_target(target_index as usize).map(|_| [indices[0], target_index as u32, 0])
         })();
         let indices = api.or_raise(result, [INVALID, INVALID, 0]);
         api.handles.get("CanTarget", indices)
@@ -1017,9 +1019,9 @@ pub unsafe extern "C" fn CanTarget_getProperty(target: *const c_void) -> *mut c_
         let indices = api.handles.decode(target, "CanTarget").unwrap_or([INVALID; 3]);
         let result = (|| {
             let mut bus = api.client.can();
-            let mut port = bus.port(indices[0] as usize)?;
-            let target = port.target(indices[1] as usize)?;
-            target.property().map(|_| ())
+            let mut port = bus.try_port(indices[0] as usize)?;
+            let target = port.try_target(indices[1] as usize)?;
+            target.try_property().map(|_| ())
         })();
         let valid = api.or_raise(result.map(|_| true), false);
         api.handles.get("CanProperty", if valid { indices } else { [INVALID; 3] })
@@ -1040,11 +1042,11 @@ pub unsafe extern "C" fn CanTarget_send(
     let data = unsafe { abi::bytes(data, data_size) };
     request(target, "CanTarget", "CanSendRequest", Some(command), |client, indices| {
         let mut bus = client.can();
-        let mut port = bus.port(indices[0] as usize)?;
-        let mut target = port.target(indices[1] as usize)?;
+        let mut port = bus.try_port(indices[0] as usize)?;
+        let mut target = port.try_target(indices[1] as usize)?;
 
         let data = source_bytes(data, data_size, 8)?;
-        target.send(command, data, priority)
+        target.try_send(command, data, priority)
     })
 }
 
@@ -1057,9 +1059,9 @@ pub unsafe extern "C" fn CanTargetProperty_valid(property: *const c_void) -> boo
             return Ok(false);
         }
         let mut bus = client.can();
-        let mut port = bus.port(indices[0] as usize)?;
-        let target = port.target(indices[1] as usize)?;
-        Ok(target.property()?.valid())
+        let mut port = bus.try_port(indices[0] as usize)?;
+        let target = port.try_target(indices[1] as usize)?;
+        Ok(target.try_property()?.valid())
     })
 }
 
@@ -1072,9 +1074,9 @@ pub unsafe extern "C" fn CanTargetProperty_getId(property: *const c_void) -> u16
             return Ok(0);
         }
         let mut bus = client.can();
-        let mut port = bus.port(indices[0] as usize)?;
-        let target = port.target(indices[1] as usize)?;
-        Ok(target.property()?.id() as u16)
+        let mut port = bus.try_port(indices[0] as usize)?;
+        let target = port.try_target(indices[1] as usize)?;
+        Ok(target.try_property()?.id() as u16)
     })
 }
 
@@ -1087,9 +1089,9 @@ pub unsafe extern "C" fn CanTargetProperty_getFirmRevision(property: *const c_vo
             return Ok(0);
         }
         let mut bus = client.can();
-        let mut port = bus.port(indices[0] as usize)?;
-        let target = port.target(indices[1] as usize)?;
-        Ok(target.property()?.firm_revision() as u16)
+        let mut port = bus.try_port(indices[0] as usize)?;
+        let target = port.try_target(indices[1] as usize)?;
+        Ok(target.try_property()?.firm_revision() as u16)
     })
 }
 
@@ -1102,9 +1104,9 @@ pub unsafe extern "C" fn CanTargetProperty_getFirmSum(property: *const c_void) -
             return Ok(0);
         }
         let mut bus = client.can();
-        let mut port = bus.port(indices[0] as usize)?;
-        let target = port.target(indices[1] as usize)?;
-        Ok(target.property()?.firm_sum())
+        let mut port = bus.try_port(indices[0] as usize)?;
+        let target = port.try_target(indices[1] as usize)?;
+        Ok(target.try_property()?.firm_sum())
     })
 }
 
@@ -1117,9 +1119,9 @@ pub unsafe extern "C" fn CanTargetProperty_getType(property: *const c_void) -> i
             return Ok(0);
         }
         let mut bus = client.can();
-        let mut port = bus.port(indices[0] as usize)?;
-        let target = port.target(indices[1] as usize)?;
-        Ok(target.property()?.target_type() as i32)
+        let mut port = bus.try_port(indices[0] as usize)?;
+        let target = port.try_target(indices[1] as usize)?;
+        Ok(target.try_property()?.target_type() as i32)
     })
 }
 
@@ -1132,9 +1134,9 @@ pub unsafe extern "C" fn CanTargetProperty_getProduct(property: *const c_void) -
             return Ok(u16cstr!("").as_ptr());
         }
         let mut bus = client.can();
-        let mut port = bus.port(indices[0] as usize)?;
-        let target = port.target(indices[1] as usize)?;
-        Ok(target.property()?.product().as_ptr())
+        let mut port = bus.try_port(indices[0] as usize)?;
+        let target = port.try_target(indices[1] as usize)?;
+        Ok(target.try_property()?.product().as_ptr())
     })
 }
 
@@ -1147,9 +1149,9 @@ pub unsafe extern "C" fn CanTargetProperty_getCustomChip(property: *const c_void
             return Ok(u16cstr!("").as_ptr());
         }
         let mut bus = client.can();
-        let mut port = bus.port(indices[0] as usize)?;
-        let target = port.target(indices[1] as usize)?;
-        Ok(target.property()?.custom_chip().as_ptr())
+        let mut port = bus.try_port(indices[0] as usize)?;
+        let target = port.try_target(indices[1] as usize)?;
+        Ok(target.try_property()?.custom_chip().as_ptr())
     })
 }
 
@@ -1159,9 +1161,9 @@ pub unsafe extern "C" fn CanTargetProperty_getCustomChip(property: *const c_void
 pub unsafe extern "C" fn CanAck_exists(ack: *const c_void) -> bool {
     object(ack, "CanAck", false, |client, indices| {
         let mut bus = client.can();
-        let mut port = bus.port(indices[0] as usize)?;
-        let target = port.target(indices[1] as usize)?;
-        target.ack(indices[2] as u8).exists()
+        let mut port = bus.try_port(indices[0] as usize)?;
+        let target = port.try_target(indices[1] as usize)?;
+        target.ack(indices[2] as u8).try_exists()
     })
 }
 
@@ -1171,9 +1173,9 @@ pub unsafe extern "C" fn CanAck_exists(ack: *const c_void) -> bool {
 pub unsafe extern "C" fn CanAck_isError(ack: *const c_void) -> bool {
     object(ack, "CanAck", false, |client, indices| {
         let mut bus = client.can();
-        let mut port = bus.port(indices[0] as usize)?;
-        let target = port.target(indices[1] as usize)?;
-        target.ack(indices[2] as u8).is_error()
+        let mut port = bus.try_port(indices[0] as usize)?;
+        let target = port.try_target(indices[1] as usize)?;
+        target.ack(indices[2] as u8).try_is_error()
     })
 }
 
@@ -1183,9 +1185,9 @@ pub unsafe extern "C" fn CanAck_isError(ack: *const c_void) -> bool {
 pub unsafe extern "C" fn CanAck_getDataSize(ack: *const c_void) -> i32 {
     object(ack, "CanAck", 0, |client, indices| {
         let mut bus = client.can();
-        let mut port = bus.port(indices[0] as usize)?;
-        let target = port.target(indices[1] as usize)?;
-        target.ack(indices[2] as u8).data_size().map(|value| value as i32)
+        let mut port = bus.try_port(indices[0] as usize)?;
+        let target = port.try_target(indices[1] as usize)?;
+        target.ack(indices[2] as u8).try_data_size().map(|value| value as i32)
     })
 }
 
@@ -1195,9 +1197,9 @@ pub unsafe extern "C" fn CanAck_getDataSize(ack: *const c_void) -> i32 {
 pub unsafe extern "C" fn CanAck_getErrorReport(ack: *const c_void) -> i32 {
     object(ack, "CanAck", 0, |client, indices| {
         let mut bus = client.can();
-        let mut port = bus.port(indices[0] as usize)?;
-        let target = port.target(indices[1] as usize)?;
-        target.ack(indices[2] as u8).error_report().map(|value| value as i32)
+        let mut port = bus.try_port(indices[0] as usize)?;
+        let target = port.try_target(indices[1] as usize)?;
+        target.ack(indices[2] as u8).try_error_report().map(|value| value as i32)
     })
 }
 
@@ -1216,10 +1218,10 @@ pub unsafe extern "C" fn CanAck_getData(ack: *const c_void, dest: *mut u8, dest_
     let dest = unsafe { abi::bytes_mut(dest, dest_size) };
     object(ack, "CanAck", -1, |client, indices| {
         let mut bus = client.can();
-        let mut port = bus.port(indices[0] as usize)?;
-        let target = port.target(indices[1] as usize)?;
+        let mut port = bus.try_port(indices[0] as usize)?;
+        let target = port.try_target(indices[1] as usize)?;
         let ack = target.ack(indices[2] as u8);
-        match ack.data()? {
+        match ack.try_data()? {
             Some(data) => copy_bytes(&data, dest, dest_size),
             None => Ok(-1),
         }
@@ -1239,7 +1241,7 @@ pub extern "C" fn Input_getSystem() -> *mut c_void {
 #[unsafe(no_mangle)]
 pub extern "C" fn Input_getPlayer(player_index: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.input().player(player_index as u32).map(|_| player_index as u32);
+        let result = api.client.input().try_player(player_index as u32).map(|_| player_index as u32);
         let selector = api.or_raise(result, INVALID);
         api.handles.get("InputUnit", [selector, 0, 0])
     })
@@ -1258,7 +1260,7 @@ pub extern "C" fn Output_getSystem() -> *mut c_void {
 #[unsafe(no_mangle)]
 pub extern "C" fn Output_getPlayer(player_index: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.output().player(player_index as u32).map(|_| player_index as u32);
+        let result = api.client.output().try_player(player_index as u32).map(|_| player_index as u32);
         let selector = api.or_raise(result, INVALID);
         api.handles.get("OutputUnit", [selector, 0, 0])
     })
@@ -1272,7 +1274,7 @@ pub unsafe extern "C" fn InputUnit_exists(unit: *const c_void, id_value: *const 
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", false, |client, indices| {
         let mut facade = client.input();
-        let unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
+        let unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
         Ok(unit.exists(id))
     })
 }
@@ -1285,8 +1287,8 @@ pub unsafe extern "C" fn InputUnit_getValue(unit: *const c_void, id_value: *cons
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", 0, |client, indices| {
         let mut facade = client.input();
-        let unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        unit.value(id)
+        let unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        unit.try_value(id)
     })
 }
 
@@ -1298,8 +1300,8 @@ pub unsafe extern "C" fn InputUnit_getDelta(unit: *const c_void, id_value: *cons
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", 0, |client, indices| {
         let mut facade = client.input();
-        let unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        unit.delta(id)
+        let unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        unit.try_delta(id)
     })
 }
 
@@ -1311,8 +1313,8 @@ pub unsafe extern "C" fn InputUnit_getDirectValue(unit: *const c_void, id_value:
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", 0, |client, indices| {
         let mut facade = client.input();
-        let unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        unit.direct_value(id)
+        let unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        unit.try_direct_value(id)
     })
 }
 
@@ -1324,8 +1326,8 @@ pub unsafe extern "C" fn InputUnit_getMinValue(unit: *const c_void, id_value: *c
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", 0, |client, indices| {
         let mut facade = client.input();
-        let unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        unit.min_value(id)
+        let unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        unit.try_min_value(id)
     })
 }
 
@@ -1337,8 +1339,8 @@ pub unsafe extern "C" fn InputUnit_getMaxValue(unit: *const c_void, id_value: *c
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", 0, |client, indices| {
         let mut facade = client.input();
-        let unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        unit.max_value(id)
+        let unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        unit.try_max_value(id)
     })
 }
 
@@ -1350,8 +1352,8 @@ pub unsafe extern "C" fn InputUnit_getSwitchFlipDelta(unit: *const c_void, id_va
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", -1, |client, indices| {
         let mut facade = client.input();
-        let unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        unit.switch_flip_delta(id, abi::flag(to_on)).map(|value| value as i32)
+        let unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        unit.try_switch_flip_delta(id, abi::flag(to_on)).map(|value| value as i32)
     })
 }
 
@@ -1363,7 +1365,7 @@ pub unsafe extern "C" fn OutputUnit_exists(unit: *const c_void, id_value: *const
     let id = unsafe { id(id_value) };
     object(unit, "OutputUnit", false, |client, indices| {
         let mut facade = client.output();
-        let unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
+        let unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
         Ok(unit.exists(id))
     })
 }
@@ -1376,8 +1378,8 @@ pub unsafe extern "C" fn OutputUnit_getCurrentValue(unit: *const c_void, id_valu
     let id = unsafe { id(id_value) };
     object(unit, "OutputUnit", 0, |client, indices| {
         let mut facade = client.output();
-        let unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        unit.current_value(id)
+        let unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        unit.try_current_value(id)
     })
 }
 
@@ -1389,8 +1391,8 @@ pub unsafe extern "C" fn OutputUnit_getMinValue(unit: *const c_void, id_value: *
     let id = unsafe { id(id_value) };
     object(unit, "OutputUnit", 0, |client, indices| {
         let mut facade = client.output();
-        let unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        unit.min_value(id)
+        let unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        unit.try_min_value(id)
     })
 }
 
@@ -1402,8 +1404,8 @@ pub unsafe extern "C" fn OutputUnit_getMaxValue(unit: *const c_void, id_value: *
     let id = unsafe { id(id_value) };
     object(unit, "OutputUnit", 0, |client, indices| {
         let mut facade = client.output();
-        let unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        unit.max_value(id)
+        let unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        unit.try_max_value(id)
     })
 }
 
@@ -1415,8 +1417,8 @@ pub unsafe extern "C" fn OutputUnit_setValue(unit: *const c_void, id_value: *con
     let id = unsafe { id(id_value) };
     object(unit, "OutputUnit", (), |client, indices| {
         let mut facade = client.output();
-        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        unit.set_value(id, value, abi::flag(force_update))
+        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        unit.try_set_value(id, value, abi::flag(force_update))
     })
 }
 
@@ -1428,8 +1430,8 @@ pub unsafe extern "C" fn SwitchInput_isOn(unit: *const c_void, id_value: *const 
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", false, |client, indices| {
         let mut facade = client.input();
-        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        Ok(unit.switch_input(id)?.is_on())
+        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        Ok(unit.try_switch_input(id)?.is_on())
     })
 }
 
@@ -1441,8 +1443,8 @@ pub unsafe extern "C" fn SwitchInput_isOnNow(unit: *const c_void, id_value: *con
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", false, |client, indices| {
         let mut facade = client.input();
-        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        Ok(unit.switch_input(id)?.is_on_now())
+        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        Ok(unit.try_switch_input(id)?.is_on_now())
     })
 }
 
@@ -1454,8 +1456,8 @@ pub unsafe extern "C" fn SwitchInput_isOffNow(unit: *const c_void, id_value: *co
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", false, |client, indices| {
         let mut facade = client.input();
-        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        Ok(unit.switch_input(id)?.is_off_now())
+        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        Ok(unit.try_switch_input(id)?.is_off_now())
     })
 }
 
@@ -1467,8 +1469,8 @@ pub unsafe extern "C" fn SwitchInput_isFlipNow(unit: *const c_void, id_value: *c
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", false, |client, indices| {
         let mut facade = client.input();
-        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        Ok(unit.switch_input(id)?.is_flip_now())
+        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        Ok(unit.try_switch_input(id)?.is_flip_now())
     })
 }
 
@@ -1480,8 +1482,8 @@ pub unsafe extern "C" fn SwitchInput_hasOnNow(unit: *const c_void, id_value: *co
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", false, |client, indices| {
         let mut facade = client.input();
-        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        Ok(unit.switch_input(id)?.has_on_now())
+        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        Ok(unit.try_switch_input(id)?.has_on_now())
     })
 }
 
@@ -1493,8 +1495,8 @@ pub unsafe extern "C" fn SwitchInput_hasOffNow(unit: *const c_void, id_value: *c
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", false, |client, indices| {
         let mut facade = client.input();
-        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        Ok(unit.switch_input(id)?.has_off_now())
+        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        Ok(unit.try_switch_input(id)?.has_off_now())
     })
 }
 
@@ -1506,8 +1508,8 @@ pub unsafe extern "C" fn SwitchInput_hasFlipNow(unit: *const c_void, id_value: *
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", false, |client, indices| {
         let mut facade = client.input();
-        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        Ok(unit.switch_input(id)?.has_flip_now())
+        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        Ok(unit.try_switch_input(id)?.has_flip_now())
     })
 }
 
@@ -1519,8 +1521,8 @@ pub unsafe extern "C" fn SwitchInput_getFlipDelta(unit: *const c_void, id_value:
     let id = unsafe { id(id_value) };
     object(unit, "InputUnit", -1, |client, indices| {
         let mut facade = client.input();
-        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        Ok(unit.switch_input(id)?.flip_delta(abi::flag(to_on)) as i32)
+        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        Ok(unit.try_switch_input(id)?.flip_delta(abi::flag(to_on)) as i32)
     })
 }
 
@@ -1538,8 +1540,8 @@ pub unsafe extern "C" fn SwitchOutput_set(
     let id = unsafe { id(id_value) };
     object(unit, "OutputUnit", (), |client, indices| {
         let mut facade = client.output();
-        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        unit.switch_output(id)?.set(bit_index as usize, abi::flag(on), abi::flag(force_update))
+        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        unit.try_switch_output(id)?.try_set(bit_index as usize, abi::flag(on), abi::flag(force_update))
     })
 }
 
@@ -1556,8 +1558,8 @@ pub unsafe extern "C" fn SwitchOutput_reset(
     let id = unsafe { id(id_value) };
     object(unit, "OutputUnit", (), |client, indices| {
         let mut facade = client.output();
-        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        unit.switch_output(id)?.reset(bit_index as usize, abi::flag(force_update))
+        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        unit.try_switch_output(id)?.try_reset(bit_index as usize, abi::flag(force_update))
     })
 }
 
@@ -1569,8 +1571,8 @@ pub unsafe extern "C" fn SwitchOutput_isCurrentOn(unit: *const c_void, id_value:
     let id = unsafe { id(id_value) };
     object(unit, "OutputUnit", false, |client, indices| {
         let mut facade = client.output();
-        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
-        Ok(unit.switch_output(id)?.is_current_on(bit_index as usize))
+        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
+        Ok(unit.try_switch_output(id)?.is_current_on(bit_index as usize))
     })
 }
 
@@ -1588,13 +1590,13 @@ pub unsafe extern "C" fn AnalogInput_getValue(
     endpoints(min_value, max_value);
     object(unit, "InputUnit", min_value, |client, indices| {
         let mut facade = client.input();
-        let unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
+        let unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
         if !unit.exists(id) {
             return Ok(min_value);
         }
-        let value = unit.value(id)? as f64;
-        let min = unit.min_value(id)? as f64;
-        let max = unit.max_value(id)? as f64;
+        let value = unit.try_value(id)? as f64;
+        let min = unit.try_min_value(id)? as f64;
+        let max = unit.try_max_value(id)? as f64;
         Ok(if min == max { min_value } else { min_value + (value - min) * (max_value - min_value) / (max - min) })
     })
 }
@@ -1613,13 +1615,13 @@ pub unsafe extern "C" fn AnalogInput_getDelta(
     endpoints(min_value, max_value);
     object(unit, "InputUnit", 0.0, |client, indices| {
         let mut facade = client.input();
-        let unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
+        let unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
         if !unit.exists(id) {
             return Ok(0.0);
         }
-        let delta = unit.delta(id)? as f64;
-        let min = unit.min_value(id)? as f64;
-        let max = unit.max_value(id)? as f64;
+        let delta = unit.try_delta(id)? as f64;
+        let min = unit.try_min_value(id)? as f64;
+        let max = unit.try_max_value(id)? as f64;
         Ok(if min == max { 0.0 } else { delta * (max_value - min_value) / (max - min) })
     })
 }
@@ -1638,16 +1640,16 @@ pub unsafe extern "C" fn AnalogOutput_getCurrentValue(
     endpoints(min_value, max_value);
     object(unit, "OutputUnit", min_value, |client, indices| {
         let mut facade = client.output();
-        let unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
+        let unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
         if !unit.exists(id) {
             return Ok(min_value);
         }
-        let min = unit.min_value(id)?;
-        let max = unit.max_value(id)?;
+        let min = unit.try_min_value(id)?;
+        let max = unit.try_max_value(id)?;
         if min == max {
             return Ok(min_value);
         }
-        let current = unit.current_value(id)?;
+        let current = unit.try_current_value(id)?;
         let numerator = (current as i32).wrapping_sub(min as i32);
         let denominator = (max as i32).wrapping_sub(min as i32);
         Ok(min_value + f64::from(numerator) * (max_value - min_value) / f64::from(denominator))
@@ -1670,12 +1672,12 @@ pub unsafe extern "C" fn AnalogOutput_setValue(
     endpoints(min_value, max_value);
     object(unit, "OutputUnit", (), |client, indices| {
         let mut facade = client.output();
-        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.player(indices[0])? };
+        let mut unit = if indices[0] == INVALID { facade.system() } else { facade.try_player(indices[0])? };
         if !unit.exists(id) {
             return Ok(());
         }
-        let min = unit.min_value(id)?;
-        let max = unit.max_value(id)?;
+        let min = unit.try_min_value(id)?;
+        let max = unit.try_max_value(id)?;
         let native = if min_value == max_value {
             min
         } else {
@@ -1685,6 +1687,6 @@ pub unsafe extern "C" fn AnalogOutput_setValue(
             let integer = if (-2_147_483_648.0..2_147_483_648.0).contains(&scaled) { scaled as i32 } else { i32::MIN };
             i64::from(integer as u32)
         };
-        unit.set_value(id, native, abi::flag(force_update))
+        unit.try_set_value(id, native, abi::flag(force_update))
     })
 }

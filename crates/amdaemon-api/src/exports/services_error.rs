@@ -18,12 +18,12 @@ fn error_value<R>(
     if let Some([index, _, _]) = api.handles.decode(handle, "ErrorHistory") {
         let service = api.client.error();
         let log = service.log();
-        return log.history_item(index).map_or(fallback, read);
+        return log.try_history_item(index).map_or(fallback, read);
     }
     if let Some([index, _, _]) = api.handles.decode(handle, "ErrorSystemHistory") {
         let service = api.client.error();
         let log = service.log();
-        return log.system_history_item(index).map_or(fallback, read);
+        return log.try_system_history_item(index).map_or(fallback, read);
     }
     if let Some([selector, _, _]) = api.handles.decode(handle, "NetworkErrorInfo") {
         let network = api.client.network();
@@ -32,8 +32,8 @@ fn error_value<R>(
     }
     if let Some([index, _, _]) = api.handles.decode(handle, "AimeErrorInfo") {
         let aime = api.client.aime();
-        if let Ok(error) = aime.error_info(index as usize) {
-            return error.base().map_or(fallback, read);
+        if let Ok(error) = aime.try_error_info(index as usize) {
+            return error.try_base().map_or(fallback, read);
         }
     }
     fallback
@@ -41,10 +41,10 @@ fn error_value<R>(
 
 fn error_times(api: &mut state::Api, handle: *const c_void) -> Option<amdaemon_client::ErrorTimesItem> {
     if let Some([index, _, _]) = api.handles.decode(handle, "ErrorTimes") {
-        return api.client.error().log().times_item(index).ok();
+        return api.client.error().log().try_times_item(index).ok();
     }
     if let Some([number, _, _]) = api.handles.decode(handle, "ErrorTimesNumber") {
-        return api.client.error().log().find_times_item(number).ok();
+        return api.client.error().log().try_find_times_item(number).ok();
     }
     None
 }
@@ -125,7 +125,7 @@ pub unsafe extern "C" fn ErrorInfo_toString(info: *const c_void) -> *const u16 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ErrorLog_findTimesItem(_log: *const c_void, number: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.error().log().find_times_item(number as u32).map(|_| ());
+        let result = api.client.error().log().try_find_times_item(number as u32).map(|_| ());
         let valid = api.or_raise(result.map(|()| true), false);
         api.handles.get(if valid { "ErrorTimesNumber" } else { "NoErrorTimes" }, [number as u32, 0, 0])
     })
@@ -137,7 +137,7 @@ pub unsafe extern "C" fn ErrorLog_findTimesItem(_log: *const c_void, number: i32
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ErrorLog_getHistoryItem(_log: *const c_void, index: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.error().log().history_item(index as u32).map(|_| ());
+        let result = api.client.error().log().try_history_item(index as u32).map(|_| ());
         let valid = api.or_raise(result.map(|()| true), false);
         api.handles.get(if valid { "ErrorHistory" } else { "NoErrorInfo" }, [index as u32, 0, 0])
     })
@@ -157,7 +157,7 @@ pub unsafe extern "C" fn ErrorLog_getHistoryItemCount(_log: *const c_void) -> i3
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ErrorLog_getSystemHistoryItem(_log: *const c_void, index: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.error().log().system_history_item(index as u32).map(|_| ());
+        let result = api.client.error().log().try_system_history_item(index as u32).map(|_| ());
         let valid = api.or_raise(result.map(|()| true), false);
         api.handles.get(if valid { "ErrorSystemHistory" } else { "NoErrorInfo" }, [index as u32, 0, 0])
     })
@@ -177,7 +177,7 @@ pub unsafe extern "C" fn ErrorLog_getSystemHistoryItemCount(_log: *const c_void)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ErrorLog_getTimesItem(_log: *const c_void, index: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.error().log().times_item(index as u32).map(|_| ());
+        let result = api.client.error().log().try_times_item(index as u32).map(|_| ());
         let valid = api.or_raise(result.map(|()| true), false);
         api.handles.get(if valid { "ErrorTimes" } else { "NoErrorTimes" }, [index as u32, 0, 0])
     })
@@ -225,7 +225,7 @@ pub extern "C" fn Error_canReset() -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn Error_clearLog() -> bool {
     state::with(|api| {
-        let result = api.client.error().clear_log();
+        let result = api.client.error().try_clear_log();
         api.or_raise(result, false)
     })
 }
@@ -243,7 +243,7 @@ pub extern "C" fn Error_getLog() -> *mut c_void {
 #[unsafe(no_mangle)]
 pub extern "C" fn Error_reset() -> bool {
     state::with(|api| {
-        let result = api.client.error().reset();
+        let result = api.client.error().try_reset();
         api.or_raise(result, false)
     })
 }
@@ -251,7 +251,7 @@ pub extern "C" fn Error_reset() -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn Error_set(number: i32, subNumber: i32) -> bool {
     state::with(|api| {
-        let result = api.client.error().set(number as u32, subNumber as u32);
+        let result = api.client.error().try_set(number as u32, subNumber as u32);
         api.or_raise(result, false)
     })
 }

@@ -121,6 +121,8 @@ pub(crate) struct Api {
     requests: HashMap<HandleKey, RequestState>,
     /// `Core_setExceptionHook_register` was called (and not reset).
     exception_hook: bool,
+    /// Errors the library raised through its hook during the running export, awaiting [`Api::raise`].
+    raised: Rc<RefCell<Vec<Error>>>,
     exceptions: VecDeque<Box<ExceptionRecord>>,
     /// The shared string buffer: valid until the next export that returns text through it.
     text: U16CString,
@@ -134,6 +136,7 @@ impl Api {
             payment: PaymentBridge::default(),
             requests: HashMap::new(),
             exception_hook: false,
+            raised: Rc::default(),
             exceptions: VecDeque::new(),
             text: U16CString::new(),
         }
@@ -224,13 +227,16 @@ unsafe impl Send for Global {}
 
 static GLOBAL: Mutex<Global> = Mutex::new(Global(None));
 
-/// Runs `f` with the process-wide [`Api`], creating it on the first call, then raises the errors the client
-/// collected while it ran.
+/// Runs `f` with the process-wide [`Api`], creating it on the first call, then raises the errors the client's
+/// exception hook saw while it ran. The hook is per thread, so every call registers it.
 pub(crate) fn with<R>(f: impl FnOnce(&mut Api) -> R) -> R {
     let mut global = GLOBAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let api = global.0.get_or_insert_with(|| Box::new(Api::new()));
+    let raised = Rc::clone(&api.raised);
+    Client::set_exception_hook(move |error| raised.borrow_mut().push(error.clone()));
     let result = f(api);
-    for error in api.client.take_errors() {
+    let raised = std::mem::take(&mut *api.raised.borrow_mut());
+    for error in raised {
         api.raise(error);
     }
     result

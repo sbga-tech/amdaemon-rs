@@ -7,8 +7,9 @@
 //! facades. [`Client::is_ready`] turns true once the daemon's Manager runs and a ServerIO packet arrived.
 //!
 //! Requests either wait for the daemon's answer (blocking calls return the result) or return a
-//! [`RequestState`] to poll. An operation that fails returns [`Error`]; failures found while the library runs on
-//! its own are drained with [`Client::take_errors`].
+//! [`RequestState`] to poll. Every failure goes through the hook registered with [`Client::set_exception_hook`]
+//! (`0x567830`); a returning hook lets the facade that raised return its library fallback, and each facade
+//! documents it. The `try_` variants return the [`Error`] instead.
 //!
 //! [`Client::connect`] uses the platform's clocks and the original's exchange (`amdipc`) on the platform's IPC
 //! objects; [`Client::new`] takes any other clock and [`amdaemon_proto::transport::ClientTransport`].
@@ -45,6 +46,7 @@ mod time;
 mod usb_device;
 mod usb_io;
 mod version;
+mod zero;
 
 pub use abaas::Log as AbaasLog;
 pub use aime::{Aime, AimeCampaignInfo, AimeCampaignProgress, AimeErrorInfo, AimeResult, AimeUnit};

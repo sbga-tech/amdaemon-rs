@@ -16,6 +16,7 @@ const MICROS_PER_SECOND: u64 = 1_000_000;
 const MICROS_PER_DAY: u64 = 86_400 * MICROS_PER_SECOND;
 /// Seconds from 0001-01-01 to the Unix epoch.
 const UNIX_EPOCH_SECONDS: i64 = 62_135_596_800;
+const MAX_DAY: u64 = u64::MAX / MICROS_PER_DAY;
 
 /// Calendar parts of a [`DateTime`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,7 +78,14 @@ impl DateTime {
     }
 
     /// `make(year, month, day, hour, minute, second, millisecond, microsecond)` (`0x59C1C0`).
-    pub fn from_parts(parts: DateParts) -> Result<Self, Error> {
+    pub fn from_parts(parts: DateParts) -> Self {
+        Self::try_from_parts(parts).unwrap_or_else(|error| {
+            crate::error::raise(error);
+            Self::parts_fallback(parts)
+        })
+    }
+
+    pub fn try_from_parts(parts: DateParts) -> Result<Self, Error> {
         let DateParts { year, month, day, hour, minute, second, millisecond, microsecond } = parts;
         let year = u64::from(year);
         if year == 0 || !(1..=12).contains(&month) || day == 0 || day > month_length(year, month) {
@@ -134,7 +142,14 @@ impl DateTime {
     }
 
     /// `make(time_t, utc)` (`0x59C3F0`): Unix seconds as a UTC value, or converted to local time by `clock`.
-    pub fn from_unix(clock: &dyn Clock, seconds: i64, utc: bool) -> Result<Self, Error> {
+    pub fn from_unix(clock: &dyn Clock, seconds: i64, utc: bool) -> Self {
+        Self::try_from_unix(clock, seconds, utc).unwrap_or_else(|error| {
+            crate::error::raise(error);
+            Self::out_of_range(seconds)
+        })
+    }
+
+    pub fn try_from_unix(clock: &dyn Clock, seconds: i64, utc: bool) -> Result<Self, Error> {
         Self::from_unix_micros(clock, seconds, 0, utc)
     }
 
@@ -152,7 +167,11 @@ impl DateTime {
 
     /// Reinterprets a local value as UTC (`0x59D9F0`): `clock`'s `mktime` with the DST flag left to the zone
     /// rules, the subsecond microseconds kept.
-    pub fn local_to_utc(self, clock: &dyn Clock) -> Result<Self, Error> {
+    pub fn local_to_utc(self, clock: &dyn Clock) -> Self {
+        crate::error::or(self.try_local_to_utc(clock), self)
+    }
+
+    pub fn try_local_to_utc(self, clock: &dyn Clock) -> Result<Self, Error> {
         let p = self.parts();
         let local = WallTime {
             year: u16::try_from(p.year).map_err(|_| Error::logic("the time cannot be converted"))?,
@@ -167,13 +186,27 @@ impl DateTime {
     }
 
     /// Reinterprets a UTC value as local time (`0x59DB90`), converted by `clock`.
-    pub fn utc_to_local(self, clock: &dyn Clock) -> Result<Self, Error> {
+    pub fn utc_to_local(self, clock: &dyn Clock) -> Self {
+        self.try_utc_to_local(clock).unwrap_or_else(|error| {
+            crate::error::raise(error);
+            Self::out_of_range((self.0 / MICROS_PER_SECOND) as i64 - UNIX_EPOCH_SECONDS)
+        })
+    }
+
+    pub fn try_utc_to_local(self, clock: &dyn Clock) -> Result<Self, Error> {
         let seconds = (self.0 / MICROS_PER_SECOND) as i64 - UNIX_EPOCH_SECONDS;
         Self::from_unix_micros(clock, seconds, self.0 % MICROS_PER_SECOND, false)
     }
 
     /// `self + span`; an out-of-range result is an error.
-    pub fn checked_add(self, span: TimeSpan) -> Result<Self, Error> {
+    pub fn add(self, span: TimeSpan) -> Self {
+        self.try_add(span).unwrap_or_else(|error| {
+            crate::error::raise(error);
+            Self(if span.0 < 0 { 0 } else { u64::MAX })
+        })
+    }
+
+    pub fn try_add(self, span: TimeSpan) -> Result<Self, Error> {
         self.0
             .checked_add_signed(span.0)
             .map(Self)
@@ -181,10 +214,48 @@ impl DateTime {
     }
 
     /// `self - other`; a span beyond `i64` is an error.
-    pub fn checked_span_since(self, other: Self) -> Result<TimeSpan, Error> {
+    pub fn span_since(self, other: Self) -> TimeSpan {
+        self.try_span_since(other).unwrap_or_else(|error| {
+            crate::error::raise(error);
+            TimeSpan(if self < other { i64::MIN } else { i64::MAX })
+        })
+    }
+
+    pub fn try_span_since(self, other: Self) -> Result<TimeSpan, Error> {
         i64::try_from(i128::from(self.0) - i128::from(other.0))
             .map(TimeSpan)
             .map_err(|_| Error::logic("the span is beyond the representable range"))
+    }
+
+    /// The result a failed `make` returns (`0x59FFB0`): zero below the representable range, the maximum above it.
+    fn out_of_range(seconds: i64) -> Self {
+        Self(if seconds.saturating_add(UNIX_EPOCH_SECONDS) < 0 { 0 } else { u64::MAX })
+    }
+
+    /// The result a failed `make(year, month, ...)` returns (`0x59FD20`): zero below year 1, the maximum above the
+    /// last representable year, else the date's valid part with an invalid time reset to midnight, an invalid month
+    /// or day reset to January 1, and a range overflow the maximum.
+    fn parts_fallback(parts: DateParts) -> Self {
+        let year = u64::from(parts.year);
+        if year == 0 {
+            return Self(0);
+        }
+        if days_before_year(year) > MAX_DAY {
+            return Self(u64::MAX);
+        }
+        let date_valid =
+            (1..=12).contains(&parts.month) && parts.day != 0 && parts.day <= month_length(year, parts.month);
+        let time_valid = parts.hour <= 47
+            && parts.minute <= 59
+            && parts.second <= 59
+            && parts.millisecond <= 999
+            && parts.microsecond <= 999;
+        let (month, day) = if date_valid { (parts.month, parts.day) } else { (1, 1) };
+        let midnight =
+            DateParts { year: parts.year, month, day, hour: 0, minute: 0, second: 0, millisecond: 0, microsecond: 0 };
+        let valid =
+            if date_valid && time_valid { DateParts { year: parts.year, month, day, ..parts } } else { midnight };
+        Self::try_from_parts(valid).unwrap_or(Self(u64::MAX))
     }
 
     /// `0x59FFB0`: Unix `seconds` plus `micros` (`< 1_000_000`), as UTC or converted to local time by `clock`.
@@ -200,7 +271,7 @@ impl DateTime {
             let local = clock
                 .local_from_unix(seconds)
                 .ok_or_else(|| Error::logic("the time cannot be converted to local time"))?;
-            Self::from_parts(DateParts {
+            Self::try_from_parts(DateParts {
                 year: u32::from(local.year),
                 month: u32::from(local.month),
                 day: u32::from(local.day),

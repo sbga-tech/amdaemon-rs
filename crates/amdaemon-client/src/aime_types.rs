@@ -71,14 +71,22 @@ impl AccessCode {
         amdaemon_proto::schema::aime::AccessCode(self.0).is_valid_bcd()
     }
     /// Copies and validates raw bytes. The native returning-hook fallback preserves the supplied invalid bytes.
-    pub fn make(values: [u8; 10]) -> Result<Self, Error> {
+    pub fn make(values: [u8; 10]) -> Self {
+        crate::error::or(Self::try_make(values), Self(values))
+    }
+
+    pub fn try_make(values: [u8; 10]) -> Result<Self, Error> {
         let code = Self(values);
         if code.valid() { Ok(code) } else { Err(Error::logic("the access-code bytes are not decimal BCD")) }
     }
     /// Parses UTF-16 through its first NUL. The native returning-hook fallback is FF×10.
     /// With no separator only ASCII space/tab are skipped. A specified separator follows the native
     /// persistent separator flag, so a second complete separator is rejected even after intervening digits.
-    pub fn parse(src: &U16Str, separator: Option<&U16Str>) -> Result<Self, Error> {
+    pub fn parse(src: &U16Str, separator: Option<&U16Str>) -> Self {
+        crate::error::or(Self::try_parse(src, separator), Self([0xFF; 10]))
+    }
+
+    pub fn try_parse(src: &U16Str, separator: Option<&U16Str>) -> Result<Self, Error> {
         Self::parse_inner(src, separator).map_err(Error::logic)
     }
     /// Checks the exact native parser without raising an error or allocating diagnostic storage.
@@ -132,7 +140,11 @@ impl AccessCode {
         Ok(code)
     }
     /// Extracts a raw nibble without first validating BCD. Out-of-range Logic fallback is zero.
-    pub fn digit(self, index: usize) -> Result<u8, Error> {
+    pub fn digit(self, index: usize) -> u8 {
+        crate::error::or(self.try_digit(index), 0)
+    }
+
+    pub fn try_digit(self, index: usize) -> Result<u8, Error> {
         if index >= Self::DIGIT_COUNT {
             return Err(Error::logic("the access-code digit index is out of range"));
         }
@@ -319,7 +331,11 @@ error_ids! {
 impl AimeErrorId {
     /// Category helper inferred from the later DLL. Unknown ids raise Logic; native fallback is Unknown.
     /// This must not replace the published category returned by `AimeErrorInfo::category`.
-    pub fn category(self) -> Result<AimeErrorCategory, Error> {
+    pub fn category(self) -> AimeErrorCategory {
+        crate::error::or(self.try_category(), AimeErrorCategory::Unknown)
+    }
+
+    pub fn try_category(self) -> Result<AimeErrorCategory, Error> {
         Ok(match self.0 {
             0 => AimeErrorCategory::None,
             4..=7 | 11 | 14 | 17 | 18 | 23..=29 => AimeErrorCategory::Warning,

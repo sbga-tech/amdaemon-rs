@@ -29,6 +29,9 @@ pub struct ErrorInfo<'a> {
 }
 
 impl<'a> ErrorInfo<'a> {
+    pub(crate) fn none() -> ErrorInfo<'static> {
+        ErrorInfo { data: ErrorData::access_prefix(crate::zero::block()).expect("zero block").0 }
+    }
     pub(crate) fn from_data(data: ErrorDataRef<'a>) -> Self {
         Self { data }
     }
@@ -202,7 +205,11 @@ impl ErrorService<'_> {
     }
     /// Set an error, waiting for completion. Existing errors are not replaced. Original exception-hook
     /// fallback: false for invalid number/subnumber (1..=65535 and 0..=999).
-    pub fn set(&mut self, number: u32, sub_number: u32) -> Result<bool, Error> {
+    pub fn set(&mut self, number: u32, sub_number: u32) -> bool {
+        crate::error::or(self.try_set(number, sub_number), false)
+    }
+
+    pub fn try_set(&mut self, number: u32, sub_number: u32) -> Result<bool, Error> {
         validate_number(number)?;
         if sub_number > 999 {
             return Err(Error::logic("error subnumber is greater than 999"));
@@ -217,7 +224,11 @@ impl ErrorService<'_> {
         self.request(1, info)
     }
     /// Reset a resettable error, waiting for completion; the local copy clears only on success.
-    pub fn reset(&mut self) -> Result<bool, Error> {
+    pub fn reset(&mut self) -> bool {
+        crate::error::or(self.try_reset(), false)
+    }
+
+    pub fn try_reset(&mut self) -> Result<bool, Error> {
         if !self.can_reset() {
             return Ok(false);
         }
@@ -229,7 +240,11 @@ impl ErrorService<'_> {
     }
     /// Clear daemon logs with task 2. Blocking behavior inferred from DLL `0x1800A2940`.
     /// Original returning-hook fallback when not ready: false.
-    pub fn clear_log(&mut self) -> Result<bool, Error> {
+    pub fn clear_log(&mut self) -> bool {
+        crate::error::or(self.try_clear_log(), false)
+    }
+
+    pub fn try_clear_log(&mut self) -> Result<bool, Error> {
         self.request(2, Info::default())
     }
     /// Read-only daemon histories.
@@ -266,7 +281,11 @@ impl ErrorLog<'_> {
         received!(self.client.server(), error).system_history().count()
     }
     /// History row. Original returning-hook fallback: the no-error adapter.
-    pub fn history_item(&self, index: u32) -> Result<ErrorInfo<'_>, Error> {
+    pub fn history_item(&self, index: u32) -> ErrorInfo<'_> {
+        crate::error::or(self.try_history_item(index), ErrorInfo::none())
+    }
+
+    pub fn try_history_item(&self, index: u32) -> Result<ErrorInfo<'_>, Error> {
         let history = received!(self.client.server(), error).history();
         if index >= history.count() {
             return Err(Error::logic("error history index is out of range"));
@@ -278,7 +297,11 @@ impl ErrorLog<'_> {
             .ok_or_else(|| Error::logic("error history index exceeds wire storage"))
     }
     /// Occurrence row. Original returning-hook fallback: a zero counter.
-    pub fn times_item(&self, index: u32) -> Result<ErrorTimesItem, Error> {
+    pub fn times_item(&self, index: u32) -> ErrorTimesItem {
+        crate::error::or(self.try_times_item(index), ErrorTimesItem { number: 0, times: 0 })
+    }
+
+    pub fn try_times_item(&self, index: u32) -> Result<ErrorTimesItem, Error> {
         let times = received!(self.client.server(), error).times();
         if index >= times.count() {
             return Err(Error::logic("error times index is out of range"));
@@ -291,7 +314,11 @@ impl ErrorLog<'_> {
     }
     /// First counter for `number`; a missing number yields the zero counter without an error.
     /// Invalid-number returning-hook fallback: the same zero counter.
-    pub fn find_times_item(&self, number: u32) -> Result<ErrorTimesItem, Error> {
+    pub fn find_times_item(&self, number: u32) -> ErrorTimesItem {
+        crate::error::or(self.try_find_times_item(number), ErrorTimesItem { number: 0, times: 0 })
+    }
+
+    pub fn try_find_times_item(&self, number: u32) -> Result<ErrorTimesItem, Error> {
         validate_number(number)?;
         let times = received!(self.client.server(), error).times();
         Ok(times
@@ -302,7 +329,11 @@ impl ErrorLog<'_> {
             .map_or(ErrorTimesItem { number: 0, times: 0 }, |item| item.copy_into()))
     }
     /// System history row. Original returning-hook fallback: the no-error adapter.
-    pub fn system_history_item(&self, index: u32) -> Result<ErrorInfo<'_>, Error> {
+    pub fn system_history_item(&self, index: u32) -> ErrorInfo<'_> {
+        crate::error::or(self.try_system_history_item(index), ErrorInfo::none())
+    }
+
+    pub fn try_system_history_item(&self, index: u32) -> Result<ErrorInfo<'_>, Error> {
         let history = received!(self.client.server(), error).system_history();
         if index >= history.count() {
             return Err(Error::logic("system error history index is out of range"));

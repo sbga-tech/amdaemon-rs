@@ -183,7 +183,11 @@ impl Network<'_> {
     /// Submit TestStart and wait for its acceptance response, not for all checkers to finish.
     /// Target thunk `0x440791` resolves to blocking wrapper `0x59A9D0`.
     /// Not-ready returning-hook fallback: false.
-    pub fn start_test(&mut self) -> Result<bool, Error> {
+    pub fn start_test(&mut self) -> bool {
+        crate::error::or(self.try_start_test(), false)
+    }
+
+    pub fn try_start_test(&mut self) -> Result<bool, Error> {
         if !self.can_start_test() {
             return Ok(false);
         }
@@ -260,7 +264,11 @@ impl NetworkTestInfo<'_> {
         self.data().items().iter().filter(|item| item.available()).count() as u32
     }
     /// Nth enabled checker in enum order. DLL `0x180042D00` inference; invalid-index returning-hook fallback: 0.
-    pub fn available_item(&self, index: u32) -> Result<NetworkTestItem, Error> {
+    pub fn available_item(&self, index: u32) -> NetworkTestItem {
+        crate::error::or(self.try_available_item(index), NetworkTestItem::IpAddress)
+    }
+
+    pub fn try_available_item(&self, index: u32) -> Result<NetworkTestItem, Error> {
         self.data()
             .items()
             .iter()
@@ -271,23 +279,43 @@ impl NetworkTestInfo<'_> {
             .ok_or_else(|| Error::logic("available network test item index is out of range"))
     }
     /// Availability; invalid-item returning-hook fallback: false.
-    pub fn is_available_item(&self, item: u32) -> Result<bool, Error> {
+    pub fn is_available_item(&self, item: u32) -> bool {
+        crate::error::or(self.try_is_available_item(item), false)
+    }
+
+    pub fn try_is_available_item(&self, item: u32) -> Result<bool, Error> {
         Ok(self.item(item)?.available())
     }
     /// State; invalid-item returning-hook fallback: Idle (0).
-    pub fn state(&self, item: u32) -> Result<NetworkTestState, Error> {
+    pub fn state(&self, item: u32) -> NetworkTestState {
+        crate::error::or(self.try_state(item), NetworkTestState::Idle)
+    }
+
+    pub fn try_state(&self, item: u32) -> Result<NetworkTestState, Error> {
         Ok(self.item(item)?.state())
     }
     /// Running checker predicate, inferred from DLL `NetworkTestInfo_isBusy`.
-    pub fn is_busy(&self, item: u32) -> Result<bool, Error> {
-        Ok(self.state(item)? == NetworkTestState::Running)
+    pub fn is_busy(&self, item: u32) -> bool {
+        crate::error::or(self.try_is_busy(item), false)
+    }
+
+    pub fn try_is_busy(&self, item: u32) -> Result<bool, Error> {
+        Ok(self.try_state(item)? == NetworkTestState::Running)
     }
     /// Finished checker predicate, inferred from DLL `NetworkTestInfo_isDone`.
-    pub fn is_done(&self, item: u32) -> Result<bool, Error> {
-        Ok(self.state(item)? == NetworkTestState::Done)
+    pub fn is_done(&self, item: u32) -> bool {
+        crate::error::or(self.try_is_done(item), false)
+    }
+
+    pub fn try_is_done(&self, item: u32) -> Result<bool, Error> {
+        Ok(self.try_state(item)? == NetworkTestState::Done)
     }
     /// Result; invalid-item returning-hook fallback: None (0).
-    pub fn result(&self, item: u32) -> Result<NetworkTestResult, Error> {
+    pub fn result(&self, item: u32) -> NetworkTestResult {
+        crate::error::or(self.try_result(item), NetworkTestResult::None)
+    }
+
+    pub fn try_result(&self, item: u32) -> Result<NetworkTestResult, Error> {
         Ok(self.item(item)?.result())
     }
     /// Hops parsed by the daemon.
@@ -305,7 +333,11 @@ impl NetworkTestInfo<'_> {
     /// Checker status. DLL `0x180042F00` inference: Running overrides the result; successful HOPS renders its
     /// decimal count with no suffix. Other results use the target N/A/GOOD/BAD/empty table.
     /// Invalid-item returning-hook fallback: empty text.
-    pub fn status_text(&self, item: u32, blink: bool) -> Result<U16String, Error> {
+    pub fn status_text(&self, item: u32, blink: bool) -> U16String {
+        crate::error::or(self.try_status_text(item, blink), U16String::new())
+    }
+
+    pub fn try_status_text(&self, item: u32, blink: bool) -> Result<U16String, Error> {
         let data = self.item(item)?;
         if data.state() == NetworkTestState::Running {
             return Ok(self.busy_status_text(blink).as_ustr().to_owned());

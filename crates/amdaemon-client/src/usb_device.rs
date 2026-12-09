@@ -82,7 +82,11 @@ impl Client {
 impl UsbDevice<'_> {
     /// Starts reconnect, blocking until the daemon accepts or rejects the request. Already busy returns false.
     /// The original returning-hook fallback on manager refusal is false; the queued request is withdrawn.
-    pub fn start_reconnect(&mut self, vendor_id: u16, product_id: u16) -> Result<bool, Error> {
+    pub fn start_reconnect(&mut self, vendor_id: u16, product_id: u16) -> bool {
+        crate::error::or(self.try_start_reconnect(vendor_id, product_id), false)
+    }
+
+    pub fn try_start_reconnect(&mut self, vendor_id: u16, product_id: u16) -> Result<bool, Error> {
         if self.is_reconnect_busy() {
             return Ok(false);
         }

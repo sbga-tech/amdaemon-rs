@@ -42,26 +42,20 @@ pub struct Client {
     clock: Rc<dyn Clock>,
     pub(crate) controllers: Controllers,
     registry: Registry,
-    errors: Vec<Error>,
-    /// The JVS or USBIO device set changed during a stage (see [`Io::devices_changed`]).
     devices_changed: bool,
 }
 
 /// The roots for one controller stage of `$client` (a `Client`), borrowing only its exchange and outbox fields.
 macro_rules! io {
     ($client:ident) => {
-        stage(&mut *$client.exchange, &mut $client.errors, &mut $client.devices_changed)
+        stage(&mut *$client.exchange, &mut $client.devices_changed)
     };
 }
 
 /// The roots for one controller stage.
-fn stage<'a>(
-    exchange: &'a mut dyn ClientExchange,
-    errors: &'a mut Vec<Error>,
-    devices_changed: &'a mut bool,
-) -> Io<'a> {
+fn stage<'a>(exchange: &'a mut dyn ClientExchange, devices_changed: &'a mut bool) -> Io<'a> {
     let (server, client, server_io) = exchange.roots_mut();
-    Io { server, client, server_io, errors, devices_changed }
+    Io { server, client, server_io, devices_changed }
 }
 
 impl Client {
@@ -88,7 +82,7 @@ impl Client {
         let setup =
             Setup { backup: RefCell::new(Some(backup)), relation_index: exchange.relation_index(), shared: &shared };
         let controllers = Controllers::new(&setup);
-        Self { exchange, clock, controllers, registry: Registry::new(), errors: Vec::new(), devices_changed: false }
+        Self { exchange, clock, controllers, registry: Registry::new(), devices_changed: false }
     }
 
     /// The clocks the library reads, for [`DateTime`](crate::DateTime)'s current time and local-time conversions.
@@ -130,9 +124,18 @@ impl Client {
         self.controllers.process.check_running_falling_edge(self.exchange.server());
     }
 
-    /// Errors raised while the library ran on its own since the last call, oldest first.
-    pub fn take_errors(&mut self) -> Vec<Error> {
-        std::mem::take(&mut self.errors)
+    /// Registers `hook` for every exception the library raises (`Core::setExceptionHook`, `0x55F610`). The hook is
+    /// process-wide in the original and reaches every controller and value type; here it is kept per thread, the
+    /// thread that drives the library. A returning hook lets the facade that raised carry on with its fallback; a
+    /// `Fatal` or `Unknown` error still ends the process. Without a hook every exception panics, as the original
+    /// throws.
+    pub fn set_exception_hook(hook: impl Fn(&Error) + 'static) {
+        crate::error::set_hook(Some(Rc::new(hook)));
+    }
+
+    /// Removes the hook (`0x55F6C0`): exceptions panic again.
+    pub fn reset_exception_hook() {
+        crate::error::set_hook(None);
     }
 
     /// The daemon is ready: its Manager runs and ServerIO arrived since (`Core::isReady`).
@@ -162,7 +165,11 @@ impl Client {
 
     /// Ends the daemon and selects what runs next (`Core::kill`). Waits until the daemon is ready (or lost) and
     /// then for the request; nothing happens once the client [`is_exited`](Self::is_exited).
-    pub fn kill(&mut self, next: NextProcess) -> Result<(), Error> {
+    pub fn kill(&mut self, next: NextProcess) -> () {
+        crate::error::or(self.try_kill(next), ())
+    }
+
+    pub fn try_kill(&mut self, next: NextProcess) -> Result<(), Error> {
         if self.is_exited() {
             return Ok(());
         }
@@ -190,7 +197,11 @@ impl Client {
 
     /// Asks the daemon to switch the language (`Core::changeLanguage`); `None` selects the default language.
     /// Waits for the daemon's answer. [`Client::language`] changes once the daemon publishes it.
-    pub fn change_language(&mut self, language: Option<&U16Str>) -> Result<bool, Error> {
+    pub fn change_language(&mut self, language: Option<&U16Str>) -> bool {
+        crate::error::or(self.try_change_language(language), false)
+    }
+
+    pub fn try_change_language(&mut self, language: Option<&U16Str>) -> Result<bool, Error> {
         let mut info = ProcessInfo::default();
         if let Some(language) = language.map(until_nul) {
             if language.is_empty() {
@@ -210,7 +221,11 @@ impl Client {
     }
 
     /// Reboots the cabinet (`Core::reboot`); waits for the daemon's answer.
-    pub fn reboot(&mut self) -> Result<(), Error> {
+    pub fn reboot(&mut self) -> () {
+        crate::error::or(self.try_reboot(), ())
+    }
+
+    pub fn try_reboot(&mut self) -> Result<(), Error> {
         let state = self.controllers.process.enqueue(ProcessTask::Reboot, ProcessInfo::default());
         self.execute_blocking(ControllerId::Process, state, |c| c.process.executor_mut()).map(drop)
     }
@@ -248,9 +263,9 @@ impl Client {
     fn exchange(&mut self) {
         for fault in self.exchange.exchange() {
             match fault {
-                ClientFault::VersionMismatch(token) => self
-                    .errors
-                    .push(Error::fatal(format!("the daemon speaks another protocol version (hello {token:#018x})"))),
+                ClientFault::VersionMismatch(token) => crate::error::raise(Error::fatal(format!(
+                    "the daemon speaks another protocol version (hello {token:#018x})"
+                ))),
             }
         }
         if self.controllers.process.watch_boot_clock(self.exchange.server()) {
@@ -351,27 +366,52 @@ impl Backup<'_> {
         records: &[BackupRecord],
         buffers: Box<dyn RecordBuffers>,
         game_id: Option<&U16Str>,
+    ) -> RequestState {
+        crate::error::or(self.try_setup_records(records, buffers, game_id), RequestState::empty())
+    }
+
+    pub fn try_setup_records(
+        &mut self,
+        records: &[BackupRecord],
+        buffers: Box<dyn RecordBuffers>,
+        game_id: Option<&U16Str>,
     ) -> Result<RequestState, Error> {
         self.client.controllers.backup.setup_records(records, buffers, game_id)
     }
 
     /// Queues saving record `index` (`saveRecord`); merged into a queued save.
-    pub fn save_record(&mut self, index: usize) -> Result<RequestState, Error> {
+    pub fn save_record(&mut self, index: usize) -> RequestState {
+        crate::error::or(self.try_save_record(index), RequestState::empty())
+    }
+
+    pub fn try_save_record(&mut self, index: usize) -> Result<RequestState, Error> {
         self.client.controllers.backup.save_records(&[index])
     }
 
     /// Queues saving every record in `indices`; merged into a queued save.
-    pub fn save_records(&mut self, indices: &[usize]) -> Result<RequestState, Error> {
+    pub fn save_records(&mut self, indices: &[usize]) -> RequestState {
+        crate::error::or(self.try_save_records(indices), RequestState::empty())
+    }
+
+    pub fn try_save_records(&mut self, indices: &[usize]) -> Result<RequestState, Error> {
         self.client.controllers.backup.save_records(indices)
     }
 
     /// Queues saving every record (`saveAllRecords`).
-    pub fn save_all_records(&mut self) -> Result<RequestState, Error> {
+    pub fn save_all_records(&mut self) -> RequestState {
+        crate::error::or(self.try_save_all_records(), RequestState::empty())
+    }
+
+    pub fn try_save_all_records(&mut self) -> Result<RequestState, Error> {
         self.client.controllers.backup.save_all_records()
     }
 
     /// Pumps until the queued save is done (`executeSave`); `false` when no save is queued or it failed.
-    pub fn execute_save(&mut self) -> Result<bool, Error> {
+    pub fn execute_save(&mut self) -> bool {
+        crate::error::or(self.try_execute_save(), false)
+    }
+
+    pub fn try_execute_save(&mut self) -> Result<bool, Error> {
         let state = self.client.controllers.backup.current_write();
         if !state.is_valid() {
             return Ok(false);
@@ -409,7 +449,11 @@ impl Backup<'_> {
     }
 
     /// Load status of record `index` reported by the latest Setup.
-    pub fn record_status(&self, index: usize) -> Result<amdaemon_proto::schema::backup::BackupRecordStatus, Error> {
+    pub fn record_status(&self, index: usize) -> amdaemon_proto::schema::backup::BackupRecordStatus {
+        crate::error::or(self.try_record_status(index), amdaemon_proto::schema::backup::BackupRecordStatus::InvalidCall)
+    }
+
+    pub fn try_record_status(&self, index: usize) -> Result<amdaemon_proto::schema::backup::BackupRecordStatus, Error> {
         self.client.controllers.backup.record_status(index)
     }
 }

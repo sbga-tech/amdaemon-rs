@@ -79,7 +79,11 @@ impl Apm<'_> {
     /// Start a game with exactly four UTF-16 units, without ASCII/uppercase restrictions.
     /// The target `0x46040B` thunk resolves to blocking wrapper `0x5B6770`; success is the daemon's response,
     /// not a guarantee that the child process has finished starting. Returning-hook fallback: false.
-    pub fn start_game(&mut self, version: Version, game_id: &U16Str, with_aime: bool) -> Result<bool, Error> {
+    pub fn start_game(&mut self, version: Version, game_id: &U16Str, with_aime: bool) -> bool {
+        crate::error::or(self.try_start_game(version, game_id, with_aime), false)
+    }
+
+    pub fn try_start_game(&mut self, version: Version, game_id: &U16Str, with_aime: bool) -> Result<bool, Error> {
         let id = until_nul(game_id);
         if id.len() != 4 {
             return Err(Error::logic("APM game id must contain four UTF-16 units"));
@@ -94,7 +98,11 @@ impl Apm<'_> {
     }
     /// Exit the game with the supplied test flag. Blocking task-1 inference from DLL `0x18007A010`.
     /// Original not-ready returning-hook fallback: false.
-    pub fn exit_game(&mut self, test: bool) -> Result<bool, Error> {
+    pub fn exit_game(&mut self, test: bool) -> bool {
+        crate::error::or(self.try_exit_game(test), false)
+    }
+
+    pub fn try_exit_game(&mut self, test: bool) -> Result<bool, Error> {
         let mut info = Info::default();
         payload_mut!(GameExitInfo, info).test_mut().set(u8::from(test)).expect("integer field");
         self.request(1, info)

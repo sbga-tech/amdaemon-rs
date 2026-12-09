@@ -275,18 +275,18 @@ impl BackupCtrl {
     }
 
     /// `setupIpc` (`0x5D30B0`): attach the protected memory and load every record into the game's buffers.
-    fn load_records(&mut self, records: &mut Records, errors: &mut Vec<Error>) -> bool {
+    fn load_records(&mut self, records: &mut Records) -> bool {
         let Some(index) = self.relation_index else { return false };
         if !self.memory.open(index as i32) {
             return false;
         }
         if self.memory.record_count() as usize != records.descriptors.len() {
-            errors.push(Error::runtime("the daemon's backup records do not match the setup"));
+            crate::error::raise(Error::runtime("the daemon's backup records do not match the setup"));
             return false;
         }
         for (i, record) in records.descriptors.iter().enumerate() {
             if self.memory.record_size(i as u32) != Some(record.size) {
-                errors.push(Error::runtime(format!("the daemon's backup record {i} has another size")));
+                crate::error::raise(Error::runtime(format!("the daemon's backup record {i} has another size")));
                 return false;
             }
         }
@@ -338,7 +338,7 @@ impl Controller for BackupCtrl {
                         scratch.resize(records.descriptors[index].size as usize, 0);
                         records.buffers.save(index, &mut scratch);
                         if !self.memory.set_record(index as u32, &scratch) {
-                            io.errors.push(Error::runtime(format!("storing backup record {index} failed")));
+                            crate::error::raise(Error::runtime(format!("storing backup record {index} failed")));
                         }
                     }
                 }
@@ -364,7 +364,7 @@ impl Controller for BackupCtrl {
         for (status, published) in self.statuses.iter_mut().zip(server.record_status().iter()) {
             *status = published;
         }
-        if response.succeeded() && self.load_records(&mut records, io.errors) {
+        if response.succeeded() && self.load_records(&mut records) {
             self.setup_succeeded = true;
             self.active = Some(records);
         }

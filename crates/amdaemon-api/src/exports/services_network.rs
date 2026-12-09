@@ -124,7 +124,8 @@ pub unsafe extern "C" fn NetworkProperty_valid(property: *const c_void) -> bool 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn NetworkTestInfo_getAvailableItem(info: *const c_void, index: i32) -> i32 {
     state::with(|api| {
-        let result = network_test(api, info, Ok(0), |test| test.available_item(index as u32).map(|value| value as i32));
+        let result =
+            network_test(api, info, Ok(0), |test| test.try_available_item(index as u32).map(|value| value as i32));
         api.or_raise(result, 0)
     })
 }
@@ -168,7 +169,7 @@ pub unsafe extern "C" fn NetworkTestInfo_getHops(info: *const c_void) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn NetworkTestInfo_getResult(info: *const c_void, item: i32) -> i32 {
     state::with(|api| {
-        let result = network_test(api, info, Ok(0), |test| test.result(item as u32).map(|value| value as i32));
+        let result = network_test(api, info, Ok(0), |test| test.try_result(item as u32).map(|value| value as i32));
         api.or_raise(result, 0)
     })
 }
@@ -179,7 +180,7 @@ pub unsafe extern "C" fn NetworkTestInfo_getResult(info: *const c_void, item: i3
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn NetworkTestInfo_getState(info: *const c_void, item: i32) -> i32 {
     state::with(|api| {
-        let result = network_test(api, info, Ok(0), |test| test.state(item as u32).map(|value| value as i32));
+        let result = network_test(api, info, Ok(0), |test| test.try_state(item as u32).map(|value| value as i32));
         api.or_raise(result, 0)
     })
 }
@@ -190,8 +191,9 @@ pub unsafe extern "C" fn NetworkTestInfo_getState(info: *const c_void, item: i32
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn NetworkTestInfo_getStatusText(info: *const c_void, item: i32, blinkBusy: u8) -> *const u16 {
     state::with(|api| {
-        let result =
-            network_test(api, info, Ok(U16String::new()), |test| test.status_text(item as u32, abi::flag(blinkBusy)));
+        let result = network_test(api, info, Ok(U16String::new()), |test| {
+            test.try_status_text(item as u32, abi::flag(blinkBusy))
+        });
         let text = api.or_raise(result, U16String::new());
         match text.as_slice() {
             [] => u16cstr!("").as_ptr(),
@@ -215,7 +217,7 @@ pub unsafe extern "C" fn NetworkTestInfo_getStatusText(info: *const c_void, item
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn NetworkTestInfo_isAvailableItem(info: *const c_void, item: i32) -> bool {
     state::with(|api| {
-        let result = network_test(api, info, Ok(false), |test| test.is_available_item(item as u32));
+        let result = network_test(api, info, Ok(false), |test| test.try_is_available_item(item as u32));
         api.or_raise(result, false)
     })
 }
@@ -226,7 +228,7 @@ pub unsafe extern "C" fn NetworkTestInfo_isAvailableItem(info: *const c_void, it
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn NetworkTestInfo_isBusy(info: *const c_void, item: i32) -> bool {
     state::with(|api| {
-        let result = network_test(api, info, Ok(false), |test| test.is_busy(item as u32));
+        let result = network_test(api, info, Ok(false), |test| test.try_is_busy(item as u32));
         api.or_raise(result, false)
     })
 }
@@ -245,7 +247,7 @@ pub unsafe extern "C" fn NetworkTestInfo_isCompleted(info: *const c_void) -> boo
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn NetworkTestInfo_isDone(info: *const c_void, item: i32) -> bool {
     state::with(|api| {
-        let result = network_test(api, info, Ok(false), |test| test.is_done(item as u32));
+        let result = network_test(api, info, Ok(false), |test| test.try_is_done(item as u32));
         api.or_raise(result, false)
     })
 }
@@ -310,7 +312,7 @@ pub extern "C" fn Network_isWanAvailable() -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn Network_startTest() -> bool {
     state::with(|api| {
-        let result = api.client.network().start_test();
+        let result = api.client.network().try_start_test();
         api.or_raise(result, false)
     })
 }

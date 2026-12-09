@@ -101,7 +101,7 @@ const SAVED: [u8; 16] = [0x5A; 16];
 
 fn setup(client: &mut Client, store: &Store) -> RequestState {
     let records = [BackupRecord { size: SAVED.len() as u32, device: BackupDevice::File }];
-    client.backup().setup_records(&records, Box::new(store.clone()), None).expect("a valid setup")
+    client.backup().setup_records(&records, Box::new(store.clone()), None)
 }
 
 #[test]
@@ -127,7 +127,6 @@ fn the_client_stores_and_reloads_a_backup_record_through_the_daemon() {
     let (game_first, game_second) = (first.clone(), second.clone());
     let frame = move || {
         client.execute();
-        assert!(client.take_errors().is_empty(), "no library error");
         let mut step = game_step.borrow_mut();
         *step = match std::mem::take(&mut *step) {
             Step::Connect if client.is_ready() => {
@@ -139,7 +138,7 @@ fn the_client_stores_and_reloads_a_backup_record_through_the_daemon() {
             Step::Setup(state) if state.is_done() => {
                 assert!(state.is_succeeded() && client.backup().is_setup_succeeded());
                 *game_first.0.borrow_mut() = SAVED.to_vec();
-                Step::Save(client.backup().save_record(0).expect("record 0 is set up"))
+                Step::Save(client.backup().save_record(0))
             }
             Step::Save(state) if state.is_done() => {
                 assert!(state.is_succeeded(), "the daemon stored the record");

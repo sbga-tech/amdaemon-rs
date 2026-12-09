@@ -253,7 +253,11 @@ impl NetDelivery<'_> {
     /// Install explicit instruction URIs. None is empty; each is at most 128 UTF-16 units.
     /// The target `0x417751` thunk resolves to blocking wrapper `0x5A5CB0`.
     /// Invalid-length/not-ready returning-hook fallback: false.
-    pub fn set_download_instruction_uri(
+    pub fn set_download_instruction_uri(&mut self, app: Option<&U16Str>, option: Option<&U16Str>) -> bool {
+        crate::error::or(self.try_set_download_instruction_uri(app, option), false)
+    }
+
+    pub fn try_set_download_instruction_uri(
         &mut self,
         app: Option<&U16Str>,
         option: Option<&U16Str>,

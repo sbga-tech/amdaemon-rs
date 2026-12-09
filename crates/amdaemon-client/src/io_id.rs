@@ -48,6 +48,30 @@ pub(crate) fn copy_id(id: &U16Str) -> Result<Id, Error> {
     Id::from_user(id)
 }
 
+pub(crate) fn bound_id(id: &U16Str) -> Id {
+    Id::from_user(id).unwrap_or_else(|error| {
+        crate::error::raise(error);
+        let value = until_nul(id).as_slice();
+        let len = value.len().min(MAX_ID_UNITS);
+        let mut units = [0; MAX_ID_UNITS];
+        units[..len].copy_from_slice(&value[..len]);
+        Id { units, len: len as u8 }
+    })
+}
+
+pub(crate) fn check_endpoints(min_value: f64, max_value: f64) {
+    if let Err(error) = validate_endpoints(min_value, max_value) {
+        crate::error::raise(error);
+    }
+}
+
+pub(crate) fn player_selector(player_count: u32, index: u32) -> Result<u16, Error> {
+    if index >= player_count || index >= 8 {
+        return Err(Error::logic("playerIndex is out of range"));
+    }
+    Ok(index as u16)
+}
+
 pub(crate) fn validate_endpoints(min_value: f64, max_value: f64) -> Result<(), Error> {
     if !min_value.is_finite() {
         return Err(Error::logic("minValue is infinity or NaN"));

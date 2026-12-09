@@ -239,23 +239,50 @@ impl Aime<'_> {
         self.client.controllers.aime.units.len()
     }
     /// Live mutable unit view. Invalid-index Logic fallback in native code is a handle indexed by FFFFFFFF.
-    pub fn unit(&mut self, index: usize) -> Result<AimeUnit<'_>, Error> {
+    pub fn unit(&mut self, index: usize) -> AimeUnit<'_> {
+        let index = crate::error::or(self.client.controllers.aime.check_unit(index).map(|()| index), usize::MAX);
+        AimeUnit { client: self.client, index }
+    }
+
+    pub fn try_unit(&mut self, index: usize) -> Result<AimeUnit<'_>, Error> {
         self.client.controllers.aime.check_unit(index)?;
         Ok(AimeUnit { client: self.client, index })
     }
     /// Const/live result view for one unit. Invalid-index Logic fallback is the invalid indexed view.
-    pub fn result(&self, index: usize) -> Result<AimeResult<'_>, Error> {
+    pub fn result(&self, index: usize) -> AimeResult<'_> {
+        let index = crate::error::or(self.client.controllers.aime.check_unit(index).map(|()| index), usize::MAX);
+        AimeResult { client: self.client, index }
+    }
+
+    pub fn try_result(&self, index: usize) -> Result<AimeResult<'_>, Error> {
         self.client.controllers.aime.check_unit(index)?;
         Ok(AimeResult { client: self.client, index })
     }
     /// Const/live error view for one unit. Invalid-index Logic fallback is the invalid indexed view.
-    pub fn error_info(&self, index: usize) -> Result<AimeErrorInfo<'_>, Error> {
+    pub fn error_info(&self, index: usize) -> AimeErrorInfo<'_> {
+        let index = crate::error::or(self.client.controllers.aime.check_unit(index).map(|()| index), usize::MAX);
+        AimeErrorInfo { client: self.client, index }
+    }
+
+    pub fn try_error_info(&self, index: usize) -> Result<AimeErrorInfo<'_>, Error> {
         self.client.controllers.aime.check_unit(index)?;
         Ok(AimeErrorInfo { client: self.client, index })
     }
     /// Queues a play log using saturated published game-cost × count. Logic fallback is an empty state.
     /// Validation order: cost index, nonzero count, then the credit-based log validation.
     pub fn send_log(
+        &mut self,
+        id: AimeId,
+        status: u32,
+        cost_index: usize,
+        cost_count: u32,
+        time: DateTime,
+        is_utc: bool,
+    ) -> RequestState {
+        crate::error::or(self.try_send_log(id, status, cost_index, cost_count, time, is_utc), RequestState::empty())
+    }
+
+    pub fn try_send_log(
         &mut self,
         id: AimeId,
         status: u32,
@@ -276,12 +303,23 @@ impl Aime<'_> {
             .get(cost_index)
             .expect("eight game-cost entries");
         let credit = if cost <= i32::MAX as u32 / cost_count { cost * cost_count } else { i32::MAX as u32 };
-        self.send_log_with_credit(id, status, credit, time, is_utc)
+        self.try_send_log_with_credit(id, status, credit, time, is_utc)
     }
     /// Queues a play log. Validates id, status<=3, credit<=7FFFFFFF, then silently refuses with an empty
     /// state if no units exist. No firmware, DB, busy or queue-idle gate. Logic fallback is an empty state;
     /// a failed native local-to-UTC conversion instead falls back to the supplied time.
     pub fn send_log_with_credit(
+        &mut self,
+        id: AimeId,
+        status: u32,
+        credit: u32,
+        time: DateTime,
+        is_utc: bool,
+    ) -> RequestState {
+        crate::error::or(self.try_send_log_with_credit(id, status, credit, time, is_utc), RequestState::empty())
+    }
+
+    pub fn try_send_log_with_credit(
         &mut self,
         id: AimeId,
         status: u32,
@@ -299,7 +337,7 @@ impl Aime<'_> {
         if !self.is_available() {
             return Ok(RequestState::empty());
         }
-        let time = if is_utc { time } else { time.local_to_utc(self.client.clock())? };
+        let time = if is_utc { time } else { time.local_to_utc(self.client.clock()) };
         let mut info = Info::default();
         let mut payload = payload_mut!(LogInfo, info);
         payload.aime_id_mut().set(id.0).expect("integer field");
@@ -317,7 +355,16 @@ impl Aime<'_> {
         received!(self.client.server(), aime).campaign().info_count() as usize
     }
     /// Live published campaign info. Out-of-range Logic fallback is an all-zero campaign info.
-    pub fn campaign_info(&self, index: usize) -> Result<AimeCampaignInfo<'_>, Error> {
+    pub fn campaign_info(&self, index: usize) -> AimeCampaignInfo<'_> {
+        crate::error::or(
+            self.try_campaign_info(index),
+            AimeCampaignInfo {
+                data: wire::AimeCampaignInfo::access_prefix(crate::zero::block()).expect("zero block").0,
+            },
+        )
+    }
+
+    pub fn try_campaign_info(&self, index: usize) -> Result<AimeCampaignInfo<'_>, Error> {
         let campaign = received!(self.client.server(), aime).campaign();
         if index >= campaign.info_count() as usize {
             return Err(Error::logic("the campaign info index is out of range"));
@@ -330,7 +377,11 @@ impl Aime<'_> {
     }
     /// Queues a progress query and immediately clears an existing cached count without changing its age/data.
     /// Missing entries are inserted only on successful completion. Invalid-id Logic fallback is an empty state.
-    pub fn request_campaign_progress(&mut self, id: AimeId) -> Result<RequestState, Error> {
+    pub fn request_campaign_progress(&mut self, id: AimeId) -> RequestState {
+        crate::error::or(self.try_request_campaign_progress(id), RequestState::empty())
+    }
+
+    pub fn try_request_campaign_progress(&mut self, id: AimeId) -> Result<RequestState, Error> {
         valid_id(id)?;
         if !self.is_available() {
             return Ok(RequestState::empty());
@@ -345,12 +396,23 @@ impl Aime<'_> {
         Ok(state)
     }
     /// Cached count for this identity (zero if absent); reads do not refresh eviction age. Logic fallback zero.
-    pub fn campaign_progress_count(&self, id: AimeId) -> Result<usize, Error> {
+    pub fn campaign_progress_count(&self, id: AimeId) -> usize {
+        crate::error::or(self.try_campaign_progress_count(id), 0)
+    }
+
+    pub fn try_campaign_progress_count(&self, id: AimeId) -> Result<usize, Error> {
         valid_id(id)?;
         Ok(self.client.controllers.aime.campaign(id).map_or(0, |entry| entry.count as usize))
     }
     /// Cached progress reference, never the shared last-query slot. Logic fallback is all-zero progress.
-    pub fn campaign_progress(&self, id: AimeId, index: usize) -> Result<&AimeCampaignProgress, Error> {
+    pub fn campaign_progress(&self, id: AimeId, index: usize) -> &AimeCampaignProgress {
+        crate::error::or(
+            self.try_campaign_progress(id, index),
+            &AimeCampaignProgress { campaign_id: 0, flag: false, value: 0 },
+        )
+    }
+
+    pub fn try_campaign_progress(&self, id: AimeId, index: usize) -> Result<&AimeCampaignProgress, Error> {
         valid_id(id)?;
         self.client
             .controllers
@@ -401,7 +463,11 @@ pub struct AimeUnit<'a> {
 impl AimeUnit<'_> {
     /// Reader can start: firmware idle, not busy, not in use by an available busy e-money operation.
     /// Invalid-index Logic fallback is false; local queue/result/error/DB state are not gates.
-    pub fn can_start(&self) -> Result<bool, Error> {
+    pub fn can_start(&self) -> bool {
+        crate::error::or(self.try_can_start(), false)
+    }
+
+    pub fn try_can_start(&self) -> Result<bool, Error> {
         let unit = unit_view(self.client, self.index)?;
         if received!(self.client.server(), aime).firm().updating() || unit.busy() {
             return Ok(false);
@@ -416,12 +482,16 @@ impl AimeUnit<'_> {
     }
     /// Starts command 0/1 if can_start. Waits only for task acknowledgment, not a completed scan.
     /// Invalid index/command Logic or daemon-not-ready Operation fallback is false.
-    pub fn start(&mut self, command: u32) -> Result<bool, Error> {
+    pub fn start(&mut self, command: u32) -> bool {
+        crate::error::or(self.try_start(command), false)
+    }
+
+    pub fn try_start(&mut self, command: u32) -> Result<bool, Error> {
         self.client.controllers.aime.check_unit(self.index)?;
         if command > 1 {
             return Err(Error::logic("the Aime scan command is invalid"));
         }
-        if !self.can_start()? {
+        if !self.try_can_start()? {
             return Ok(false);
         }
         let mut info = Info::default();
@@ -430,7 +500,11 @@ impl AimeUnit<'_> {
     }
     /// Cancels only when firmware idle and the published unit is busy. Waits for acknowledgment.
     /// Invalid-index Logic or daemon-not-ready Operation fallback is false.
-    pub fn cancel(&mut self) -> Result<bool, Error> {
+    pub fn cancel(&mut self) -> bool {
+        crate::error::or(self.try_cancel(), false)
+    }
+
+    pub fn try_cancel(&mut self) -> Result<bool, Error> {
         let busy = unit_view(self.client, self.index)?.busy();
         if received!(self.client.server(), aime).firm().updating() || !busy {
             return Ok(false);
@@ -438,50 +512,86 @@ impl AimeUnit<'_> {
         self.execute(AimeUnitTask::Cancel, Info::default())
     }
     /// Raw unit busy flag, excluding local queued work. Invalid-index Logic fallback false.
-    pub fn is_busy(&self) -> Result<bool, Error> {
+    pub fn is_busy(&self) -> bool {
+        crate::error::or(self.try_is_busy(), false)
+    }
+
+    pub fn try_is_busy(&self) -> Result<bool, Error> {
         Ok(unit_view(self.client, self.index)?.busy())
     }
     /// Raw last command, even when not busy. Invalid-index Logic fallback zero.
-    pub fn busy_command(&self) -> Result<u32, Error> {
+    pub fn busy_command(&self) -> u32 {
+        crate::error::or(self.try_busy_command(), 0)
+    }
+
+    pub fn try_busy_command(&self) -> Result<u32, Error> {
         Ok(unit_view(self.client, self.index)?.busy_command())
     }
     /// Whether the raw confirmation value is nonzero. Invalid-index Logic fallback false.
-    pub fn has_confirm(&self) -> Result<bool, Error> {
-        Ok(self.confirm()? != 0)
+    pub fn has_confirm(&self) -> bool {
+        crate::error::or(self.try_has_confirm(), false)
+    }
+
+    pub fn try_has_confirm(&self) -> Result<bool, Error> {
+        Ok(self.try_confirm()? != 0)
     }
     /// Raw confirmation value. Invalid-index Logic fallback zero.
-    pub fn confirm(&self) -> Result<u32, Error> {
+    pub fn confirm(&self) -> u32 {
+        crate::error::or(self.try_confirm(), 0)
+    }
+
+    pub fn try_confirm(&self) -> Result<u32, Error> {
         Ok(unit_view(self.client, self.index)?.confirm() as u32)
     }
     /// Accepts confirmation without any firmware/busy/question gate. Waits for task acknowledgment.
     /// Invalid-index Logic or daemon-not-ready Operation fallback is false.
-    pub fn accept_confirm(&mut self) -> Result<bool, Error> {
+    pub fn accept_confirm(&mut self) -> bool {
+        crate::error::or(self.try_accept_confirm(), false)
+    }
+
+    pub fn try_accept_confirm(&mut self) -> Result<bool, Error> {
         self.client.controllers.aime.check_unit(self.index)?;
         self.execute(AimeUnitTask::Confirm, Info::default())
     }
     /// Result validity only. Invalid-index Logic fallback false.
-    pub fn has_result(&self) -> Result<bool, Error> {
-        self.result().valid()
+    pub fn has_result(&self) -> bool {
+        crate::error::or(self.try_has_result(), false)
+    }
+
+    pub fn try_has_result(&self) -> Result<bool, Error> {
+        self.result().try_valid()
     }
     /// Live indexed result view, regardless of validity.
     pub fn result(&self) -> AimeResult<'_> {
         AimeResult { client: self.client, index: self.index }
     }
     /// Error-id presence only. Invalid-index Logic fallback false.
-    pub fn has_error(&self) -> Result<bool, Error> {
-        self.error_info().has_error()
+    pub fn has_error(&self) -> bool {
+        crate::error::or(self.try_has_error(), false)
+    }
+
+    pub fn try_has_error(&self) -> Result<bool, Error> {
+        self.error_info().try_has_error()
     }
     /// Live indexed error view, regardless of validity.
     pub fn error_info(&self) -> AimeErrorInfo<'_> {
         AimeErrorInfo { client: self.client, index: self.index }
     }
     /// Raw published LED pattern, independent of the most recent RGB command. Logic fallback zero.
-    pub fn led_status(&self) -> Result<u32, Error> {
+    pub fn led_status(&self) -> u32 {
+        crate::error::or(self.try_led_status(), 0)
+    }
+
+    pub fn try_led_status(&self) -> Result<u32, Error> {
         Ok(unit_view(self.client, self.index)?.led_status() as u32)
     }
     /// Selects status 0..4 while firmware idle; busy is not a gate. Waits for acknowledgment.
     /// Invalid index/status Logic or daemon-not-ready Operation fallback is false.
-    pub fn set_led_status(&mut self, status: u32) -> Result<bool, Error> {
+    pub fn set_led_status(&mut self, status: u32) -> bool {
+        crate::error::or(self.try_set_led_status(status), false)
+    }
+
+    pub fn try_set_led_status(&mut self, status: u32) -> Result<bool, Error> {
         self.client.controllers.aime.check_unit(self.index)?;
         if status > 4 {
             return Err(Error::logic("the Aime LED status is invalid"));
@@ -495,7 +605,11 @@ impl AimeUnit<'_> {
     }
     /// Sends on/off RGB bytes while firmware idle. Waits for acknowledgment, not hardware delivery.
     /// Invalid-index Logic or daemon-not-ready Operation fallback is false.
-    pub fn set_led(&mut self, red: bool, green: bool, blue: bool) -> Result<bool, Error> {
+    pub fn set_led(&mut self, red: bool, green: bool, blue: bool) -> bool {
+        crate::error::or(self.try_set_led(red, green, blue), false)
+    }
+
+    pub fn try_set_led(&mut self, red: bool, green: bool, blue: bool) -> Result<bool, Error> {
         self.client.controllers.aime.check_unit(self.index)?;
         if received!(self.client.server(), aime).firm().updating() {
             return Ok(false);
@@ -520,68 +634,116 @@ impl AimeResult<'_> {
         Ok(unit_view(self.client, self.index)?.result())
     }
     /// Raw result validity. Invalid-index Logic fallback false.
-    pub fn valid(&self) -> Result<bool, Error> {
+    pub fn valid(&self) -> bool {
+        crate::error::or(self.try_valid(), false)
+    }
+
+    pub fn try_valid(&self) -> Result<bool, Error> {
         Ok(self.data()?.valid())
     }
     /// Valid result and detected reader. Invalid-index Logic fallback false.
-    pub fn is_reader_detected(&self) -> Result<bool, Error> {
+    pub fn is_reader_detected(&self) -> bool {
+        crate::error::or(self.try_is_reader_detected(), false)
+    }
+
+    pub fn try_is_reader_detected(&self) -> Result<bool, Error> {
         let r = self.data()?;
         Ok(r.valid() && r.reader_detected())
     }
     /// Borrowed hardware version when valid and reader detected, else empty. Invalid-index Logic fallback null.
-    pub fn hard_version(&self) -> Result<&U16CStr, Error> {
+    pub fn hard_version(&self) -> &U16CStr {
+        crate::error::or(self.try_hard_version(), widestring::u16cstr!(""))
+    }
+
+    pub fn try_hard_version(&self) -> Result<&U16CStr, Error> {
         let r = self.data()?;
         Ok(if r.valid() && r.reader_detected() { r.hard_version() } else { <&U16CStr>::default() })
     }
     /// Borrowed firmware version when valid and reader detected, else empty. Invalid-index Logic fallback null.
-    pub fn firm_version(&self) -> Result<&U16CStr, Error> {
+    pub fn firm_version(&self) -> &U16CStr {
+        crate::error::or(self.try_firm_version(), widestring::u16cstr!(""))
+    }
+
+    pub fn try_firm_version(&self) -> Result<&U16CStr, Error> {
         let r = self.data()?;
         Ok(if r.valid() && r.reader_detected() { r.firm_version() } else { <&U16CStr>::default() })
     }
     /// Raw offline id when result valid, else zero17. Invalid-index Logic fallback zero17.
-    pub fn offline_id(&self) -> Result<AimeOfflineId, Error> {
+    pub fn offline_id(&self) -> AimeOfflineId {
+        crate::error::or(self.try_offline_id(), AimeOfflineId([0; 17]))
+    }
+
+    pub fn try_offline_id(&self) -> Result<AimeOfflineId, Error> {
         let r = self.data()?;
         Ok(if r.valid() { AimeOfflineId(*r.offline_id()) } else { AimeOfflineId::NONE })
     }
     /// Valid result, valid offline id and published mobile flag. Invalid-index Logic fallback false.
-    pub fn is_mobile(&self) -> Result<bool, Error> {
+    pub fn is_mobile(&self) -> bool {
+        crate::error::or(self.try_is_mobile(), false)
+    }
+
+    pub fn try_is_mobile(&self) -> Result<bool, Error> {
         let r = self.data()?;
         Ok(r.valid() && AimeOfflineId(*r.offline_id()).valid() && r.mobile())
     }
     /// Raw access-code bytes when valid (without BCD validation), else FF×10. Logic fallback FF×10.
-    pub fn access_code(&self) -> Result<AccessCode, Error> {
+    pub fn access_code(&self) -> AccessCode {
+        crate::error::or(self.try_access_code(), AccessCode([0xFF; 10]))
+    }
+
+    pub fn try_access_code(&self) -> Result<AccessCode, Error> {
         let r = self.data()?;
         Ok(if r.valid() { AccessCode(*r.access_code()) } else { AccessCode::INVALID })
     }
     /// Valid result and valid id yield the published id, otherwise FFFFFFFF. Logic fallback FFFFFFFF.
-    pub fn aime_id(&self) -> Result<AimeId, Error> {
+    pub fn aime_id(&self) -> AimeId {
+        crate::error::or(self.try_aime_id(), AimeId(u32::MAX))
+    }
+
+    pub fn try_aime_id(&self) -> Result<AimeId, Error> {
         let r = self.data()?;
         let id = AimeId(r.aime_id());
         Ok(if r.valid() && id.valid() { id } else { AimeId::INVALID })
     }
     /// Valid result, valid id and raw SEGA registration flag. Invalid-index Logic fallback false.
-    pub fn is_sega_id_registered(&self) -> Result<bool, Error> {
+    pub fn is_sega_id_registered(&self) -> bool {
+        crate::error::or(self.try_is_sega_id_registered(), false)
+    }
+
+    pub fn try_is_sega_id_registered(&self) -> Result<bool, Error> {
         let r = self.data()?;
         Ok(r.valid() && AimeId(r.aime_id()).valid() && r.sega_id_registered())
     }
     /// Borrowed nonempty auth key only for a registered valid result/id. Logic fallback null.
-    pub fn sega_id_auth_key(&self) -> Result<Option<&U16CStr>, Error> {
-        if !self.is_sega_id_registered()? {
+    pub fn sega_id_auth_key(&self) -> Option<&U16CStr> {
+        crate::error::or(self.try_sega_id_auth_key(), None)
+    }
+
+    pub fn try_sega_id_auth_key(&self) -> Result<Option<&U16CStr>, Error> {
+        if !self.try_is_sega_id_registered()? {
             return Ok(None);
         }
         let r = self.data()?;
         Ok((r.valid() && !r.sega_id_auth_key().is_empty()).then(|| r.sega_id_auth_key()))
     }
     /// Raw count for registered result, otherwise zero, without clamping to two. Logic fallback zero.
-    pub fn related_aime_id_count(&self) -> Result<usize, Error> {
-        if !self.is_sega_id_registered()? {
+    pub fn related_aime_id_count(&self) -> usize {
+        crate::error::or(self.try_related_aime_id_count(), 0)
+    }
+
+    pub fn try_related_aime_id_count(&self) -> Result<usize, Error> {
+        if !self.try_is_sega_id_registered()? {
             return Ok(0);
         }
         Ok(self.data()?.related_aime_id_count() as usize)
     }
     /// Raw related id without per-id validity check. Missing registration/index is Logic; fallback FFFFFFFF.
-    pub fn related_aime_id(&self, index: usize) -> Result<AimeId, Error> {
-        if !self.is_sega_id_registered()? {
+    pub fn related_aime_id(&self, index: usize) -> AimeId {
+        crate::error::or(self.try_related_aime_id(index), AimeId(u32::MAX))
+    }
+
+    pub fn try_related_aime_id(&self, index: usize) -> Result<AimeId, Error> {
+        if !self.try_is_sega_id_registered()? {
             return Err(Error::logic("the related Aime identity index is out of range"));
         }
         let r = self.data()?;
@@ -606,15 +768,27 @@ impl AimeErrorInfo<'_> {
         Ok(unit_view(self.client, self.index)?.error())
     }
     /// Generic published error fields for the native API's base-error facade.
-    pub fn base(&self) -> Result<crate::error_ctrl::ErrorInfo<'_>, Error> {
+    pub fn base(&self) -> crate::error_ctrl::ErrorInfo<'_> {
+        crate::error::or(self.try_base(), crate::error_ctrl::ErrorInfo::none())
+    }
+
+    pub fn try_base(&self) -> Result<crate::error_ctrl::ErrorInfo<'_>, Error> {
         Ok(crate::error_ctrl::ErrorInfo::from_data(self.data()?.data()))
     }
     /// Raw published error id. Invalid-index Logic fallback zero.
-    pub fn id(&self) -> Result<AimeErrorId, Error> {
+    pub fn id(&self) -> AimeErrorId {
+        crate::error::or(self.try_id(), AimeErrorId(0))
+    }
+
+    pub fn try_id(&self) -> Result<AimeErrorId, Error> {
         Ok(AimeErrorId(self.data()?.id()))
     }
     /// Published category, NOT the mapping recomputed from id. Invalid-index Logic fallback None.
-    pub fn category(&self) -> Result<AimeErrorCategory, Error> {
+    pub fn category(&self) -> AimeErrorCategory {
+        crate::error::or(self.try_category(), AimeErrorCategory::None)
+    }
+
+    pub fn try_category(&self) -> Result<AimeErrorCategory, Error> {
         Ok(match self.data()?.category() as u32 {
             0 => AimeErrorCategory::None,
             1 => AimeErrorCategory::Warning,
@@ -624,28 +798,52 @@ impl AimeErrorInfo<'_> {
         })
     }
     /// Error-id nonzero, independently of number/category/result/busy. Invalid-index Logic fallback false.
-    pub fn has_error(&self) -> Result<bool, Error> {
+    pub fn has_error(&self) -> bool {
+        crate::error::or(self.try_has_error(), false)
+    }
+
+    pub fn try_has_error(&self) -> Result<bool, Error> {
         Ok(self.data()?.id() != 0)
     }
     /// Published number only when id!=0, else zero. Invalid-index Logic fallback zero.
-    pub fn number(&self) -> Result<u16, Error> {
+    pub fn number(&self) -> u16 {
+        crate::error::or(self.try_number(), 0)
+    }
+
+    pub fn try_number(&self) -> Result<u16, Error> {
         let e = self.data()?;
         Ok(if e.id() != 0 { e.data().number() } else { 0 })
     }
     /// One-based unit index if an error exists and at least two executors exist, else zero. Logic fallback zero.
-    pub fn unit_no(&self) -> Result<usize, Error> {
-        Ok(if self.has_error()? && self.client.controllers.aime.units.len() >= 2 { self.index + 1 } else { 0 })
+    pub fn unit_no(&self) -> usize {
+        crate::error::or(self.try_unit_no(), 0)
+    }
+
+    pub fn try_unit_no(&self) -> Result<usize, Error> {
+        Ok(if self.try_has_error()? && self.client.controllers.aime.units.len() >= 2 { self.index + 1 } else { 0 })
     }
     /// Borrowed published message even without an error. Invalid-index Logic fallback empty.
-    pub fn message(&self) -> Result<&U16CStr, Error> {
+    pub fn message(&self) -> &U16CStr {
+        crate::error::or(self.try_message(), widestring::u16cstr!(""))
+    }
+
+    pub fn try_message(&self) -> Result<&U16CStr, Error> {
         Ok(self.data()?.data().message())
     }
     /// Raw reset type even without an error. Invalid-index Logic fallback zero/None.
-    pub fn reset_type(&self) -> Result<ErrorResetType, Error> {
+    pub fn reset_type(&self) -> ErrorResetType {
+        crate::error::or(self.try_reset_type(), ErrorResetType::None)
+    }
+
+    pub fn try_reset_type(&self) -> Result<ErrorResetType, Error> {
         Ok(self.data()?.data().reset_type())
     }
     /// Published timestamp even without an error. Invalid-index Logic fallback zero time.
-    pub fn time(&self) -> Result<DateTime, Error> {
+    pub fn time(&self) -> DateTime {
+        crate::error::or(self.try_time(), DateTime::default())
+    }
+
+    pub fn try_time(&self) -> Result<DateTime, Error> {
         Ok(DateTime::from_micros(self.data()?.data().time() as u64))
     }
 }

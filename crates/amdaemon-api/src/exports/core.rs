@@ -38,7 +38,7 @@ pub extern "C" fn Core_isExited() -> bool {
 pub extern "C" fn Core_kill(next_process: i32) {
     state::with(|api| {
         let result = match u32::try_from(next_process).ok().and_then(|raw| NextProcess::try_from(raw).ok()) {
-            Some(next) => api.client.kill(next),
+            Some(next) => api.client.try_kill(next),
             None => Err(Error::logic(format!("{next_process} is not a next process"))),
         };
         api.or_raise(result, ());
@@ -64,7 +64,7 @@ pub unsafe extern "C" fn Core_changeLanguage(language: *const u16) -> bool {
     // SAFETY: forwarded to the caller.
     let language = unsafe { abi::text(language) };
     state::with(|api| {
-        let result = api.client.change_language(language);
+        let result = api.client.try_change_language(language);
         api.or_raise(result, false)
     })
 }
@@ -72,7 +72,7 @@ pub unsafe extern "C" fn Core_changeLanguage(language: *const u16) -> bool {
 #[unsafe(no_mangle)]
 pub extern "C" fn Core_reboot() {
     state::with(|api| {
-        let result = api.client.reboot();
+        let result = api.client.try_reboot();
         api.or_raise(result, ());
     });
 }
@@ -198,20 +198,20 @@ pub extern "C" fn Version_PatchLimit_get() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn Version_canMake_fromParts(major: u32, minor: u32, patch: u32) -> bool {
-    Version::from_parts(major, minor, patch).is_ok()
+    Version::try_from_parts(major, minor, patch).is_ok()
 }
 
 /// `make(major, minor, patch)`; 0 for invalid parts.
 #[unsafe(no_mangle)]
 pub extern "C" fn Version_make_fromParts(major: u32, minor: u32, patch: u32) -> u32 {
-    state::with(|api| api.or_raise(Version::from_parts(major, minor, patch).map(Version::raw), 0))
+    state::with(|api| api.or_raise(Version::try_from_parts(major, minor, patch).map(Version::raw), 0))
 }
 
 /// Parses UTF-16 version text; text that is not ASCII digits and dots is not a version.
 fn parse(src: Option<&widestring::U16Str>) -> Result<Version, Error> {
     let src = src.ok_or_else(|| Error::logic("the version text is null"))?;
     let text = src.to_string().map_err(|_| Error::logic("the version text is not valid UTF-16"))?;
-    Version::parse(&text)
+    Version::try_parse(&text)
 }
 
 /// # Safety
