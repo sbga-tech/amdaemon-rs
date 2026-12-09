@@ -6,7 +6,7 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use crate::network::{ProbeTrace, TraceState};
-use backend::Icmp;
+use backend::Backend;
 
 /// What one probe was answered with (the reply class of `0x1403F08D0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,9 +93,9 @@ pub struct Tracer {
 
 impl Tracer {
     /// Advances one execute for `target`, returning the original completed-row hop verdict.
-    pub fn poll(&mut self, icmp: &Arc<dyn Icmp>, target: Ipv4Addr) -> Trace {
+    pub fn poll(&mut self, backend: &Backend, target: Ipv4Addr) -> Trace {
         if self.job.as_ref().is_none_or(|(current, _)| *current != target) {
-            self.job = Some((target, ProbeTrace::new(Arc::clone(icmp), target, MAX_HOPS)));
+            self.job = Some((target, ProbeTrace::new(Arc::clone(&backend.workers), Arc::clone(&backend.icmp), target, MAX_HOPS)));
         }
         let Some((_, trace)) = self.job.as_mut() else { return Trace::Done(None) };
         let state = if trace.step().is_err() {

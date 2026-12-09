@@ -864,7 +864,7 @@ fn unavailable_accounting_dns_skips_first_report_without_a_fatal() {
     let nvram = crate::nvram::NvramContext::new();
     let mut cx = Cx { backend: &mut backend, clock: &sim.clock, events: &mut events, config: &config, nvram: &nvram };
     let mut shared = ready_shared(&mut cx);
-    shared.dns = backend::dns::DnsTickets::new(std::sync::Arc::new(backend::mock::dns::SimDns::new()), b"12345678901")
+    shared.dns = backend::dns::DnsTickets::new(&backend::Threads, std::sync::Arc::new(backend::mock::dns::SimDns::new()), b"12345678901")
         .expect("unresolved DNS worker");
     billing.initialize(&mut cx);
     billing.set_credit_configuration([0, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
@@ -900,7 +900,7 @@ fn ready_shared(cx: &mut Cx<'_>) -> Shared {
         {
             let dns = backend::mock::dns::SimDns::new();
             dns.set_host("ib.naominet.jp", Some(Ipv4Addr::new(10, 9, 8, 7)));
-            let dns = backend::dns::DnsTickets::new(std::sync::Arc::new(dns), b"12345678901").expect("DNS worker");
+            let dns = backend::dns::DnsTickets::new(&backend::Threads, std::sync::Arc::new(dns), b"12345678901").expect("DNS worker");
             return Shared { link, dns };
         }
     }

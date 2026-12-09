@@ -17,6 +17,7 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use crate::Unsupported;
+use crate::workers::{Step, Task, Turn, Workers};
 
 #[cfg(not(target_arch = "wasm32"))]
 use hickory_resolver::TokioResolver;
@@ -100,6 +101,37 @@ enum TicketState {
     Done(TicketResult),
 }
 
+struct Lookups {
+    dns: Arc<dyn Dns>,
+    incoming: mpsc::Receiver<Arc<str>>,
+    outgoing: mpsc::Sender<Option<Ipv4Addr>>,
+}
+
+impl Task for Lookups {
+    fn step(&mut self, turn: Turn) -> Step {
+        let host = if turn.blocking {
+            match self.incoming.recv() {
+                Ok(host) => host,
+                Err(_) => return Step::Done,
+            }
+        } else {
+            match self.incoming.try_recv() {
+                Ok(host) => host,
+                Err(mpsc::TryRecvError::Empty) => return Step::Wait(Duration::ZERO),
+                Err(mpsc::TryRecvError::Disconnected) => return Step::Done,
+            }
+        };
+        let address = host.parse().ok().or_else(|| self.dns.lookup_a(&host, None)).filter(|address: &Ipv4Addr| {
+            let first = address.octets()[0];
+            first != 0 && first != 127 && first < 240
+        });
+        if self.outgoing.send(address).is_err() {
+            return Step::Done;
+        }
+        Step::Wait(Duration::ZERO)
+    }
+}
+
 /// The native auth DNS boundary: one worker, at most sixteen tickets, frame-polled completions and
 /// per-ticket 60/120/240/480/900-second retries. The initial query is immediate; only the first retry
 /// receives keychip-derived jitter. Lifetime is measured from ticket creation, not worker completion.
@@ -116,20 +148,10 @@ pub struct DnsTickets {
 impl DnsTickets {
     /// Starts the worker without performing any lookup on the caller. Dropping the service abandons
     /// queued work; an already running OS lookup may finish, but never blocks the dropping frame.
-    pub fn new(dns: Arc<dyn Dns>, keychip: &[u8]) -> std::io::Result<Self> {
+    pub fn new(workers: &dyn Workers, dns: Arc<dyn Dns>, keychip: &[u8]) -> std::io::Result<Self> {
         let (requests, incoming) = mpsc::channel::<Arc<str>>();
         let (outgoing, completions) = mpsc::channel();
-        std::thread::Builder::new().name("alDns".into()).spawn(move || {
-            while let Ok(host) = incoming.recv() {
-                let address = host.parse().ok().or_else(|| dns.lookup_a(&host, None)).filter(|address: &Ipv4Addr| {
-                    let first = address.octets()[0];
-                    first != 0 && first != 127 && first < 240
-                });
-                if outgoing.send(address).is_err() {
-                    break;
-                }
-            }
-        })?;
+        workers.start("alDns", Box::new(Lookups { dns, incoming, outgoing }))?.detach();
         let mut decimal = 0u32;
         for index in 7..11 {
             let byte = keychip.get(index).copied().unwrap_or(0);

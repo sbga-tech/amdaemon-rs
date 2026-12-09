@@ -332,7 +332,7 @@ fn alauth_uses_the_connected_store_and_provider_clock_and_publishes_verbatim_tok
         client.init(std::net::Ipv4Addr::LOCALHOST).unwrap();
         client.set_packet_data(b"packet").unwrap();
         for frame in 0..400 {
-            client.exec(&Env { tls: &provider, tick: frame * 20, now: 1_800_000_000 });
+            client.exec(&Env { tls: &provider, workers: &backend::Threads, tick: frame * 20, now: 1_800_000_000 });
             if client.state() != State::Running {
                 break;
             }

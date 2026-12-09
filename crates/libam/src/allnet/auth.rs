@@ -639,9 +639,9 @@ impl Auth {
         let epoch = local_secs(cx.clock) - UNIX_OFFSET;
         let tls = cx.backend.tls.as_ref();
         if !self.retracing {
-            self.abex.pump(&Pump { tls, fs: cx.backend.fs.as_ref(), tick, epoch });
+            self.abex.pump(&Pump { tls, workers: &*cx.backend.workers, fs: cx.backend.fs.as_ref(), tick, epoch });
             let utc_epoch = DateTime::from(cx.clock.utc_now()).0 / 1_000_000 - UNIX_OFFSET;
-            let env = Env { tls, tick, now: u64::try_from(utc_epoch).unwrap_or(0) };
+            let env = Env { tls, workers: &*cx.backend.workers, tick, now: u64::try_from(utc_epoch).unwrap_or(0) };
             self.al.exec(&env);
         }
         if let Some(notice) = self.abex.take_notice() {
@@ -803,7 +803,7 @@ impl Auth {
         }
         if self.dns.is_none() {
             let identity = self.identity.as_ref()?;
-            match DnsTickets::new(std::sync::Arc::clone(&cx.backend.dns), identity.keychip.as_bytes()) {
+            match DnsTickets::new(&*cx.backend.workers, std::sync::Arc::clone(&cx.backend.dns), identity.keychip.as_bytes()) {
                 Ok(dns) => self.dns = Some(dns),
                 Err(_) => return Some(800),
             }
@@ -863,7 +863,7 @@ impl Auth {
             self.sub = 11;
         }
         if self.sub == 11 {
-            if net.start_get_property(&cx.backend.adapters) == 0 {
+            if net.start_get_property(cx.backend) == 0 {
                 self.sub = 12;
             }
             return None;
@@ -975,7 +975,7 @@ impl Auth {
             self.sub = 12;
             return None;
         }
-        match self.tracer.poll(&cx.backend.icmp, Ipv4Addr::from(property.gateway.to_le_bytes())) {
+        match self.tracer.poll(cx.backend, Ipv4Addr::from(property.gateway.to_le_bytes())) {
             Trace::Running => None,
             Trace::Done(Some(hops)) if hops > 0 => {
                 self.leave_recovery();
@@ -1132,7 +1132,7 @@ impl Auth {
     fn traceroute(&mut self, cx: &mut Cx<'_>) {
         let target = if self.line == 4 { self.mobi } else { self.tenpo };
         let hops = match target {
-            Some(t) => match self.tracer.poll(&cx.backend.icmp, t) {
+            Some(t) => match self.tracer.poll(cx.backend, t) {
                 Trace::Running => return,
                 Trace::Done(hops) => hops,
             },

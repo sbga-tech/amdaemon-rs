@@ -13,7 +13,7 @@ publish.workspace = true
 adapters = ["dep:netdev", "dep:ipconfig", "windows-sys/Win32_NetworkManagement_IpHelper", "windows-sys/Win32_NetworkManagement_Ndis", "windows-sys/Win32_Networking_WinSock"]
 aime_db = ["dep:dns-lookup"]
 clock = ["dep:chrono", "dep:quanta", "dep:jiff", "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_SystemInformation", "windows-sys/Win32_System_Time"]
-dns = ["dep:hickory-resolver", "dep:tokio", "windows-sys/Win32_NetworkManagement_Dns"]
+dns = ["workers", "dep:hickory-resolver", "dep:tokio", "windows-sys/Win32_NetworkManagement_Dns"]
 fs = ["dep:symlink", "dep:fs2", "dep:libc", "windows-sys/Win32_Security", "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_IO"]
 hid = ["dep:hidapi", "windows-sys/Win32_Devices_DeviceAndDriverInstallation", "windows-sys/Win32_Devices_HumanInterfaceDevice", "windows-sys/Win32_Security", "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_IO", "windows-sys/Win32_System_Threading"]
 http = ["tls", "dep:ureq", "dep:reqwest", "dep:bytes", "dep:futures-util", "dep:async-speed-limit", "dep:tokio"]
@@ -32,8 +32,9 @@ thinca = ["clock", "dep:chrono"]
 tls = ["dep:openssl", "dep:openssl-src", "dep:openssl-sys", "dep:foreign-types", "dep:libc", "dep:security-framework", "dep:schannel"]
 video = ["dep:libloading"]
 wlan = []
+workers = []
 # Every interface.
-full = ["adapters", "aime_db", "clock", "dns", "fs", "hid", "http", "hwm", "icmp", "ipc", "keychip", "lan", "preload", "random", "registry", "serial", "services", "system", "thinca", "tls", "video", "wlan"]
+full = ["workers", "adapters", "aime_db", "clock", "dns", "fs", "hid", "http", "hwm", "icmp", "ipc", "keychip", "lan", "preload", "random", "registry", "serial", "services", "system", "thinca", "tls", "video", "wlan"]
 # Test doubles of the enabled interfaces (`mock`): never enabled in a release build, only by dev-dependencies.
 mock = ["dep:encoding_rs"]
 

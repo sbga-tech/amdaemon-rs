@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::Duration;
 
+use backend::{Step, Task, Turn, Workers};
 use backend::tls::{AllnetTls, TlsError, TlsOptions, TlsTrust, TrustStore};
 
 /// Connect, send and receive timeout of both clients.
@@ -81,29 +82,46 @@ struct Reply {
     store: Option<Arc<TrustStore>>,
 }
 
-fn transport(
-    mut session: Box<dyn AllnetTls>,
+struct Transport {
+    session: Box<dyn AllnetTls>,
     target: Target,
     request: Arc<[u8]>,
     commands: Receiver<Command>,
     replies: Sender<Reply>,
-) {
-    while let Ok(command) = commands.recv() {
+}
+
+impl Task for Transport {
+    fn step(&mut self, turn: Turn) -> Step {
+        let command = if turn.blocking {
+            self.commands.recv().map_err(|_| TryRecvError::Disconnected)
+        } else {
+            self.commands.try_recv()
+        };
+        let command = match command {
+            Ok(command) => command,
+            Err(TryRecvError::Empty) => return Step::Wait(Duration::ZERO),
+            Err(TryRecvError::Disconnected) => {
+                self.session.close();
+                return Step::Done;
+            }
+        };
+        let session = self.session.as_mut();
         let mut reply = Reply { result: Ok(0), bytes: [0; 1024], chain: Vec::new(), store: None };
         reply.result = match command.stage {
-            0 => connect(session.as_mut(), &target, command.timeout).map(|()| {
+            0 => connect(session, &self.target, command.timeout).map(|()| {
                 reply.chain = session.peer_chain();
                 reply.store = session.trust_store();
                 0
             }),
-            1 => session.set_io_timeout(command.timeout).and_then(|()| session.write(&request)).map(|()| 0),
+            1 => session.set_io_timeout(command.timeout).and_then(|()| session.write(&self.request)).map(|()| 0),
             _ => session.set_io_timeout(command.timeout).and_then(|()| session.read(&mut reply.bytes)),
         };
-        if replies.send(reply).is_err() {
-            break;
+        if self.replies.send(reply).is_err() {
+            self.session.close();
+            return Step::Done;
         }
+        Step::Wait(Duration::ZERO)
     }
-    session.close();
 }
 
 fn connect(session: &mut dyn AllnetTls, target: &Target, timeout: Duration) -> Result<(), TlsError> {
@@ -125,15 +143,22 @@ fn connect(session: &mut dyn AllnetTls, target: &Target, timeout: Duration) -> R
 
 impl Exchange {
     /// Moves an unconnected session into its worker; no transport operation runs on this thread.
-    pub fn new(session: Box<dyn AllnetTls>, target: Target, request: impl Into<Arc<[u8]>>) -> Self {
+    pub fn new(
+        workers: &dyn Workers,
+        session: Box<dyn AllnetTls>,
+        target: Target,
+        request: impl Into<Arc<[u8]>>,
+    ) -> Self {
         let (commands, command_rx) = mpsc::channel();
         let (reply_tx, replies) = mpsc::channel();
         let request = request.into();
-        let worker = std::thread::Builder::new()
-            .name("allnet-http".to_owned())
-            .spawn(move || transport(session, target, request, command_rx, reply_tx))
+        let worker = workers
+            .start("allnet-http", Box::new(Transport { session, target, request, commands: command_rx, replies: reply_tx }))
             .ok()
-            .map(|_| Worker { commands, replies });
+            .map(|worker| {
+                worker.detach();
+                Worker { commands, replies }
+            });
         Self {
             worker,
             stage: 0,

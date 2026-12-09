@@ -116,7 +116,7 @@ fn traceroute_requires_execute_calls_to_start_each_probe() {
     let (mut backend, _) = SimBackend::new(root.path());
     let mut engine = AmNetwork::default();
     engine.init(&mut backend, true).unwrap();
-    assert_eq!(engine.trace_start(&backend.icmp, u32::from_le_bytes([192, 168, 0, 1])), 0);
+    assert_eq!(engine.trace_start(&backend, u32::from_le_bytes([192, 168, 0, 1])), 0);
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(engine.trace_poll(), TraceState::Running, "no probes start before execute");
     std::thread::sleep(Duration::from_millis(20));

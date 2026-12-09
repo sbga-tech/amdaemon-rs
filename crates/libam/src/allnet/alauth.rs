@@ -54,6 +54,7 @@ pub enum Kind {
 pub struct Env<'a> {
     /// The TLS provider.
     pub tls: &'a dyn TlsProvider,
+    pub workers: &'a dyn backend::Workers,
     /// `GetTickCount`.
     pub tick: u64,
     /// UTC seconds since 1970.
@@ -266,7 +267,7 @@ impl AlAuth {
                     ca: None,
                     ocsp: true,
                 };
-                self.exchange = Some(Exchange::new(env.tls.open(), target, request));
+                self.exchange = Some(Exchange::new(env.workers, env.tls.open(), target, request));
                 self.substep = 3;
             }
             3..=5 => {

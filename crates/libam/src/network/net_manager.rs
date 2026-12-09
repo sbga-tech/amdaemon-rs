@@ -229,7 +229,7 @@ impl IpChecker {
             return;
         }
         if !self.issued {
-            let rc = io.net.start_get_property(&io.backend.adapters);
+            let rc = io.net.start_get_property(io.backend);
             self.issued = rc != 1;
             return;
         }
@@ -350,7 +350,7 @@ impl GatewayChecker {
             Phase::Check => {
                 let r = self.record;
                 if r.dhcp || (r.mask & r.ip) == (r.mask & r.gateway) {
-                    self.phase = if io.net.trace_start(&io.backend.icmp, r.gateway) == 0 {
+                    self.phase = if io.net.trace_start(io.backend, r.gateway) == 0 {
                         Phase::Trace
                     } else {
                         self.retry(io.now_s)
@@ -428,7 +428,7 @@ impl DnsChecker {
         self.resolver = 0;
         self.results = [0; 2];
         self.phase = Some(Phase::Trace);
-        let _ = io.net.dns_resolve(&io.backend.dns, ROUTER_NAMES[0]);
+        let _ = io.net.dns_resolve(io.backend, ROUTER_NAMES[0]);
     }
 
     /// Cancels the retry loop.
@@ -455,7 +455,7 @@ impl DnsChecker {
                 self.results[self.resolver] = if r == 0 { io.net.dns_result() } else { 0 };
                 if self.resolver == 0 {
                     self.resolver = 1;
-                    let _ = io.net.dns_resolve(&io.backend.dns, ROUTER_NAMES[1]);
+                    let _ = io.net.dns_resolve(io.backend, ROUTER_NAMES[1]);
                     return;
                 }
                 let found = if self.results[0] != 0 { self.results[0] } else { self.results[1] };
@@ -509,7 +509,7 @@ impl LocationRouterChecker {
     }
 
     fn begin_trace(&mut self, io: &mut Io<'_>) -> Phase {
-        if io.net.trace_start(&io.backend.icmp, self.target) == 0 { Phase::Trace } else { self.fail(io.now_s) }
+        if io.net.trace_start(io.backend, self.target) == 0 { Phase::Trace } else { self.fail(io.now_s) }
     }
 
     fn fail(&mut self, now_s: u64) -> Phase {

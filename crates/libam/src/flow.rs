@@ -106,6 +106,7 @@ impl Core {
         if !self.exists {
             return Vec::new();
         }
+        self.backend.workers.turn();
         match self.flow {
             FlowState::NotStarted | FlowState::AwaitingAnswer => {
                 if self.flow == FlowState::AwaitingAnswer {

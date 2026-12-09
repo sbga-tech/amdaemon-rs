@@ -426,7 +426,7 @@ fn channel_exchange() -> (libam::allnet::exchange::Exchange, std::sync::mpsc::Se
     use libam::allnet::exchange::{Exchange, Target};
     let (sender, receiver) = std::sync::mpsc::channel();
     let target = Target { addr: SERVER, port: 80, tls: false, server_name: String::new(), ca: None, ocsp: false };
-    let mut exchange = Exchange::new(Box::new(ChannelSession(receiver)), target, Vec::new());
+    let mut exchange = Exchange::new(&backend::Threads, Box::new(ChannelSession(receiver)), target, Vec::new());
     for _ in 0..2 {
         assert!(matches!(poll_exchange(&mut exchange, 0), libam::allnet::exchange::Poll::Advanced));
     }
@@ -528,7 +528,7 @@ fn auth_dns_worker_preserves_ticket_backoff_jitter_lifetime_and_tick_wrap() {
     let (record, requests) = mpsc::channel();
     let (replies, response) = mpsc::channel();
     let resolver = Arc::new(Resolver { requests: record, replies: Mutex::new(response) });
-    let mut dns = DnsTickets::new(resolver, b"AAAAAAA1234").expect("worker");
+    let mut dns = DnsTickets::new(&backend::Threads, resolver, b"AAAAAAA1234").expect("worker");
     let mut tick = u64::from(u32::MAX) - 1000;
     let ticket = dns.queue("failed.loc", tick, -1).expect("unlimited ticket");
     dns.update(tick);

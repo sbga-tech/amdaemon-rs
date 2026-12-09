@@ -67,6 +67,7 @@
 //! | `adapters` | `Adapters` | the network adapters: enumeration, read-back, address configuration | `Unsupported` | `WindowsAdapters` | `UnixAdapters` (read-only) |
 //! | `lan` | `LanNet` | other cabinets: LAN-install beacon socket and sync channel | `StdLanNet` | - | - |
 //! | `wlan` | `WlanSocket` | the Wi-Fi unit: announcement socket | `UdpAnnounce` | - | - |
+//! | `workers` | `Workers` | the OS: threads for the daemon's background work (network jobs, LAN install, DNS tickets, the exchange) | `Threads`; `Unsupported` on `wasm32` | - | - |
 //! | `aime_db` | `AimeDbTransport` | the Aime DB server: resolution and connections | `TcpTransport` | - | - |
 //! | `keychip` | `KeychipDriver` | the keychip driver and its registry store | `Unsupported` | `WindowsKeychip` | - |
 //! | `hwm` | `HwMonitor` | the hardware monitor driver | `Unsupported` | `WindowsHwMonitor` | - |
@@ -174,6 +175,8 @@ pub mod video;
 mod windows;
 #[cfg(feature = "wlan")]
 pub mod wlan;
+#[cfg(feature = "workers")]
+pub mod workers;
 
 #[cfg(any(feature = "clock", feature = "serial"))]
 use std::rc::Rc;
@@ -183,7 +186,8 @@ use std::rc::Rc;
     feature = "dns",
     feature = "icmp",
     feature = "lan",
-    feature = "random"
+    feature = "random",
+    feature = "workers"
 ))]
 use std::sync::Arc;
 
@@ -242,6 +246,10 @@ pub use tls::{AllnetTls, TlsError, TlsProvider};
 pub use video::{DisplayMode, DisplayRequest, VideoDriver, VideoError, VideoSession};
 #[cfg(feature = "wlan")]
 pub use wlan::WlanSocket;
+#[cfg(all(feature = "workers", not(target_arch = "wasm32")))]
+pub use workers::Threads;
+#[cfg(feature = "workers")]
+pub use workers::{Handle, Step, Task, Turn, Worker, Workers};
 
 /// The external interfaces of the machine, one public field per enabled interface but `ipc`.
 #[non_exhaustive]
@@ -268,6 +276,9 @@ pub struct Backend {
 
     #[cfg(feature = "random")]
     pub random: Arc<dyn Random>,
+
+    #[cfg(feature = "workers")]
+    pub workers: Arc<dyn Workers>,
 
     // Network.
     /// Blocking HTTP client.
@@ -371,6 +382,9 @@ impl Default for Backend {
 
             #[cfg(feature = "random")]
             random: random::builtin(),
+
+            #[cfg(feature = "workers")]
+            workers: workers::builtin(),
 
             #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
             http: Box::new(http::UreqHttp::new()),

@@ -109,6 +109,7 @@ struct Job {
 pub struct Pump<'a> {
     /// The TLS provider.
     pub tls: &'a dyn TlsProvider,
+    pub workers: &'a dyn backend::Workers,
     /// The cabinet file system, where the title CA file lives.
     pub fs: &'a dyn backend::Fs,
     /// `GetTickCount`.
@@ -381,7 +382,7 @@ impl Abex {
                     ocsp: tls && session.mode == Mode::AuthData,
                 };
                 let request = std::mem::take(&mut self.jobs[0].request);
-                self.jobs[0].exchange = Some(Exchange::new(env.tls.open(), target, request));
+                self.jobs[0].exchange = Some(Exchange::new(env.workers, env.tls.open(), target, request));
                 self.jobs[0].step = Step::Connect;
             }
             Step::Connect | Step::Send | Step::Receive => {

@@ -18,11 +18,11 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::allnet::trace::Reply;
-use backend::{AdapterId, Adapters, Backend, DhcpApply, Dns, Icmp, InterfaceKind, KeyMode, RegValue, Registry};
+use backend::workers;
+use backend::{AdapterId, Adapters, Backend, DhcpApply, Icmp, InterfaceKind, KeyMode, RegValue, Registry, Workers};
 
 /// The fixed wait after a write before the read-back (P.5 `0x1402CCE30`).
 const SETTLE: Duration = Duration::from_secs(10);
@@ -315,15 +315,17 @@ enum Job {
     Read(Receiver<Result<PropertyBuffer, i32>>),
 }
 
-fn spawn<T: Send + 'static>(name: &str, work: impl FnOnce() -> T + Send + 'static) -> Result<Receiver<T>, ()> {
+fn spawn<T: Send + 'static>(
+    workers: &dyn Workers,
+    name: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<Receiver<T>, ()> {
     let (sender, outcome) = channel();
-    thread::Builder::new()
-        .name(name.into())
-        .spawn(move || {
-            let _ = sender.send(work());
-        })
-        .map(|_| outcome)
-        .map_err(|_| ())
+    workers::once(workers, name, move || {
+        let _ = sender.send(work());
+    })
+    .map(|()| outcome)
+    .map_err(|_| ())
 }
 
 /// GetProperty chain `slot-open -> read -> collect` (P.5).
@@ -341,7 +343,7 @@ fn run_get(adapters: &dyn Adapters, adapter: &Adapter) -> JobOutcome {
 
 enum Probe {
     Ready,
-    Waiting { answer: Receiver<Option<Reply>>, started: Instant },
+    Waiting { answer: Receiver<Option<Reply>>, started: Duration },
     Complete(Reply),
 }
 
@@ -349,6 +351,7 @@ enum Probe {
 pub(crate) struct ProbeTrace {
     pub(crate) state: TraceState,
     hops: u32,
+    workers: Arc<dyn Workers>,
     icmp: Arc<dyn Icmp>,
     target: Ipv4Addr,
     ttl: u8,
@@ -358,10 +361,11 @@ pub(crate) struct ProbeTrace {
 }
 
 impl ProbeTrace {
-    pub(crate) fn new(icmp: Arc<dyn Icmp>, target: Ipv4Addr, max_ttl: u8) -> Self {
+    pub(crate) fn new(workers: Arc<dyn Workers>, icmp: Arc<dyn Icmp>, target: Ipv4Addr, max_ttl: u8) -> Self {
         Self {
             state: TraceState::Running,
             hops: 0,
+            workers,
             icmp,
             target,
             ttl: 1,
@@ -376,13 +380,10 @@ impl ProbeTrace {
         if let Some(probe) = self.row.iter_mut().find(|probe| matches!(probe, Probe::Ready)) {
             let icmp = Arc::clone(&self.icmp);
             let (target, ttl) = (self.target, self.ttl);
-            #[cfg(not(target_arch = "wasm32"))]
-            let started = Instant::now();
-            let answer = spawn("altr-probe", move || {
+            let started = self.workers.now();
+            let answer = spawn(&*self.workers, "altr-probe", move || {
                 icmp.echo(target, ttl, PROBE_TIMEOUT).ok().map(|reply| Reply::from(reply.status))
             })?;
-            #[cfg(target_arch = "wasm32")]
-            let started = Instant::now();
             *probe = Probe::Waiting { answer, started };
         }
         for probe in &mut self.row {
@@ -390,7 +391,7 @@ impl ProbeTrace {
             match answer.try_recv() {
                 Ok(Some(reply)) => *probe = Probe::Complete(reply),
                 Ok(None) | Err(TryRecvError::Disconnected) => return Err(()),
-                Err(TryRecvError::Empty) if started.elapsed() > PROBE_TIMEOUT => {
+                Err(TryRecvError::Empty) if self.workers.now().saturating_sub(*started) > PROBE_TIMEOUT => {
                     *probe = Probe::Complete(Reply::Silent)
                 }
                 Err(TryRecvError::Empty) => {}
@@ -564,7 +565,7 @@ impl AmNetwork {
             Job::Settle { started_ms } => {
                 let elapsed = clock.tick_ms().saturating_sub(started_ms);
                 if elapsed >= SETTLE.as_millis() as u64 {
-                    self.spawn_read(&backend.adapters)
+                    self.spawn_read(backend)
                 } else {
                     Some(Job::Settle { started_ms })
                 }
@@ -587,25 +588,25 @@ impl AmNetwork {
         };
     }
 
-    fn spawn_read(&self, adapters: &Arc<dyn Adapters>) -> Option<Job> {
+    fn spawn_read(&self, backend: &Backend) -> Option<Job> {
         let Some(adapter) = self.eth0.clone() else {
             return Some(Job::Ready((-1, None)));
         };
-        let adapters = Arc::clone(adapters);
-        match spawn("amNetwork", move || read_property(&*adapters, &adapter)) {
+        let adapters = Arc::clone(&backend.adapters);
+        match spawn(&*backend.workers, "amNetwork", move || read_property(&*adapters, &adapter)) {
             Ok(outcome) => Some(Job::Read(outcome)),
             Err(()) => Some(Job::Ready((-1, None))),
         }
     }
 
     /// Get-property request (`0x1402CABC0`): 0 accepted, 1 busy, -3 not initialised.
-    pub fn start_get_property(&mut self, adapters: &Arc<dyn Adapters>) -> i32 {
+    pub fn start_get_property(&mut self, backend: &Backend) -> i32 {
         if let Some(code) = self.start_check() {
             return code;
         }
         let Some(adapter) = self.eth0.clone() else { return 0 };
-        let adapters = Arc::clone(adapters);
-        match spawn("amNetwork", move || run_get(&*adapters, &adapter)) {
+        let adapters = Arc::clone(&backend.adapters);
+        match spawn(&*backend.workers, "amNetwork", move || run_get(&*adapters, &adapter)) {
             Ok(outcome) => self.job = Some(Job::Get(outcome)),
             Err(()) => self.last_result = -1,
         }
@@ -630,7 +631,7 @@ impl AmNetwork {
             }
         };
         let adapters = Arc::clone(&backend.adapters);
-        match spawn("amNetwork", move || apply_plan(&*adapters, &adapter, plan)) {
+        match spawn(&*backend.workers, "amNetwork", move || apply_plan(&*adapters, &adapter, plan)) {
             Ok(outcome) => self.job = Some(Job::Apply(outcome)),
             Err(()) => self.last_result = -1,
         }
@@ -654,7 +655,7 @@ impl AmNetwork {
     }
 
     /// amDnsResolveName (async): 0 accepted.
-    pub fn dns_resolve(&mut self, dns: &Arc<dyn Dns>, name: &str) -> i32 {
+    pub fn dns_resolve(&mut self, backend: &Backend, name: &str) -> i32 {
         if !self.initialised {
             return -3;
         }
@@ -666,8 +667,8 @@ impl AmNetwork {
             return -2;
         }
         let name = name.to_owned();
-        let dns = Arc::clone(dns);
-        let Ok(outcome) = spawn("amDns", move || dns.lookup_a(&name, Some(DNS_TIMEOUT))) else {
+        let dns = Arc::clone(&backend.dns);
+        let Ok(outcome) = spawn(&*backend.workers, "amDns", move || dns.lookup_a(&name, Some(DNS_TIMEOUT))) else {
             return -1;
         };
         self.dns_out = 0;
@@ -705,14 +706,19 @@ impl AmNetwork {
     }
 
     /// altrStartTraceroute: 0 accepted.
-    pub fn trace_start(&mut self, icmp: &Arc<dyn Icmp>, target: u32) -> i32 {
+    pub fn trace_start(&mut self, backend: &Backend, target: u32) -> i32 {
         if !self.altr {
             return 3;
         }
         if self.trace.as_ref().is_some_and(|trace| trace.state == TraceState::Running) {
             return 4;
         }
-        self.trace = Some(ProbeTrace::new(Arc::clone(icmp), Ipv4Addr::from(target.to_le_bytes()), MAX_TTL));
+        self.trace = Some(ProbeTrace::new(
+            Arc::clone(&backend.workers),
+            Arc::clone(&backend.icmp),
+            Ipv4Addr::from(target.to_le_bytes()),
+            MAX_TTL,
+        ));
         0
     }
 

@@ -108,6 +108,8 @@ pub fn machine(root: impl Into<std::path::PathBuf>) -> Backend {
         preload: Box::new(SimPreloader::new()),
         #[cfg(feature = "random")]
         random: crate::random::builtin(),
+        #[cfg(feature = "workers")]
+        workers: crate::workers::builtin(),
         #[cfg(feature = "http")]
         http: Box::new(SimHttp::new()),
         #[cfg(feature = "http")]

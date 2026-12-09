@@ -13,7 +13,7 @@ mock = ["backend/mock"]
 
 [dependencies]
 # Every external interface libam reads; the IPC objects are the daemon's and the game's, not libam's.
-backend = { workspace = true, features = ["adapters", "aime_db", "clock", "dns", "fs", "hid", "http", "hwm", "icmp", "keychip", "lan", "preload", "random", "registry", "serial", "services", "system", "thinca", "tls", "video", "wlan"] }
+backend = { workspace = true, features = ["adapters", "aime_db", "clock", "dns", "fs", "hid", "http", "hwm", "icmp", "keychip", "lan", "preload", "random", "registry", "serial", "services", "system", "thinca", "tls", "video", "wlan", "workers"] }
 tracing.workspace = true
 thiserror = "2"
 # Configuration loader (`config/**`).

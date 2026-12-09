@@ -10,10 +10,8 @@
 //! starts and exit publication, but failed prerequisites still count as settled for the composite boot gate.
 
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::config::LanInstallConfig;
 use crate::interface::LibamEvent;
@@ -24,6 +22,7 @@ use crate::appimage::icf::{self, IcfSet, LoadMode};
 use crate::module::{Cx, ErrorCell, Lifecycle, StateWord};
 use crate::platform::dongle::{read_game_id, read_platform_id};
 use backend::lan::{Datagram, LanNet, SyncListener};
+use backend::{Step, Task, Turn, Worker};
 use backend::{Backend, KeyMode, RegValue, RegistryOptions};
 
 /// Registry key of the install request (`0x140303370`, L.12).
@@ -59,7 +58,7 @@ pub struct NetInputs {
 /// The client role (`amsGcatcher`).
 #[derive(Debug)]
 struct Catcher {
-    worker: Option<RoleWorker>,
+    worker: Option<Worker>,
     snapshot: Arc<Mutex<Option<CatcherSnapshot>>>,
     ctx: Option<BeaconContext>,
     next_open_ms: u64,
@@ -72,7 +71,7 @@ struct Catcher {
 /// The server role (`amGdeliverSelf`).
 #[derive(Debug)]
 struct Server {
-    worker: Option<RoleWorker>,
+    worker: Option<Worker>,
     ctx: Option<BeaconContext>,
     next_open_ms: u64,
     failed: bool,
@@ -84,108 +83,78 @@ struct CatcherSnapshot {
     multiple: bool,
 }
 
-/// Cancellation owns the role lifetime; the worker alone owns and closes its sockets.
-#[derive(Debug)]
-struct RoleWorker {
-    stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl RoleWorker {
-    fn start(name: &str, work: impl FnOnce(Arc<AtomicBool>) + Send + 'static) -> std::io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
-        let handle = thread::Builder::new().name(name.into()).spawn(move || work(worker_stop))?;
-        Ok(Self { stop, handle: Some(handle) })
-    }
-}
-
-impl Drop for RoleWorker {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(handle) = self.handle.take() {
-            handle.thread().unpark();
-            let _ = handle.join();
-        }
-    }
-}
-
-fn run_catcher(
-    mut socket: Box<dyn Datagram>,
+struct CatcherTask {
+    socket: Box<dyn Datagram>,
     lan: Arc<dyn LanNet>,
-    mut ctx: BeaconContext,
+    ctx: BeaconContext,
     passive: bool,
     snapshot: Arc<Mutex<Option<CatcherSnapshot>>>,
-    stop: Arc<AtomicBool>,
-) {
-    let mut previous_sender = None;
-    let mut previous_list = Vec::new();
-    while !stop.load(Ordering::Acquire) {
-        let deadline = Instant::now() + Duration::from_millis(1000);
-        let data = loop {
-            match socket.recv() {
-                Ok(Some(data)) => break Some(data),
-                Err(_) => break None,
-                Ok(None) => {
-                    if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
-                        break None;
-                    }
-                    thread::park_timeout(Duration::from_millis(1));
-                }
-            }
+    previous_sender: Option<Ipv4Addr>,
+    previous_list: Vec<Ipv4Addr>,
+    deadline: Option<Duration>,
+}
+
+impl Task for CatcherTask {
+    fn step(&mut self, turn: Turn) -> Step {
+        let deadline = *self.deadline.get_or_insert(turn.now + Duration::from_millis(1000));
+        let data = match self.socket.recv() {
+            Ok(Some(data)) => Some(data),
+            Err(_) => None,
+            Ok(None) if turn.now < deadline => return Step::Wait(Duration::from_millis(1)),
+            Ok(None) => None,
         };
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
+        self.deadline = None;
         if let Some(data) = data {
-            ctx.check_beacon(&data);
-            let multiple = ctx.valid && Catcher::is_multiple(previous_sender, &previous_list, ctx.sender_ip);
-            if ctx.valid {
-                previous_sender = ctx.sender_ip;
-                previous_list.clone_from(&ctx.ips);
+            self.ctx.check_beacon(&data);
+            let multiple =
+                self.ctx.valid && Catcher::is_multiple(self.previous_sender, &self.previous_list, self.ctx.sender_ip);
+            if self.ctx.valid {
+                self.previous_sender = self.ctx.sender_ip;
+                self.previous_list.clone_from(&self.ctx.ips);
             }
-            let installing = !passive && ctx.valid && ctx.need_sync && ctx.server_state == 0;
-            if !passive
+            let installing = !self.passive && self.ctx.valid && self.ctx.need_sync && self.ctx.server_state == 0;
+            if !self.passive
                 && !multiple
                 && !installing
-                && ctx.need_send_sync()
-                && let (Some(server), Some(own)) = (ctx.sender_ip, ctx.own_ip)
+                && self.ctx.need_send_sync()
+                && let (Some(server), Some(own)) = (self.ctx.sender_ip, self.ctx.own_ip)
             {
-                let _ = lan.send_sync(server, own);
+                let _ = self.lan.send_sync(server, own);
             }
-            *snapshot.lock().unwrap_or_else(|error| error.into_inner()) =
-                Some(CatcherSnapshot { ctx: ctx.clone(), multiple });
+            *self.snapshot.lock().unwrap_or_else(|error| error.into_inner()) =
+                Some(CatcherSnapshot { ctx: self.ctx.clone(), multiple });
             if multiple || installing {
-                return;
+                return Step::Done;
             }
         }
-        thread::park_timeout(ROLE_TICK);
+        Step::Wait(ROLE_TICK)
     }
 }
 
-fn run_server(
-    mut socket: Box<dyn Datagram>,
-    mut listener: Box<dyn SyncListener>,
-    mut ctx: BeaconContext,
+struct ServerTask {
+    socket: Box<dyn Datagram>,
+    listener: Box<dyn SyncListener>,
+    ctx: BeaconContext,
     ip: Ipv4Addr,
     interval: Duration,
-    stop: Arc<AtomicBool>,
-) {
-    let mut last_send: Option<Instant> = None;
-    while !stop.load(Ordering::Acquire) {
-        if last_send.is_none_or(|last| last.elapsed() >= interval) {
-            if let Some(bytes) = ctx.build_beacon(ip, 0) {
-                let _ = socket.send(&bytes);
+    last_send: Option<Duration>,
+}
+
+impl Task for ServerTask {
+    fn step(&mut self, turn: Turn) -> Step {
+        if self.last_send.is_none_or(|last| turn.now.saturating_sub(last) >= self.interval) {
+            if let Some(bytes) = self.ctx.build_beacon(self.ip, 0) {
+                let _ = self.socket.send(&bytes);
             }
-            last_send = Some(Instant::now());
+            self.last_send = Some(turn.now);
         }
-        // Exactly one bounded cycle per active tick; the transport recreates its listener after every outcome.
-        if let Ok(Some(payload)) = listener.accept() {
-            ctx.add_server_ip(Ipv4Addr::from(payload));
+        if let Ok(Some(payload)) = self.listener.accept() {
+            self.ctx.add_server_ip(Ipv4Addr::from(payload));
         }
-        thread::park_timeout(ROLE_TICK);
+        Step::Wait(ROLE_TICK)
     }
 }
+
 /// Refresh the chosen NIC's IP/mask/link and independently enforce the keychip network at socket opening.
 /// Link-down retries after the IP poll interval; failed property reads or subnet mismatch abort this setup.
 fn adapter_ip(backend: &mut Backend, index: u32) -> Result<Option<Ipv4Addr>, ()> {
@@ -465,9 +434,17 @@ impl NetInstall {
                     catcher.ctx = Some(ctx.clone());
                     let snapshot = Arc::clone(&catcher.snapshot);
                     let lan = Arc::clone(&backend.lan);
-                    match RoleWorker::start("lan-catcher", move |stop| {
-                        run_catcher(socket, lan, ctx, mode == 2, snapshot, stop)
-                    }) {
+                    let task = CatcherTask {
+                        socket,
+                        lan,
+                        ctx,
+                        passive: mode == 2,
+                        snapshot,
+                        previous_sender: None,
+                        previous_list: Vec::new(),
+                        deadline: None,
+                    };
+                    match backend.workers.start("lan-catcher", Box::new(task)) {
                         Ok(worker) => catcher.worker = Some(worker),
                         Err(_) => catcher.failed = true,
                     }
@@ -538,9 +515,8 @@ impl NetInstall {
                         (Ok(socket), Ok(listener)) => {
                             ctx.sender_ip = Some(ip);
                             ctx.add_server_ip(ip);
-                            match RoleWorker::start("lan-server", move |stop| {
-                                run_server(socket, listener, ctx, ip, interval, stop)
-                            }) {
+                            let task = ServerTask { socket, listener, ctx, ip, interval, last_send: None };
+                            match backend.workers.start("lan-server", Box::new(task)) {
                                 Ok(worker) => server.worker = Some(worker),
                                 Err(_) => server.failed = true,
                             }
