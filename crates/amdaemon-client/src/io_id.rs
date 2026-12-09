@@ -44,10 +44,6 @@ pub(crate) fn id_to_u16(id: &Id) -> &U16Str {
     U16Str::from_slice(&id.units[..id.len as usize])
 }
 
-pub(crate) fn copy_id(id: &U16Str) -> Result<Id, Error> {
-    Id::from_user(id)
-}
-
 pub(crate) fn bound_id(id: &U16Str) -> Id {
     Id::from_user(id).unwrap_or_else(|error| {
         crate::error::raise(error);

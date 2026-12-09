@@ -75,7 +75,7 @@ impl AccessCode {
         crate::error::or(Self::try_make(values), Self(values))
     }
 
-    pub fn try_make(values: [u8; 10]) -> Result<Self, Error> {
+    fn try_make(values: [u8; 10]) -> Result<Self, Error> {
         let code = Self(values);
         if code.valid() { Ok(code) } else { Err(Error::logic("the access-code bytes are not decimal BCD")) }
     }
@@ -86,7 +86,7 @@ impl AccessCode {
         crate::error::or(Self::try_parse(src, separator), Self([0xFF; 10]))
     }
 
-    pub fn try_parse(src: &U16Str, separator: Option<&U16Str>) -> Result<Self, Error> {
+    fn try_parse(src: &U16Str, separator: Option<&U16Str>) -> Result<Self, Error> {
         Self::parse_inner(src, separator).map_err(Error::logic)
     }
     /// Checks the exact native parser without raising an error or allocating diagnostic storage.
@@ -144,7 +144,7 @@ impl AccessCode {
         crate::error::or(self.try_digit(index), 0)
     }
 
-    pub fn try_digit(self, index: usize) -> Result<u8, Error> {
+    fn try_digit(self, index: usize) -> Result<u8, Error> {
         if index >= Self::DIGIT_COUNT {
             return Err(Error::logic("the access-code digit index is out of range"));
         }
@@ -335,7 +335,7 @@ impl AimeErrorId {
         crate::error::or(self.try_category(), AimeErrorCategory::Unknown)
     }
 
-    pub fn try_category(self) -> Result<AimeErrorCategory, Error> {
+    fn try_category(self) -> Result<AimeErrorCategory, Error> {
         Ok(match self.0 {
             0 => AimeErrorCategory::None,
             4..=7 | 11 | 14 | 17 | 18 | 23..=29 => AimeErrorCategory::Warning,

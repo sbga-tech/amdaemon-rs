@@ -187,7 +187,7 @@ impl Network<'_> {
         crate::error::or(self.try_start_test(), false)
     }
 
-    pub fn try_start_test(&mut self) -> Result<bool, Error> {
+    fn try_start_test(&mut self) -> Result<bool, Error> {
         if !self.can_start_test() {
             return Ok(false);
         }
@@ -268,7 +268,7 @@ impl NetworkTestInfo<'_> {
         crate::error::or(self.try_available_item(index), NetworkTestItem::IpAddress)
     }
 
-    pub fn try_available_item(&self, index: u32) -> Result<NetworkTestItem, Error> {
+    fn try_available_item(&self, index: u32) -> Result<NetworkTestItem, Error> {
         self.data()
             .items()
             .iter()
@@ -283,7 +283,7 @@ impl NetworkTestInfo<'_> {
         crate::error::or(self.try_is_available_item(item), false)
     }
 
-    pub fn try_is_available_item(&self, item: u32) -> Result<bool, Error> {
+    fn try_is_available_item(&self, item: u32) -> Result<bool, Error> {
         Ok(self.item(item)?.available())
     }
     /// State; invalid-item returning-hook fallback: Idle (0).
@@ -291,7 +291,7 @@ impl NetworkTestInfo<'_> {
         crate::error::or(self.try_state(item), NetworkTestState::Idle)
     }
 
-    pub fn try_state(&self, item: u32) -> Result<NetworkTestState, Error> {
+    fn try_state(&self, item: u32) -> Result<NetworkTestState, Error> {
         Ok(self.item(item)?.state())
     }
     /// Running checker predicate, inferred from DLL `NetworkTestInfo_isBusy`.
@@ -299,7 +299,7 @@ impl NetworkTestInfo<'_> {
         crate::error::or(self.try_is_busy(item), false)
     }
 
-    pub fn try_is_busy(&self, item: u32) -> Result<bool, Error> {
+    fn try_is_busy(&self, item: u32) -> Result<bool, Error> {
         Ok(self.try_state(item)? == NetworkTestState::Running)
     }
     /// Finished checker predicate, inferred from DLL `NetworkTestInfo_isDone`.
@@ -307,7 +307,7 @@ impl NetworkTestInfo<'_> {
         crate::error::or(self.try_is_done(item), false)
     }
 
-    pub fn try_is_done(&self, item: u32) -> Result<bool, Error> {
+    fn try_is_done(&self, item: u32) -> Result<bool, Error> {
         Ok(self.try_state(item)? == NetworkTestState::Done)
     }
     /// Result; invalid-item returning-hook fallback: None (0).
@@ -315,7 +315,7 @@ impl NetworkTestInfo<'_> {
         crate::error::or(self.try_result(item), NetworkTestResult::None)
     }
 
-    pub fn try_result(&self, item: u32) -> Result<NetworkTestResult, Error> {
+    fn try_result(&self, item: u32) -> Result<NetworkTestResult, Error> {
         Ok(self.item(item)?.result())
     }
     /// Hops parsed by the daemon.
@@ -337,7 +337,7 @@ impl NetworkTestInfo<'_> {
         crate::error::or(self.try_status_text(item, blink), U16String::new())
     }
 
-    pub fn try_status_text(&self, item: u32, blink: bool) -> Result<U16String, Error> {
+    fn try_status_text(&self, item: u32, blink: bool) -> Result<U16String, Error> {
         let data = self.item(item)?;
         if data.state() == NetworkTestState::Running {
             return Ok(self.busy_status_text(blink).as_ustr().to_owned());

@@ -13,7 +13,7 @@ fn accounting_count<R>(
     let Some([month, _, _]) = api.handles.decode(handle, "AccountingPlayCountItem") else {
         return fallback;
     };
-    api.client.accounting().try_play_count_item(month).map_or(fallback, read)
+    api.attempt(|c| read(c.accounting().play_count_item(month))).unwrap_or(fallback)
 }
 
 fn wifi_unit<R>(
@@ -25,8 +25,7 @@ fn wifi_unit<R>(
     let Some([index, _, _]) = api.handles.decode(handle, "WiFiUnit") else {
         return fallback;
     };
-    let wifi = api.client.wifi();
-    wifi.try_unit(index).map_or(fallback, read)
+    api.attempt(|c| read(c.wifi().unit(index))).unwrap_or(fallback)
 }
 
 /// # Safety
@@ -77,12 +76,7 @@ pub unsafe extern "C" fn allnet_AccountingUnit_accountItem(
 ) -> bool {
     state::with(|api| {
         let index = api.handles.decode(unit, "AccountingUnit").map_or(u32::MAX, |[i, _, _]| i);
-        let result = api.client.accounting().player_key(index).try_account_item(
-            kindCode as u32,
-            statusCode as u32,
-            itemCount as u32,
-        );
-        api.or_raise(result, false)
+        api.client.accounting().player_key(index).account_item(kindCode as u32, statusCode as u32, itemCount as u32)
     })
 }
 
@@ -93,13 +87,7 @@ pub unsafe extern "C" fn allnet_AccountingUnit_accountItem(
 pub unsafe extern "C" fn allnet_AccountingUnit_beginPlay(unit: *const c_void, kindCode: i32, statusCode: i32) -> u32 {
     state::with(|api| {
         let index = api.handles.decode(unit, "AccountingUnit").map_or(u32::MAX, |[i, _, _]| i);
-        let result = api
-            .client
-            .accounting()
-            .player_key(index)
-            .try_begin_play(kindCode as u32, statusCode as u32)
-            .map(|handle| handle.0);
-        api.or_raise(result, 0)
+        api.client.accounting().player_key(index).begin_play(kindCode as u32, statusCode as u32).0
     })
 }
 
@@ -127,11 +115,10 @@ pub unsafe extern "C" fn allnet_AccountingUnit_continuePlay(
 ) -> u32 {
     state::with(|api| {
         let index = api.handles.decode(unit, "AccountingUnit").map_or(u32::MAX, |[i, _, _]| i);
-        let result = api
-            .client
+        api.client
             .accounting()
             .player_key(index)
-            .try_continue_play(
+            .continue_play(
                 amdaemon_client::AccountingHandle(prevHandle),
                 prevKindCode as u32,
                 prevStatusCode as u32,
@@ -139,8 +126,7 @@ pub unsafe extern "C" fn allnet_AccountingUnit_continuePlay(
                 nextKindCode as u32,
                 nextStatusCode as u32,
             )
-            .map(|handle| handle.0);
-        api.or_raise(result, 0)
+            .0
     })
 }
 
@@ -157,13 +143,12 @@ pub unsafe extern "C" fn allnet_AccountingUnit_endPlay(
 ) -> bool {
     state::with(|api| {
         let index = api.handles.decode(unit, "AccountingUnit").map_or(u32::MAX, |[i, _, _]| i);
-        let result = api.client.accounting().player_key(index).try_end_play(
+        api.client.accounting().player_key(index).end_play(
             amdaemon_client::AccountingHandle(handle),
             kindCode as u32,
             statusCode as u32,
             itemCount as u32,
-        );
-        api.or_raise(result, false)
+        )
     })
 }
 
@@ -205,8 +190,7 @@ pub unsafe extern "C" fn allnet_AccountingUnit_putGeneralId(
     let id = unsafe { abi::text(generalId) }.unwrap_or(u16cstr!("").as_ustr());
     state::with(|api| {
         let index = api.handles.decode(unit, "AccountingUnit").map_or(u32::MAX, |[i, _, _]| i);
-        let result = api.client.accounting().player_key(index).try_put_general_id(kindCode as u32, id);
-        api.or_raise(result, false)
+        api.client.accounting().player_key(index).put_general_id(kindCode as u32, id)
     })
 }
 
@@ -217,8 +201,7 @@ pub unsafe extern "C" fn allnet_AccountingUnit_putGeneralId(
 pub unsafe extern "C" fn allnet_AccountingUnit_putQuantity(unit: *const c_void, kindCode: i32, quantity: i32) -> bool {
     state::with(|api| {
         let index = api.handles.decode(unit, "AccountingUnit").map_or(u32::MAX, |[i, _, _]| i);
-        let result = api.client.accounting().player_key(index).try_put_quantity(kindCode as u32, quantity as u32);
-        api.or_raise(result, false)
+        api.client.accounting().player_key(index).put_quantity(kindCode as u32, quantity as u32)
     })
 }
 
@@ -235,8 +218,10 @@ pub extern "C" fn allnet_Accounting_getMode() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn allnet_Accounting_getPlayCountItem(month: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.accounting().try_play_count_item(month as u32).map(|_| month as u32);
-        let month = api.or_raise(result, u32::MAX);
+        let month = api.attempt_or(u32::MAX, |c| {
+            c.accounting().play_count_item(month as u32);
+            month as u32
+        });
         api.handles.get("AccountingPlayCountItem", [month, 0, 0])
     })
 }
@@ -244,8 +229,7 @@ pub extern "C" fn allnet_Accounting_getPlayCountItem(month: i32) -> *mut c_void 
 #[unsafe(no_mangle)]
 pub extern "C" fn allnet_Accounting_getPlayer(playerIndex: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.accounting().try_player(playerIndex as u32).map(|unit| unit.player_index());
-        let index = api.or_raise(result, u32::MAX);
+        let index = api.client.accounting().player(playerIndex as u32).player_index();
         api.handles.get("AccountingUnit", [index, 0, 0])
     })
 }
@@ -292,10 +276,7 @@ pub extern "C" fn allnet_Accounting_isReporting() -> bool {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn allnet_Accounting_setNearFullEnabled(enabled: u8) -> bool {
-    state::with(|api| {
-        let result = api.client.accounting().try_set_near_full_enabled(abi::flag(enabled));
-        api.or_raise(result, false)
-    })
+    state::with(|api| api.client.accounting().set_near_full_enabled(abi::flag(enabled)))
 }
 
 #[unsafe(no_mangle)]
@@ -335,10 +316,7 @@ pub extern "C" fn allnet_Auth_getLocationName() -> *const u16 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn allnet_Auth_getLocationNickname(partIndex: i32) -> *const u16 {
-    state::with(|api| {
-        let result = api.client.auth().try_location_nickname(partIndex as u32).map(|text| text.as_ptr());
-        api.or_raise(result, std::ptr::null())
-    })
+    state::with(|api| api.attempt_or(std::ptr::null(), |c| c.auth().location_nickname(partIndex as u32).as_ptr()))
 }
 
 #[unsafe(no_mangle)]
@@ -353,10 +331,7 @@ pub extern "C" fn allnet_Auth_getRegionCode() -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn allnet_Auth_getRegionName(partIndex: i32) -> *const u16 {
-    state::with(|api| {
-        let result = api.client.auth().try_region_name(partIndex as u32).map(|text| text.as_ptr());
-        api.or_raise(result, std::ptr::null())
-    })
+    state::with(|api| api.attempt_or(std::ptr::null(), |c| c.auth().region_name(partIndex as u32).as_ptr()))
 }
 
 #[unsafe(no_mangle)]
@@ -472,8 +447,10 @@ pub extern "C" fn allnet_WiFi_clearUnitCache() {
 #[unsafe(no_mangle)]
 pub extern "C" fn allnet_WiFi_getUnit(unitIndex: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.wifi().try_unit(unitIndex as u32).map(|_| unitIndex as u32);
-        let index = api.or_raise(result, u32::MAX);
+        let index = api.attempt_or(u32::MAX, |c| {
+            c.wifi().unit(unitIndex as u32);
+            unitIndex as u32
+        });
         api.handles.get("WiFiUnit", [index, 0, 0])
     })
 }

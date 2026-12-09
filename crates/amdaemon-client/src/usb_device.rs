@@ -86,7 +86,7 @@ impl UsbDevice<'_> {
         crate::error::or(self.try_start_reconnect(vendor_id, product_id), false)
     }
 
-    pub fn try_start_reconnect(&mut self, vendor_id: u16, product_id: u16) -> Result<bool, Error> {
+    fn try_start_reconnect(&mut self, vendor_id: u16, product_id: u16) -> Result<bool, Error> {
         if self.is_reconnect_busy() {
             return Ok(false);
         }

@@ -15,10 +15,7 @@ use widestring::U16Str;
 use crate::client::Client;
 use crate::controller::{Controller, Io, Setup};
 use crate::error::Error;
-use crate::io_id::{
-    Id, SYSTEM_SELECTOR, bound_id, check_endpoints, copy_id, id_to_u16, player_selector, selector_index,
-    validate_endpoints,
-};
+use crate::io_id::{Id, SYSTEM_SELECTOR, bound_id, check_endpoints, id_to_u16, player_selector, selector_index};
 use crate::received::{received, received_io};
 
 #[derive(Debug, Clone, Copy)]
@@ -237,21 +234,17 @@ impl Output<'_> {
         OutputUnit { client: self.client, selector }
     }
 
-    pub fn try_player(&mut self, index: u32) -> Result<OutputUnit<'_>, Error> {
-        let selector = player_selector(self.client.player_count(), index)?;
-        Ok(OutputUnit { client: self.client, selector })
-    }
     /// Tests whether a system output ID exists.
     pub fn exists(&self, id: &U16Str) -> bool {
         self.client.controllers.output.exists(SYSTEM_SELECTOR, id)
     }
     /// Sets a system output value.
     /// The original returning-hook fallback makes no change.
-    pub fn set_value(&mut self, id: &U16Str, value: i64, force: bool) -> () {
+    pub fn set_value(&mut self, id: &U16Str, value: i64, force: bool) {
         crate::error::or(self.try_set_value(id, value, force), ())
     }
 
-    pub fn try_set_value(&mut self, id: &U16Str, value: i64, force: bool) -> Result<(), Error> {
+    fn try_set_value(&mut self, id: &U16Str, value: i64, force: bool) -> Result<(), Error> {
         set_value(self.client, SYSTEM_SELECTOR, id, value, force)
     }
     /// Returns the current staged system value.
@@ -260,7 +253,7 @@ impl Output<'_> {
         crate::error::or(self.try_current_value(id), 0)
     }
 
-    pub fn try_current_value(&self, id: &U16Str) -> Result<i64, Error> {
+    fn try_current_value(&self, id: &U16Str) -> Result<i64, Error> {
         current_value(self.client, SYSTEM_SELECTOR, id)
     }
     /// Returns the system output minimum.
@@ -269,7 +262,7 @@ impl Output<'_> {
         crate::error::or(self.try_min_value(id), 0)
     }
 
-    pub fn try_min_value(&self, id: &U16Str) -> Result<i64, Error> {
+    fn try_min_value(&self, id: &U16Str) -> Result<i64, Error> {
         min_value(self.client, SYSTEM_SELECTOR, id)
     }
     /// Returns the system output maximum.
@@ -278,7 +271,7 @@ impl Output<'_> {
         crate::error::or(self.try_max_value(id), 0)
     }
 
-    pub fn try_max_value(&self, id: &U16Str) -> Result<i64, Error> {
+    fn try_max_value(&self, id: &U16Str) -> Result<i64, Error> {
         max_value(self.client, SYSTEM_SELECTOR, id)
     }
     /// Binds a switch output.
@@ -286,9 +279,6 @@ impl Output<'_> {
         SwitchOutput { unit: OutputUnit { client: self.client, selector: SYSTEM_SELECTOR }, id: bound_id(id) }
     }
 
-    pub fn try_switch_output(&mut self, id: &U16Str) -> Result<SwitchOutput<'_>, Error> {
-        bind_switch(self.client, SYSTEM_SELECTOR, id)
-    }
     /// Binds an analog output with endpoint values.
     /// If the original exception hook returns, non-finite endpoint values remain stored.
     pub fn analog_output(&mut self, id: &U16Str, min_value: f64, max_value: f64) -> AnalogOutput<'_> {
@@ -299,21 +289,6 @@ impl Output<'_> {
             min_value,
             max_value,
         }
-    }
-
-    pub fn try_analog_output(
-        &mut self,
-        id: &U16Str,
-        min_value: f64,
-        max_value: f64,
-    ) -> Result<AnalogOutput<'_>, Error> {
-        validate_endpoints(min_value, max_value)?;
-        Ok(AnalogOutput {
-            unit: OutputUnit { client: self.client, selector: SYSTEM_SELECTOR },
-            id: copy_id(id)?,
-            min_value,
-            max_value,
-        })
     }
 }
 
@@ -331,11 +306,11 @@ impl OutputUnit<'_> {
     }
     /// Sets an output value, discarding lower-level request handles.
     /// The original returning-hook fallback makes no change.
-    pub fn set_value(&mut self, id: &U16Str, value: i64, force: bool) -> () {
+    pub fn set_value(&mut self, id: &U16Str, value: i64, force: bool) {
         crate::error::or(self.try_set_value(id, value, force), ())
     }
 
-    pub fn try_set_value(&mut self, id: &U16Str, value: i64, force: bool) -> Result<(), Error> {
+    fn try_set_value(&mut self, id: &U16Str, value: i64, force: bool) -> Result<(), Error> {
         set_value(self.client, self.selector, id, value, force)
     }
     /// Returns the locally staged value.
@@ -344,7 +319,7 @@ impl OutputUnit<'_> {
         crate::error::or(self.try_current_value(id), 0)
     }
 
-    pub fn try_current_value(&self, id: &U16Str) -> Result<i64, Error> {
+    fn try_current_value(&self, id: &U16Str) -> Result<i64, Error> {
         current_value(self.client, self.selector, id)
     }
     /// Returns the typed minimum.
@@ -353,7 +328,7 @@ impl OutputUnit<'_> {
         crate::error::or(self.try_min_value(id), 0)
     }
 
-    pub fn try_min_value(&self, id: &U16Str) -> Result<i64, Error> {
+    fn try_min_value(&self, id: &U16Str) -> Result<i64, Error> {
         min_value(self.client, self.selector, id)
     }
     /// Returns the typed maximum.
@@ -362,7 +337,7 @@ impl OutputUnit<'_> {
         crate::error::or(self.try_max_value(id), 0)
     }
 
-    pub fn try_max_value(&self, id: &U16Str) -> Result<i64, Error> {
+    fn try_max_value(&self, id: &U16Str) -> Result<i64, Error> {
         max_value(self.client, self.selector, id)
     }
     /// Binds a switch output.
@@ -370,9 +345,6 @@ impl OutputUnit<'_> {
         SwitchOutput { unit: OutputUnit { client: self.client, selector: self.selector }, id: bound_id(id) }
     }
 
-    pub fn try_switch_output(&mut self, id: &U16Str) -> Result<SwitchOutput<'_>, Error> {
-        bind_switch(self.client, self.selector, id)
-    }
     /// Binds an analog output.
     /// If the original exception hook returns, non-finite endpoint values remain stored.
     pub fn analog_output(&mut self, id: &U16Str, min_value: f64, max_value: f64) -> AnalogOutput<'_> {
@@ -380,21 +352,6 @@ impl OutputUnit<'_> {
         let selector = self.selector;
         AnalogOutput { unit: OutputUnit { client: self.client, selector }, id: bound_id(id), min_value, max_value }
     }
-
-    pub fn try_analog_output(
-        &mut self,
-        id: &U16Str,
-        min_value: f64,
-        max_value: f64,
-    ) -> Result<AnalogOutput<'_>, Error> {
-        validate_endpoints(min_value, max_value)?;
-        let selector = self.selector;
-        Ok(AnalogOutput { unit: OutputUnit { client: self.client, selector }, id: copy_id(id)?, min_value, max_value })
-    }
-}
-
-fn bind_switch<'a>(client: &'a mut Client, selector: u16, id: &U16Str) -> Result<SwitchOutput<'a>, Error> {
-    Ok(SwitchOutput { unit: OutputUnit { client, selector }, id: copy_id(id)? })
 }
 
 fn min_value(client: &Client, selector: u16, id: &U16Str) -> Result<i64, Error> {
@@ -555,11 +512,11 @@ pub struct SwitchOutput<'a> {
 impl SwitchOutput<'_> {
     /// Sets one bit in the logical output field.
     /// The original returning-hook fallback makes no change.
-    pub fn set(&mut self, bit_index: usize, on: bool, force: bool) -> () {
+    pub fn set(&mut self, bit_index: usize, on: bool, force: bool) {
         crate::error::or(self.try_set(bit_index, on, force), ())
     }
 
-    pub fn try_set(&mut self, bit_index: usize, on: bool, force: bool) -> Result<(), Error> {
+    fn try_set(&mut self, bit_index: usize, on: bool, force: bool) -> Result<(), Error> {
         if bit_index >= 64 {
             return Err(Error::logic("bitIndex is out of range"));
         }
@@ -571,11 +528,11 @@ impl SwitchOutput<'_> {
         self.unit.set_value_id(self.id, i64_bits(value), force)
     }
     /// Clears one bit in the logical output field.
-    pub fn reset(&mut self, bit_index: usize, force: bool) -> () {
+    pub fn reset(&mut self, bit_index: usize, force: bool) {
         crate::error::or(self.try_reset(bit_index, force), ())
     }
 
-    pub fn try_reset(&mut self, bit_index: usize, force: bool) -> Result<(), Error> {
+    fn try_reset(&mut self, bit_index: usize, force: bool) -> Result<(), Error> {
         self.try_set(bit_index, false, force)
     }
     /// Tests one native bit of the current logical value.
@@ -595,11 +552,11 @@ pub struct AnalogOutput<'a> {
 
 impl AnalogOutput<'_> {
     /// Sets the endpoint-scaled value.
-    pub fn set_value(&mut self, value: f64, force: bool) -> () {
+    pub fn set_value(&mut self, value: f64, force: bool) {
         crate::error::or(self.try_set_value(value, force), ())
     }
 
-    pub fn try_set_value(&mut self, value: f64, force: bool) -> Result<(), Error> {
+    fn try_set_value(&mut self, value: f64, force: bool) -> Result<(), Error> {
         if self.unit.exists_id(self.id) {
             let native_min = self.unit.min_id(self.id);
             let native_max = self.unit.max_id(self.id);

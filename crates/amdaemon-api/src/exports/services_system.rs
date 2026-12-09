@@ -20,10 +20,7 @@ fn serial<R>(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn Apm_exitGame(test: u8) -> bool {
-    state::with(|api| {
-        let result = api.client.apm().try_exit_game(abi::flag(test));
-        api.or_raise(result, false)
-    })
+    state::with(|api| api.client.apm().exit_game(abi::flag(test)))
 }
 
 #[unsafe(no_mangle)]
@@ -43,8 +40,7 @@ pub unsafe extern "C" fn Apm_startGame(appVersionValue: u32, gameId: *const u16,
             api.raise(Error::logic("APM game id is null"));
             return false;
         };
-        let result = api.client.apm().try_start_game(Version::from_raw(appVersionValue), id, abi::flag(withAime));
-        api.or_raise(result, false)
+        api.client.apm().start_game(Version::from_raw(appVersionValue), id, abi::flag(withAime))
     })
 }
 
@@ -66,10 +62,12 @@ pub unsafe extern "C" fn AppImage_findOptionInfo(optionName: *const u16) -> *mut
     // SAFETY: the caller provides a terminated string or null.
     let name = unsafe { abi::text(optionName) };
     state::with(|api| {
-        let image = api.client.app_image();
+        let count = api.client.app_image().option_count();
         let index = name.and_then(|name| {
-            (0..image.option_count())
-                .find(|&i| image.try_option_info(i).is_ok_and(|item| item.name().as_slice() == name.as_slice()))
+            (0..count).find(|&i| {
+                api.attempt(|client| client.app_image().option_info(i).name().as_slice() == name.as_slice())
+                    .unwrap_or(false)
+            })
         });
         index.map_or(std::ptr::null_mut(), |i| api.handles.get("OptionImageInfo", [i, 0, 0]))
     })
@@ -93,8 +91,10 @@ pub extern "C" fn AppImage_getOptionCount() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn AppImage_getOptionInfo(index: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.app_image().try_option_info(index as u32).map(|_| index as u32);
-        let index = api.or_raise(result, u32::MAX);
+        let index = api.attempt_or(u32::MAX, |client| {
+            client.app_image().option_info(index as u32);
+            index as u32
+        });
         api.handles.get("OptionImageInfo", [index, 0, 0])
     })
 }
@@ -154,9 +154,7 @@ pub unsafe extern "C" fn OptionImageInfo_creationTime_get(info: *const c_void) -
     state::with(|api| {
         api.handles
             .decode(info, "OptionImageInfo")
-            .and_then(|[i, _, _]| {
-                api.client.app_image().try_option_info(i).ok().map(|item| item.creation_time().micros())
-            })
+            .and_then(|[i, _, _]| api.attempt(|client| client.app_image().option_info(i).creation_time().micros()).ok())
             .unwrap_or(0)
     })
 }
@@ -169,7 +167,7 @@ pub unsafe extern "C" fn OptionImageInfo_name_get(info: *const c_void) -> *const
     state::with(|api| {
         api.handles
             .decode(info, "OptionImageInfo")
-            .and_then(|[i, _, _]| api.client.app_image().try_option_info(i).ok().map(|item| item.name().as_ptr()))
+            .and_then(|[i, _, _]| api.attempt(|client| client.app_image().option_info(i).name().as_ptr()).ok())
             .unwrap_or(u16cstr!("").as_ptr())
     })
 }
@@ -182,7 +180,7 @@ pub unsafe extern "C" fn Resolution_height_get(resolution: *const c_void) -> i32
     state::with(|api| {
         api.handles
             .decode(resolution, "Resolution")
-            .and_then(|[i, _, _]| api.client.system().try_resolution(i).ok())
+            .and_then(|[i, _, _]| api.attempt(|client| client.system().resolution(i)).ok())
             .map_or(0, |r| r.height as i32)
     })
 }
@@ -195,7 +193,7 @@ pub unsafe extern "C" fn Resolution_width_get(resolution: *const c_void) -> i32 
     state::with(|api| {
         api.handles
             .decode(resolution, "Resolution")
-            .and_then(|[i, _, _]| api.client.system().try_resolution(i).ok())
+            .and_then(|[i, _, _]| api.attempt(|client| client.system().resolution(i)).ok())
             .map_or(0, |r| r.width as i32)
     })
 }
@@ -281,8 +279,10 @@ pub extern "C" fn System_getRegionCode() -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn System_getResolution(monitorIndex: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.system().try_resolution(monitorIndex as u32).map(|_| monitorIndex as u32);
-        let index = api.or_raise(result, u32::MAX);
+        let index = api.attempt_or(u32::MAX, |client| {
+            client.system().resolution(monitorIndex as u32);
+            monitorIndex as u32
+        });
         api.handles.get("Resolution", [index, 0, 0])
     })
 }
@@ -329,7 +329,6 @@ pub unsafe extern "C" fn abaas_Log_putErrorMessage(message: *const u16) -> bool 
             api.raise(Error::logic("ABaaS error message is null"));
             return false;
         };
-        let result = api.client.abaas_log().try_put_error_message(message);
-        api.or_raise(result, false)
+        api.client.abaas_log().put_error_message(message)
     })
 }

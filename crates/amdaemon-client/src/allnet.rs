@@ -70,7 +70,7 @@ impl Auth<'_> {
         crate::error::or(self.try_location_nickname(part), widestring::u16cstr!(""))
     }
 
-    pub fn try_location_nickname(&self, part: u32) -> Result<&U16CStr, Error> {
+    fn try_location_nickname(&self, part: u32) -> Result<&U16CStr, Error> {
         self.data()
             .location_nicknames()
             .get(part as usize)
@@ -87,7 +87,7 @@ impl Auth<'_> {
         crate::error::or(self.try_region_name(part), widestring::u16cstr!(""))
     }
 
-    pub fn try_region_name(&self, part: u32) -> Result<&U16CStr, Error> {
+    fn try_region_name(&self, part: u32) -> Result<&U16CStr, Error> {
         self.data().region_names().get(part as usize).ok_or_else(|| Error::logic("region name part is out of range"))
     }
     /// Published country code, without ISO validation.
@@ -242,7 +242,7 @@ impl Accounting<'_> {
         )
     }
 
-    pub fn try_play_count_item(&self, month: u32) -> Result<AccountingPlayCountItem, Error> {
+    fn try_play_count_item(&self, month: u32) -> Result<AccountingPlayCountItem, Error> {
         let counts = self.data().play_count();
         let item = match month {
             0 => counts.current(),
@@ -274,7 +274,7 @@ impl Accounting<'_> {
         crate::error::or(self.try_set_near_full_enabled(enabled), false)
     }
 
-    pub fn try_set_near_full_enabled(&mut self, enabled: bool) -> Result<bool, Error> {
+    fn try_set_near_full_enabled(&mut self, enabled: bool) -> Result<bool, Error> {
         if !self.is_available() {
             return Ok(false);
         }
@@ -300,12 +300,6 @@ impl Accounting<'_> {
         AccountingUnit { client: self.client, index }
     }
 
-    pub fn try_player(&mut self, index: u32) -> Result<AccountingUnit<'_>, Error> {
-        if index >= self.player_count() {
-            return Err(Error::logic("accounting player index is out of range"));
-        }
-        Ok(AccountingUnit { client: self.client, index })
-    }
     /// An unvalidated player key, including the original returning-hook fallback key UINT32_MAX.
     /// Request methods still validate the key against the configured player count.
     pub fn player_key(&mut self, index: u32) -> AccountingUnit<'_> {
@@ -391,7 +385,7 @@ impl AccountingUnit<'_> {
         crate::error::or(self.try_begin_play(kind, status), AccountingHandle(0))
     }
 
-    pub fn try_begin_play(&mut self, kind: u32, status: u32) -> Result<AccountingHandle, Error> {
+    fn try_begin_play(&mut self, kind: u32, status: u32) -> Result<AccountingHandle, Error> {
         if !self.validate(kind, status)? {
             return Ok(AccountingHandle::INVALID);
         }
@@ -404,7 +398,7 @@ impl AccountingUnit<'_> {
         crate::error::or(self.try_end_play(handle, kind, status, item_count), false)
     }
 
-    pub fn try_end_play(
+    fn try_end_play(
         &mut self,
         handle: AccountingHandle,
         kind: u32,
@@ -435,7 +429,7 @@ impl AccountingUnit<'_> {
         )
     }
 
-    pub fn try_continue_play(
+    fn try_continue_play(
         &mut self,
         handle: AccountingHandle,
         kind: u32,
@@ -460,7 +454,7 @@ impl AccountingUnit<'_> {
         crate::error::or(self.try_account_item(kind, status, item_count), false)
     }
 
-    pub fn try_account_item(&mut self, kind: u32, status: u32, item_count: u32) -> Result<bool, Error> {
+    fn try_account_item(&mut self, kind: u32, status: u32, item_count: u32) -> Result<bool, Error> {
         if !self.validate(kind, status)? {
             return Ok(false);
         }
@@ -475,7 +469,7 @@ impl AccountingUnit<'_> {
         crate::error::or(self.try_put_quantity(kind, quantity), false)
     }
 
-    pub fn try_put_quantity(&mut self, kind: u32, quantity: u32) -> Result<bool, Error> {
+    fn try_put_quantity(&mut self, kind: u32, quantity: u32) -> Result<bool, Error> {
         if !self.validate(kind, 0)? {
             return Ok(false);
         }
@@ -491,7 +485,7 @@ impl AccountingUnit<'_> {
         crate::error::or(self.try_put_general_id(kind, id), false)
     }
 
-    pub fn try_put_general_id(&mut self, kind: u32, id: &U16Str) -> Result<bool, Error> {
+    fn try_put_general_id(&mut self, kind: u32, id: &U16Str) -> Result<bool, Error> {
         if !self.validate(kind, 0)? {
             return Ok(false);
         }
@@ -604,7 +598,7 @@ impl WiFi<'_> {
         crate::error::or(self.try_unit(index), WiFiUnit { client: self.client, index: Self::MAX_UNIT_COUNT as u32 })
     }
 
-    pub fn try_unit(&self, index: u32) -> Result<WiFiUnit<'_>, Error> {
+    fn try_unit(&self, index: u32) -> Result<WiFiUnit<'_>, Error> {
         if index >= 10 {
             return Err(Error::logic("WiFi unit index is out of range"));
         }
@@ -752,7 +746,7 @@ impl Air<'_> {
         crate::error::or(self.try_clear(), false)
     }
 
-    pub fn try_clear(&mut self) -> Result<bool, Error> {
+    fn try_clear(&mut self) -> Result<bool, Error> {
         let state = self.client.controllers.air.executor.enqueue(0, ());
         self.client.execute_blocking(ControllerId::Air, state, |c| &mut c.air.executor)
     }

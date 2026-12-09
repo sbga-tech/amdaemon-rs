@@ -128,6 +128,19 @@ pub(crate) struct Api {
     text: U16CString,
 }
 
+/// The errors the client has raised since a chain of facade calls began.
+pub(crate) struct Steps {
+    raised: Rc<RefCell<Vec<Error>>>,
+    seen: usize,
+}
+
+impl Steps {
+    /// Passes `value` on unless a call of the chain has failed, then fails with that call's error.
+    pub fn check<T>(&self, value: T) -> Result<T, Error> {
+        self.raised.borrow().get(self.seen).map_or(Ok(value), |error| Err(error.clone()))
+    }
+}
+
 impl Api {
     fn new() -> Self {
         Self {
@@ -147,6 +160,11 @@ impl Api {
     /// registered hook the original throws a C++ exception across the C boundary; here the call returns its
     /// fallback value instead.
     pub fn raise(&mut self, error: Error) {
+        self.flush();
+        self.report(error);
+    }
+
+    fn report(&mut self, error: Error) {
         tracing::warn!(%error, "amdaemon exception");
         if !self.exception_hook {
             return;
@@ -158,12 +176,53 @@ impl Api {
         }
     }
 
+    /// Reports the errors the client raised through its hook since the last report, in order.
+    fn flush(&mut self) {
+        let raised = std::mem::take(&mut *self.raised.borrow_mut());
+        for error in raised {
+            self.report(error);
+        }
+    }
+
     /// Reports the error of `result` and returns `fallback` for it.
     pub fn or_raise<T>(&mut self, result: Result<T, Error>, fallback: T) -> T {
         result.unwrap_or_else(|error| {
             self.raise(error);
             fallback
         })
+    }
+
+    /// Runs one chain of facade calls. A failing call hands the next one its fallback, which fails in turn, so
+    /// only the first error is kept: the chain stops there in the original.
+    pub fn chain<R>(&mut self, links: impl FnOnce(&mut Client) -> R) -> R {
+        let seen = self.raised.borrow().len();
+        let value = links(&mut self.client);
+        self.raised.borrow_mut().truncate(seen + 1);
+        value
+    }
+
+    /// Runs a chain of facade calls like [`Api::chain`] but returns its first error instead of raising it, for
+    /// the exports that return their own fallback or stay silent.
+    pub fn attempt<R>(&mut self, links: impl FnOnce(&mut Client) -> R) -> Result<R, Error> {
+        self.attempt_steps(|client, _| Ok(links(client)))
+    }
+
+    /// [`Api::attempt`] for chains that must not go on after a failed call: [`Steps::check`] stops them there.
+    pub fn attempt_steps<R>(
+        &mut self,
+        links: impl FnOnce(&mut Client, &Steps) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let seen = self.raised.borrow().len();
+        let steps = Steps { raised: Rc::clone(&self.raised), seen };
+        let value = links(&mut self.client, &steps);
+        let failed = self.raised.borrow_mut().split_off(seen);
+        failed.into_iter().next().map_or(value, Err)
+    }
+
+    /// [`Api::attempt`], raising the error and returning `fallback` for it.
+    pub fn attempt_or<R>(&mut self, fallback: R, links: impl FnOnce(&mut Client) -> R) -> R {
+        let result = self.attempt(links);
+        self.or_raise(result, fallback)
     }
 
     pub fn set_exception_hook(&mut self, registered: bool) {
@@ -235,10 +294,7 @@ pub(crate) fn with<R>(f: impl FnOnce(&mut Api) -> R) -> R {
     let raised = Rc::clone(&api.raised);
     Client::set_exception_hook(move |error| raised.borrow_mut().push(error.clone()));
     let result = f(api);
-    let raised = std::mem::take(&mut *api.raised.borrow_mut());
-    for error in raised {
-        api.raise(error);
-    }
+    api.flush();
     result
 }
 

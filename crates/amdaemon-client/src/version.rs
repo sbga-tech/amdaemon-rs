@@ -31,8 +31,13 @@ impl Version {
         crate::error::or(Self::try_from_parts(major, minor, patch), Self(0))
     }
 
-    pub fn try_from_parts(major: u32, minor: u32, patch: u32) -> Result<Self, Error> {
-        if major > Self::MAJOR_LIMIT || minor > Self::MINOR_LIMIT || patch > Self::PATCH_LIMIT {
+    /// Whether `major.minor.patch` fit their parts, without raising an error.
+    pub const fn can_from_parts(major: u32, minor: u32, patch: u32) -> bool {
+        major <= Self::MAJOR_LIMIT && minor <= Self::MINOR_LIMIT && patch <= Self::PATCH_LIMIT
+    }
+
+    fn try_from_parts(major: u32, minor: u32, patch: u32) -> Result<Self, Error> {
+        if !Self::can_from_parts(major, minor, patch) {
             return Err(Error::logic(format!("version parts {major}.{minor}.{patch} are out of range")));
         }
         Ok(Self(major << 16 | minor << 8 | patch))
@@ -44,7 +49,12 @@ impl Version {
         crate::error::or(Self::try_parse(text), Self(0))
     }
 
-    pub fn try_parse(text: &str) -> Result<Self, Error> {
+    /// Whether [`Version::parse`] accepts `text`, without raising an error.
+    pub fn can_parse(text: &str) -> bool {
+        Self::try_parse(text).is_ok()
+    }
+
+    fn try_parse(text: &str) -> Result<Self, Error> {
         let invalid = || Error::logic(format!("`{text}` is not a version"));
         let mut parts = text.split('.');
         let mut part = |max_digits: usize| -> Result<Option<u32>, Error> {

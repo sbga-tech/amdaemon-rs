@@ -99,7 +99,7 @@ impl Log<'_> {
         crate::error::or(self.try_put_error_message(message), false)
     }
 
-    pub fn try_put_error_message(&mut self, message: &U16Str) -> Result<bool, Error> {
+    fn try_put_error_message(&mut self, message: &U16Str) -> Result<bool, Error> {
         let message = until_nul(message);
         if message.is_empty() {
             return Err(Error::logic("ABaaS error message is empty"));

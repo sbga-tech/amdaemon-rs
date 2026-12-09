@@ -169,7 +169,7 @@ impl Credit<'_> {
         crate::error::or(self.try_set_coin_in_ignored(ignore), false)
     }
 
-    pub fn try_set_coin_in_ignored(&mut self, ignore: bool) -> Result<bool, Error> {
+    fn try_set_coin_in_ignored(&mut self, ignore: bool) -> Result<bool, Error> {
         if !self.is_available() {
             return Ok(false);
         }
@@ -185,7 +185,7 @@ impl Credit<'_> {
         crate::error::or(self.try_clear_backup(), false)
     }
 
-    pub fn try_clear_backup(&mut self) -> Result<bool, Error> {
+    fn try_clear_backup(&mut self) -> Result<bool, Error> {
         if !self.is_available() {
             return Ok(false);
         }
@@ -205,7 +205,7 @@ impl Credit<'_> {
         crate::error::or(self.try_set_config(config), false)
     }
 
-    pub fn try_set_config(&mut self, config: &CreditConfigValue) -> Result<bool, Error> {
+    fn try_set_config(&mut self, config: &CreditConfigValue) -> Result<bool, Error> {
         if !self.is_available() {
             return Ok(false);
         }
@@ -243,10 +243,6 @@ impl Credit<'_> {
         CreditUnit { client: self.client, index }
     }
 
-    pub fn try_player(&mut self, index: u32) -> Result<CreditUnit<'_>, Error> {
-        validate_player(self.client, index)?;
-        Ok(CreditUnit { client: self.client, index })
-    }
     /// The special lockout device.
     pub fn special_device(&mut self) -> CreditSpecialDevice<'_> {
         CreditSpecialDevice { client: self.client }
@@ -294,7 +290,7 @@ impl CreditUnit<'_> {
         crate::error::or(self.try_credit(), u32::MAX)
     }
 
-    pub fn try_credit(&self) -> Result<u32, Error> {
+    fn try_credit(&self) -> Result<u32, Error> {
         Ok(self.data()?.credit())
     }
     /// Published fractional remainder. Returning-exception fallback: 0xFFFFFFFF.
@@ -302,7 +298,7 @@ impl CreditUnit<'_> {
         crate::error::or(self.try_remain(), u32::MAX)
     }
 
-    pub fn try_remain(&self) -> Result<u32, Error> {
+    fn try_remain(&self) -> Result<u32, Error> {
         Ok(self.data()?.remain())
     }
     /// Both credit and remainder are zero (free play is ignored). Returning-exception fallback: false.
@@ -310,7 +306,7 @@ impl CreditUnit<'_> {
         crate::error::or(self.try_is_zero(), false)
     }
 
-    pub fn try_is_zero(&self) -> Result<bool, Error> {
+    fn try_is_zero(&self) -> Result<bool, Error> {
         let data = self.data()?;
         Ok(data.credit() == 0 && data.remain() == 0)
     }
@@ -319,7 +315,7 @@ impl CreditUnit<'_> {
         crate::error::or(self.try_addable_coin(), u32::MAX)
     }
 
-    pub fn try_addable_coin(&self) -> Result<u32, Error> {
+    fn try_addable_coin(&self) -> Result<u32, Error> {
         Ok(self.data()?.addable_coin())
     }
     /// Conversion divisor clamped to at least one; does not validate the player.
@@ -341,7 +337,7 @@ impl CreditUnit<'_> {
         }
     }
 
-    pub fn try_with_formatted_text<T>(&self, read: impl FnOnce(&U16Str) -> T) -> Result<T, Error> {
+    fn try_with_formatted_text<T>(&self, read: impl FnOnce(&U16Str) -> T) -> Result<T, Error> {
         let player = self.data()?;
         Ok(self.format_text(player.credit(), player.remain(), read))
     }
@@ -370,7 +366,7 @@ impl CreditUnit<'_> {
         crate::error::or(self.try_to_u16string(), U16String::new())
     }
 
-    pub fn try_to_u16string(&self) -> Result<U16String, Error> {
+    fn try_to_u16string(&self) -> Result<U16String, Error> {
         self.try_with_formatted_text(|text| text.to_ustring())
     }
     /// Published game cost; does not validate the player. Returning-exception fallback: zero.
@@ -378,7 +374,7 @@ impl CreditUnit<'_> {
         crate::error::or(self.try_game_cost(index), 0)
     }
 
-    pub fn try_game_cost(&self, index: u32) -> Result<u32, Error> {
+    fn try_game_cost(&self, index: u32) -> Result<u32, Error> {
         game_cost(self.client.server(), index)
     }
     /// Free play or enough whole credits for the wrapping u32 product. Returning-exception fallback: false.
@@ -386,7 +382,7 @@ impl CreditUnit<'_> {
         crate::error::or(self.try_is_game_cost_enough(index, count), false)
     }
 
-    pub fn try_is_game_cost_enough(&self, index: u32, count: u32) -> Result<bool, Error> {
+    fn try_is_game_cost_enough(&self, index: u32, count: u32) -> Result<bool, Error> {
         let credit = self.data()?.credit();
         let cost = self.try_game_cost(index)?;
         validate_count(count)?;
@@ -397,7 +393,7 @@ impl CreditUnit<'_> {
         crate::error::or(self.try_pay_game_cost(index, count), false)
     }
 
-    pub fn try_pay_game_cost(&mut self, index: u32, count: u32) -> Result<bool, Error> {
+    fn try_pay_game_cost(&mut self, index: u32, count: u32) -> Result<bool, Error> {
         validate_player(self.client, self.index)?;
         self.try_game_cost(index)?;
         validate_count(count)?;
@@ -444,7 +440,7 @@ impl CreditConfig<'_> {
         crate::error::or(self.try_coin_multiplier(index), 0)
     }
 
-    pub fn try_coin_multiplier(&self, index: u32) -> Result<u32, Error> {
+    fn try_coin_multiplier(&self, index: u32) -> Result<u32, Error> {
         if index >= 2 {
             return Err(Error::logic("the coin chute index is out of range"));
         }
@@ -463,7 +459,7 @@ impl CreditConfig<'_> {
         crate::error::or(self.try_game_cost(index), 0)
     }
 
-    pub fn try_game_cost(&self, index: u32) -> Result<u32, Error> {
+    fn try_game_cost(&self, index: u32) -> Result<u32, Error> {
         game_cost(self.server, index)
     }
 }
@@ -479,7 +475,7 @@ impl CreditBookkeeping<'_> {
         crate::error::or(self.try_coin(index), 0)
     }
 
-    pub fn try_coin(&self, index: u32) -> Result<u32, Error> {
+    fn try_coin(&self, index: u32) -> Result<u32, Error> {
         if index >= 4 {
             return Err(Error::logic("the coin chute index is out of range"));
         }
@@ -523,7 +519,7 @@ impl CreditSpecialDevice<'_> {
         crate::error::or(self.try_lockout(on), false)
     }
 
-    pub fn try_lockout(&mut self, on: bool) -> Result<bool, Error> {
+    fn try_lockout(&mut self, on: bool) -> Result<bool, Error> {
         let special = received!(self.client.server(), credit).special();
         if !self.is_available() || !special.can_lockout() {
             return Ok(false);

@@ -244,30 +244,18 @@ impl Aime<'_> {
         AimeUnit { client: self.client, index }
     }
 
-    pub fn try_unit(&mut self, index: usize) -> Result<AimeUnit<'_>, Error> {
-        self.client.controllers.aime.check_unit(index)?;
-        Ok(AimeUnit { client: self.client, index })
-    }
     /// Const/live result view for one unit. Invalid-index Logic fallback is the invalid indexed view.
     pub fn result(&self, index: usize) -> AimeResult<'_> {
         let index = crate::error::or(self.client.controllers.aime.check_unit(index).map(|()| index), usize::MAX);
         AimeResult { client: self.client, index }
     }
 
-    pub fn try_result(&self, index: usize) -> Result<AimeResult<'_>, Error> {
-        self.client.controllers.aime.check_unit(index)?;
-        Ok(AimeResult { client: self.client, index })
-    }
     /// Const/live error view for one unit. Invalid-index Logic fallback is the invalid indexed view.
     pub fn error_info(&self, index: usize) -> AimeErrorInfo<'_> {
         let index = crate::error::or(self.client.controllers.aime.check_unit(index).map(|()| index), usize::MAX);
         AimeErrorInfo { client: self.client, index }
     }
 
-    pub fn try_error_info(&self, index: usize) -> Result<AimeErrorInfo<'_>, Error> {
-        self.client.controllers.aime.check_unit(index)?;
-        Ok(AimeErrorInfo { client: self.client, index })
-    }
     /// Queues a play log using saturated published game-cost × count. Logic fallback is an empty state.
     /// Validation order: cost index, nonzero count, then the credit-based log validation.
     pub fn send_log(
@@ -282,7 +270,7 @@ impl Aime<'_> {
         crate::error::or(self.try_send_log(id, status, cost_index, cost_count, time, is_utc), RequestState::empty())
     }
 
-    pub fn try_send_log(
+    fn try_send_log(
         &mut self,
         id: AimeId,
         status: u32,
@@ -319,7 +307,7 @@ impl Aime<'_> {
         crate::error::or(self.try_send_log_with_credit(id, status, credit, time, is_utc), RequestState::empty())
     }
 
-    pub fn try_send_log_with_credit(
+    fn try_send_log_with_credit(
         &mut self,
         id: AimeId,
         status: u32,
@@ -364,7 +352,7 @@ impl Aime<'_> {
         )
     }
 
-    pub fn try_campaign_info(&self, index: usize) -> Result<AimeCampaignInfo<'_>, Error> {
+    fn try_campaign_info(&self, index: usize) -> Result<AimeCampaignInfo<'_>, Error> {
         let campaign = received!(self.client.server(), aime).campaign();
         if index >= campaign.info_count() as usize {
             return Err(Error::logic("the campaign info index is out of range"));
@@ -381,7 +369,7 @@ impl Aime<'_> {
         crate::error::or(self.try_request_campaign_progress(id), RequestState::empty())
     }
 
-    pub fn try_request_campaign_progress(&mut self, id: AimeId) -> Result<RequestState, Error> {
+    fn try_request_campaign_progress(&mut self, id: AimeId) -> Result<RequestState, Error> {
         valid_id(id)?;
         if !self.is_available() {
             return Ok(RequestState::empty());
@@ -400,7 +388,7 @@ impl Aime<'_> {
         crate::error::or(self.try_campaign_progress_count(id), 0)
     }
 
-    pub fn try_campaign_progress_count(&self, id: AimeId) -> Result<usize, Error> {
+    fn try_campaign_progress_count(&self, id: AimeId) -> Result<usize, Error> {
         valid_id(id)?;
         Ok(self.client.controllers.aime.campaign(id).map_or(0, |entry| entry.count as usize))
     }
@@ -412,7 +400,7 @@ impl Aime<'_> {
         )
     }
 
-    pub fn try_campaign_progress(&self, id: AimeId, index: usize) -> Result<&AimeCampaignProgress, Error> {
+    fn try_campaign_progress(&self, id: AimeId, index: usize) -> Result<&AimeCampaignProgress, Error> {
         valid_id(id)?;
         self.client
             .controllers
@@ -467,7 +455,7 @@ impl AimeUnit<'_> {
         crate::error::or(self.try_can_start(), false)
     }
 
-    pub fn try_can_start(&self) -> Result<bool, Error> {
+    fn try_can_start(&self) -> Result<bool, Error> {
         let unit = unit_view(self.client, self.index)?;
         if received!(self.client.server(), aime).firm().updating() || unit.busy() {
             return Ok(false);
@@ -486,7 +474,7 @@ impl AimeUnit<'_> {
         crate::error::or(self.try_start(command), false)
     }
 
-    pub fn try_start(&mut self, command: u32) -> Result<bool, Error> {
+    fn try_start(&mut self, command: u32) -> Result<bool, Error> {
         self.client.controllers.aime.check_unit(self.index)?;
         if command > 1 {
             return Err(Error::logic("the Aime scan command is invalid"));
@@ -504,7 +492,7 @@ impl AimeUnit<'_> {
         crate::error::or(self.try_cancel(), false)
     }
 
-    pub fn try_cancel(&mut self) -> Result<bool, Error> {
+    fn try_cancel(&mut self) -> Result<bool, Error> {
         let busy = unit_view(self.client, self.index)?.busy();
         if received!(self.client.server(), aime).firm().updating() || !busy {
             return Ok(false);
@@ -516,7 +504,7 @@ impl AimeUnit<'_> {
         crate::error::or(self.try_is_busy(), false)
     }
 
-    pub fn try_is_busy(&self) -> Result<bool, Error> {
+    fn try_is_busy(&self) -> Result<bool, Error> {
         Ok(unit_view(self.client, self.index)?.busy())
     }
     /// Raw last command, even when not busy. Invalid-index Logic fallback zero.
@@ -524,7 +512,7 @@ impl AimeUnit<'_> {
         crate::error::or(self.try_busy_command(), 0)
     }
 
-    pub fn try_busy_command(&self) -> Result<u32, Error> {
+    fn try_busy_command(&self) -> Result<u32, Error> {
         Ok(unit_view(self.client, self.index)?.busy_command())
     }
     /// Whether the raw confirmation value is nonzero. Invalid-index Logic fallback false.
@@ -532,7 +520,7 @@ impl AimeUnit<'_> {
         crate::error::or(self.try_has_confirm(), false)
     }
 
-    pub fn try_has_confirm(&self) -> Result<bool, Error> {
+    fn try_has_confirm(&self) -> Result<bool, Error> {
         Ok(self.try_confirm()? != 0)
     }
     /// Raw confirmation value. Invalid-index Logic fallback zero.
@@ -540,7 +528,7 @@ impl AimeUnit<'_> {
         crate::error::or(self.try_confirm(), 0)
     }
 
-    pub fn try_confirm(&self) -> Result<u32, Error> {
+    fn try_confirm(&self) -> Result<u32, Error> {
         Ok(unit_view(self.client, self.index)?.confirm() as u32)
     }
     /// Accepts confirmation without any firmware/busy/question gate. Waits for task acknowledgment.
@@ -549,7 +537,7 @@ impl AimeUnit<'_> {
         crate::error::or(self.try_accept_confirm(), false)
     }
 
-    pub fn try_accept_confirm(&mut self) -> Result<bool, Error> {
+    fn try_accept_confirm(&mut self) -> Result<bool, Error> {
         self.client.controllers.aime.check_unit(self.index)?;
         self.execute(AimeUnitTask::Confirm, Info::default())
     }
@@ -558,7 +546,7 @@ impl AimeUnit<'_> {
         crate::error::or(self.try_has_result(), false)
     }
 
-    pub fn try_has_result(&self) -> Result<bool, Error> {
+    fn try_has_result(&self) -> Result<bool, Error> {
         self.result().try_valid()
     }
     /// Live indexed result view, regardless of validity.
@@ -570,7 +558,7 @@ impl AimeUnit<'_> {
         crate::error::or(self.try_has_error(), false)
     }
 
-    pub fn try_has_error(&self) -> Result<bool, Error> {
+    fn try_has_error(&self) -> Result<bool, Error> {
         self.error_info().try_has_error()
     }
     /// Live indexed error view, regardless of validity.
@@ -582,7 +570,7 @@ impl AimeUnit<'_> {
         crate::error::or(self.try_led_status(), 0)
     }
 
-    pub fn try_led_status(&self) -> Result<u32, Error> {
+    fn try_led_status(&self) -> Result<u32, Error> {
         Ok(unit_view(self.client, self.index)?.led_status() as u32)
     }
     /// Selects status 0..4 while firmware idle; busy is not a gate. Waits for acknowledgment.
@@ -591,7 +579,7 @@ impl AimeUnit<'_> {
         crate::error::or(self.try_set_led_status(status), false)
     }
 
-    pub fn try_set_led_status(&mut self, status: u32) -> Result<bool, Error> {
+    fn try_set_led_status(&mut self, status: u32) -> Result<bool, Error> {
         self.client.controllers.aime.check_unit(self.index)?;
         if status > 4 {
             return Err(Error::logic("the Aime LED status is invalid"));
@@ -609,7 +597,7 @@ impl AimeUnit<'_> {
         crate::error::or(self.try_set_led(red, green, blue), false)
     }
 
-    pub fn try_set_led(&mut self, red: bool, green: bool, blue: bool) -> Result<bool, Error> {
+    fn try_set_led(&mut self, red: bool, green: bool, blue: bool) -> Result<bool, Error> {
         self.client.controllers.aime.check_unit(self.index)?;
         if received!(self.client.server(), aime).firm().updating() {
             return Ok(false);
@@ -638,7 +626,7 @@ impl AimeResult<'_> {
         crate::error::or(self.try_valid(), false)
     }
 
-    pub fn try_valid(&self) -> Result<bool, Error> {
+    fn try_valid(&self) -> Result<bool, Error> {
         Ok(self.data()?.valid())
     }
     /// Valid result and detected reader. Invalid-index Logic fallback false.
@@ -646,7 +634,7 @@ impl AimeResult<'_> {
         crate::error::or(self.try_is_reader_detected(), false)
     }
 
-    pub fn try_is_reader_detected(&self) -> Result<bool, Error> {
+    fn try_is_reader_detected(&self) -> Result<bool, Error> {
         let r = self.data()?;
         Ok(r.valid() && r.reader_detected())
     }
@@ -655,7 +643,7 @@ impl AimeResult<'_> {
         crate::error::or(self.try_hard_version(), widestring::u16cstr!(""))
     }
 
-    pub fn try_hard_version(&self) -> Result<&U16CStr, Error> {
+    fn try_hard_version(&self) -> Result<&U16CStr, Error> {
         let r = self.data()?;
         Ok(if r.valid() && r.reader_detected() { r.hard_version() } else { <&U16CStr>::default() })
     }
@@ -664,7 +652,7 @@ impl AimeResult<'_> {
         crate::error::or(self.try_firm_version(), widestring::u16cstr!(""))
     }
 
-    pub fn try_firm_version(&self) -> Result<&U16CStr, Error> {
+    fn try_firm_version(&self) -> Result<&U16CStr, Error> {
         let r = self.data()?;
         Ok(if r.valid() && r.reader_detected() { r.firm_version() } else { <&U16CStr>::default() })
     }
@@ -673,7 +661,7 @@ impl AimeResult<'_> {
         crate::error::or(self.try_offline_id(), AimeOfflineId([0; 17]))
     }
 
-    pub fn try_offline_id(&self) -> Result<AimeOfflineId, Error> {
+    fn try_offline_id(&self) -> Result<AimeOfflineId, Error> {
         let r = self.data()?;
         Ok(if r.valid() { AimeOfflineId(*r.offline_id()) } else { AimeOfflineId::NONE })
     }
@@ -682,7 +670,7 @@ impl AimeResult<'_> {
         crate::error::or(self.try_is_mobile(), false)
     }
 
-    pub fn try_is_mobile(&self) -> Result<bool, Error> {
+    fn try_is_mobile(&self) -> Result<bool, Error> {
         let r = self.data()?;
         Ok(r.valid() && AimeOfflineId(*r.offline_id()).valid() && r.mobile())
     }
@@ -691,7 +679,7 @@ impl AimeResult<'_> {
         crate::error::or(self.try_access_code(), AccessCode([0xFF; 10]))
     }
 
-    pub fn try_access_code(&self) -> Result<AccessCode, Error> {
+    fn try_access_code(&self) -> Result<AccessCode, Error> {
         let r = self.data()?;
         Ok(if r.valid() { AccessCode(*r.access_code()) } else { AccessCode::INVALID })
     }
@@ -700,7 +688,7 @@ impl AimeResult<'_> {
         crate::error::or(self.try_aime_id(), AimeId(u32::MAX))
     }
 
-    pub fn try_aime_id(&self) -> Result<AimeId, Error> {
+    fn try_aime_id(&self) -> Result<AimeId, Error> {
         let r = self.data()?;
         let id = AimeId(r.aime_id());
         Ok(if r.valid() && id.valid() { id } else { AimeId::INVALID })
@@ -710,7 +698,7 @@ impl AimeResult<'_> {
         crate::error::or(self.try_is_sega_id_registered(), false)
     }
 
-    pub fn try_is_sega_id_registered(&self) -> Result<bool, Error> {
+    fn try_is_sega_id_registered(&self) -> Result<bool, Error> {
         let r = self.data()?;
         Ok(r.valid() && AimeId(r.aime_id()).valid() && r.sega_id_registered())
     }
@@ -719,7 +707,7 @@ impl AimeResult<'_> {
         crate::error::or(self.try_sega_id_auth_key(), None)
     }
 
-    pub fn try_sega_id_auth_key(&self) -> Result<Option<&U16CStr>, Error> {
+    fn try_sega_id_auth_key(&self) -> Result<Option<&U16CStr>, Error> {
         if !self.try_is_sega_id_registered()? {
             return Ok(None);
         }
@@ -731,7 +719,7 @@ impl AimeResult<'_> {
         crate::error::or(self.try_related_aime_id_count(), 0)
     }
 
-    pub fn try_related_aime_id_count(&self) -> Result<usize, Error> {
+    fn try_related_aime_id_count(&self) -> Result<usize, Error> {
         if !self.try_is_sega_id_registered()? {
             return Ok(0);
         }
@@ -742,7 +730,7 @@ impl AimeResult<'_> {
         crate::error::or(self.try_related_aime_id(index), AimeId(u32::MAX))
     }
 
-    pub fn try_related_aime_id(&self, index: usize) -> Result<AimeId, Error> {
+    fn try_related_aime_id(&self, index: usize) -> Result<AimeId, Error> {
         if !self.try_is_sega_id_registered()? {
             return Err(Error::logic("the related Aime identity index is out of range"));
         }
@@ -772,7 +760,7 @@ impl AimeErrorInfo<'_> {
         crate::error::or(self.try_base(), crate::error_ctrl::ErrorInfo::none())
     }
 
-    pub fn try_base(&self) -> Result<crate::error_ctrl::ErrorInfo<'_>, Error> {
+    fn try_base(&self) -> Result<crate::error_ctrl::ErrorInfo<'_>, Error> {
         Ok(crate::error_ctrl::ErrorInfo::from_data(self.data()?.data()))
     }
     /// Raw published error id. Invalid-index Logic fallback zero.
@@ -780,7 +768,7 @@ impl AimeErrorInfo<'_> {
         crate::error::or(self.try_id(), AimeErrorId(0))
     }
 
-    pub fn try_id(&self) -> Result<AimeErrorId, Error> {
+    fn try_id(&self) -> Result<AimeErrorId, Error> {
         Ok(AimeErrorId(self.data()?.id()))
     }
     /// Published category, NOT the mapping recomputed from id. Invalid-index Logic fallback None.
@@ -788,7 +776,7 @@ impl AimeErrorInfo<'_> {
         crate::error::or(self.try_category(), AimeErrorCategory::None)
     }
 
-    pub fn try_category(&self) -> Result<AimeErrorCategory, Error> {
+    fn try_category(&self) -> Result<AimeErrorCategory, Error> {
         Ok(match self.data()?.category() as u32 {
             0 => AimeErrorCategory::None,
             1 => AimeErrorCategory::Warning,
@@ -802,7 +790,7 @@ impl AimeErrorInfo<'_> {
         crate::error::or(self.try_has_error(), false)
     }
 
-    pub fn try_has_error(&self) -> Result<bool, Error> {
+    fn try_has_error(&self) -> Result<bool, Error> {
         Ok(self.data()?.id() != 0)
     }
     /// Published number only when id!=0, else zero. Invalid-index Logic fallback zero.
@@ -810,7 +798,7 @@ impl AimeErrorInfo<'_> {
         crate::error::or(self.try_number(), 0)
     }
 
-    pub fn try_number(&self) -> Result<u16, Error> {
+    fn try_number(&self) -> Result<u16, Error> {
         let e = self.data()?;
         Ok(if e.id() != 0 { e.data().number() } else { 0 })
     }
@@ -819,7 +807,7 @@ impl AimeErrorInfo<'_> {
         crate::error::or(self.try_unit_no(), 0)
     }
 
-    pub fn try_unit_no(&self) -> Result<usize, Error> {
+    fn try_unit_no(&self) -> Result<usize, Error> {
         Ok(if self.try_has_error()? && self.client.controllers.aime.units.len() >= 2 { self.index + 1 } else { 0 })
     }
     /// Borrowed published message even without an error. Invalid-index Logic fallback empty.
@@ -827,7 +815,7 @@ impl AimeErrorInfo<'_> {
         crate::error::or(self.try_message(), widestring::u16cstr!(""))
     }
 
-    pub fn try_message(&self) -> Result<&U16CStr, Error> {
+    fn try_message(&self) -> Result<&U16CStr, Error> {
         Ok(self.data()?.data().message())
     }
     /// Raw reset type even without an error. Invalid-index Logic fallback zero/None.
@@ -835,7 +823,7 @@ impl AimeErrorInfo<'_> {
         crate::error::or(self.try_reset_type(), ErrorResetType::None)
     }
 
-    pub fn try_reset_type(&self) -> Result<ErrorResetType, Error> {
+    fn try_reset_type(&self) -> Result<ErrorResetType, Error> {
         Ok(self.data()?.data().reset_type())
     }
     /// Published timestamp even without an error. Invalid-index Logic fallback zero time.
@@ -843,7 +831,7 @@ impl AimeErrorInfo<'_> {
         crate::error::or(self.try_time(), DateTime::default())
     }
 
-    pub fn try_time(&self) -> Result<DateTime, Error> {
+    fn try_time(&self) -> Result<DateTime, Error> {
         Ok(DateTime::from_micros(self.data()?.data().time() as u64))
     }
 }

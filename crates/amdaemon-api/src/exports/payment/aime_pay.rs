@@ -2,8 +2,7 @@
 
 use std::ffi::c_void;
 
-use amdaemon_client::{AccessCode, AimeId, AimePayDealResult, Client, Error};
-use widestring::u16cstr;
+use amdaemon_client::{AccessCode, AimeId, AimePayDealResult, Error};
 
 use crate::abi;
 use crate::state::{self, Api};
@@ -25,13 +24,17 @@ export!(AimePay_getOperation() -> *mut c_void, |api| api.handles.get("AimePayOpe
 export!(AimePay_getDealResultCount() -> i32, |api| api.client.aime_pay().deal_result_count() as i32);
 export!(AimePay_getDealSummaryCount() -> i32, |api| api.client.aime_pay().deal_summary_count() as i32);
 export!(AimePay_getDealResult(index: i32) -> *mut c_void, |api| {
-    let result = api.client.aime_pay().try_deal_result(index as u32).map(|_| index as u32);
-    let index = api.or_raise(result, 5);
+    let index = api.attempt_or(5, |client| {
+        client.aime_pay().deal_result(index as u32);
+        index as u32
+    });
     api.handles.get("AimePayDealResult", [index, 0, 0])
 });
 export!(AimePay_getDealSummary(index: i32) -> *mut c_void, |api| {
-    let result = api.client.aime_pay().try_deal_summary(index as u32).map(|_| index as u32);
-    let index = api.or_raise(result, 7);
+    let index = api.attempt_or(7, |client| {
+        client.aime_pay().deal_summary(index as u32);
+        index as u32
+    });
     api.handles.get("AimePayDealSummary", [index, 0, 0])
 });
 
@@ -101,28 +104,22 @@ export!(AimePayOperation_getDealResult(_operation: *const c_void) -> *mut c_void
     .handles
     .get("AimePayDealResult", [u32::MAX, 0, 0]));
 export!(AimePayOperation_cancel(_operation: *const c_void) -> bool, |api| {
-    let result = api.client.aime_pay().operation().try_cancel();
-    api.or_raise(result, false)
+    api.client.aime_pay().operation().cancel()
 });
 export!(AimePayOperation_checkDisplay(_operation: *const c_void) -> bool, |api| {
-    let result = api.client.aime_pay().operation().try_check_display();
-    api.or_raise(result, false)
+    api.client.aime_pay().operation().check_display()
 });
 export!(AimePayOperation_activate(_operation: *const c_void) -> bool, |api| {
-    let result = api.client.aime_pay().operation().try_activate();
-    api.or_raise(result, false)
+    api.client.aime_pay().operation().activate()
 });
 export!(AimePayOperation_deactivate(_operation: *const c_void) -> bool, |api| {
-    let result = api.client.aime_pay().operation().try_deactivate();
-    api.or_raise(result, false)
+    api.client.aime_pay().operation().deactivate()
 });
 export!(AimePayOperation_requestUserSetting(_operation: *const c_void, aime_id: u32) -> bool, |api| {
-    let result = api.client.aime_pay().operation().try_request_user_setting(AimeId(aime_id));
-    api.or_raise(result, false)
+    api.client.aime_pay().operation().request_user_setting(AimeId(aime_id))
 });
 export!(AimePayOperation_canAddCoin(_operation: *const c_void, player_index: i32, coin: u32) -> bool, |api| {
-    let result = api.client.aime_pay().operation().try_can_add_coin(player_index as u32, coin);
-    api.or_raise(result, false)
+    api.client.aime_pay().operation().can_add_coin(player_index as u32, coin)
 });
 
 /// # Safety
@@ -131,10 +128,7 @@ export!(AimePayOperation_canAddCoin(_operation: *const c_void, player_index: i32
 pub unsafe extern "C" fn AimePayOperation_acceptConfirm(_operation: *const c_void, param: *const u16) -> bool {
     // SAFETY: the caller supplies the optional terminated UTF-16 string.
     let param = unsafe { abi::text(param) };
-    state::with(|api| {
-        let result = api.client.aime_pay().operation().try_accept_confirm(param);
-        api.or_raise(result, false)
-    })
+    state::with(|api| api.client.aime_pay().operation().accept_confirm(param))
 }
 
 /// `castTo<AccessCode>` consumes the first ten bytes, accepts trailing bytes and continues with zero storage
@@ -164,9 +158,7 @@ pub unsafe extern "C" fn AimePayOperation_payToCoin(
     let bytes = unsafe { abi::bytes(access_code_bytes, access_code_size) };
     state::with(|api| {
         let access = access_code(api, bytes);
-        let result =
-            api.client.aime_pay().operation().try_pay_to_coin(player_index as u32, AimeId(aime_id), access, coin);
-        api.or_raise(result, false)
+        api.client.aime_pay().operation().pay_to_coin(player_index as u32, AimeId(aime_id), access, coin)
     })
 }
 
@@ -192,9 +184,7 @@ pub unsafe extern "C" fn AimePayOperation_payAmount(
             api.raise(Error::logic("the item id is null"));
             return false;
         };
-        let result =
-            api.client.aime_pay().operation().try_pay_amount(AimeId(aime_id), access, item, count, option_number);
-        api.or_raise(result, false)
+        api.client.aime_pay().operation().pay_amount(AimeId(aime_id), access, item, count, option_number)
     })
 }
 
@@ -224,66 +214,43 @@ export!(AimePayUserSetting_canSkipAimeHold(_setting: *const c_void) -> bool, |ap
     .user_setting()
     .can_skip_aime_hold());
 
-fn result<T>(
-    client: &mut Client,
-    index: u32,
-    read: impl FnOnce(&AimePayDealResult<'_>) -> Result<T, Error>,
-) -> Result<T, Error> {
-    let mut aime = client.aime_pay();
-    if index == u32::MAX {
-        let operation = aime.operation();
-        read(&operation.deal_result())
-    } else {
-        read(&aime.try_deal_result(index)?)
-    }
-}
-fn result_field<T>(
-    api: &mut Api,
-    handle: *const c_void,
-    fallback: T,
-    read: impl FnOnce(&AimePayDealResult<'_>) -> Result<T, Error>,
-) -> T {
+fn result_field<T>(api: &mut Api, handle: *const c_void, read: impl FnOnce(&AimePayDealResult<'_>) -> T) -> T {
     let index = index(api, handle, "AimePayDealResult");
-    let result = result(&mut api.client, index, read);
-    api.or_raise(result, fallback)
+    api.chain(|client| {
+        let mut aime = client.aime_pay();
+        if index == u32::MAX { read(&aime.operation().deal_result()) } else { read(&aime.deal_result(index)) }
+    })
 }
 
-export!(AimePayDealResult_valid(result: *const c_void) -> bool, |api| result_field(api, result, false, |result| {
-    result.try_valid()
-}));
-export!(AimePayDealResult_getStatus(result: *const c_void) -> i32, |api| result_field(api, result, 0, |result| result
-    .try_status()
-    .map(|value| value as i32)));
-export!(AimePayDealResult_getTime(result: *const c_void) -> u64, |api| result_field(api, result, 0, |result| result
-    .try_time()
-    .map(|time| time.micros())));
+export!(AimePayDealResult_valid(result: *const c_void) -> bool, |api| result_field(api, result, |result| result
+    .valid()));
+export!(AimePayDealResult_getStatus(result: *const c_void) -> i32, |api| result_field(api, result, |result| result
+    .status()
+    as i32));
+export!(AimePayDealResult_getTime(result: *const c_void) -> u64, |api| result_field(api, result, |result| result
+    .time()
+    .micros()));
 export!(AimePayDealResult_getErrorCode(result: *const c_void) -> *const u16, |api| result_field(
     api,
     result,
-    u16cstr!("").as_ptr(),
-    |result| result.try_error_code().map(|text| text.as_ptr())
+    |result| result.error_code().as_ptr()
 ));
-export!(AimePayDealResult_getItemId(result: *const c_void) -> *const u16, |api| result_field(
-    api,
-    result,
-    u16cstr!("").as_ptr(),
-    |result| result.try_item_id().map(|text| text.as_ptr())
-));
-export!(AimePayDealResult_getItemCount(result: *const c_void) -> u32, |api| result_field(api, result, 0, |result| {
-    result.try_item_count()
+export!(AimePayDealResult_getItemId(result: *const c_void) -> *const u16, |api| result_field(api, result, |result| {
+    result.item_id().as_ptr()
 }));
-export!(AimePayDealResult_getAmount(result: *const c_void) -> i32, |api| result_field(api, result, 0, |result| result
-    .try_amount()));
-export!(AimePayDealResult_getReceiptId(result: *const c_void) -> u64, |api| result_field(api, result, 0, |result| {
-    result.try_receipt_id()
-}));
+export!(AimePayDealResult_getItemCount(result: *const c_void) -> u32, |api| result_field(api, result, |result| result
+    .item_count()));
+export!(AimePayDealResult_getAmount(result: *const c_void) -> i32, |api| result_field(api, result, |result| result
+    .amount()));
+export!(AimePayDealResult_getReceiptId(result: *const c_void) -> u64, |api| result_field(api, result, |result| result
+    .receipt_id()));
 
 /// # Safety
 /// `dest` is null or exclusively writable for `dest_size` bytes. A successful copy writes exactly ten bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn AimePayDealResult_getAccessCode(result: *const c_void, dest: *mut u8, dest_size: i32) {
     state::with(|api| {
-        let access = result_field(api, result, AccessCode::default(), |result| result.try_access_code());
+        let access = result_field(api, result, |result| result.access_code());
         if dest_size < 0 {
             api.raise(Error::logic("the destination size is less than zero"));
             return;
@@ -303,17 +270,13 @@ pub unsafe extern "C" fn AimePayDealResult_getAccessCode(result: *const c_void, 
 
 export!(AimePayDealSummary_getDate(summary: *const c_void) -> u64, |api| {
     let index = index(api, summary, "AimePayDealSummary");
-    let result =
-        api.client.aime_pay().try_deal_summary(index).and_then(|summary| summary.try_date()).map(|date| date.micros());
-    api.or_raise(result, 0)
+    api.chain(|client| client.aime_pay().deal_summary(index).date().micros())
 });
 export!(AimePayDealSummary_getAmount(summary: *const c_void) -> u32, |api| {
     let index = index(api, summary, "AimePayDealSummary");
-    let result = api.client.aime_pay().try_deal_summary(index).and_then(|summary| summary.try_amount());
-    api.or_raise(result, 0)
+    api.chain(|client| client.aime_pay().deal_summary(index).amount())
 });
 export!(AimePayDealSummary_getCount(summary: *const c_void) -> u32, |api| {
     let index = index(api, summary, "AimePayDealSummary");
-    let result = api.client.aime_pay().try_deal_summary(index).and_then(|summary| summary.try_count());
-    api.or_raise(result, 0)
+    api.chain(|client| client.aime_pay().deal_summary(index).count())
 });

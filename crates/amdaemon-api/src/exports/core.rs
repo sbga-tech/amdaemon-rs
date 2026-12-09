@@ -36,12 +36,9 @@ pub extern "C" fn Core_isExited() -> bool {
 /// `ProcessCtrl::kill`: an unknown next process is rejected before anything happens.
 #[unsafe(no_mangle)]
 pub extern "C" fn Core_kill(next_process: i32) {
-    state::with(|api| {
-        let result = match u32::try_from(next_process).ok().and_then(|raw| NextProcess::try_from(raw).ok()) {
-            Some(next) => api.client.try_kill(next),
-            None => Err(Error::logic(format!("{next_process} is not a next process"))),
-        };
-        api.or_raise(result, ());
+    state::with(|api| match u32::try_from(next_process).ok().and_then(|raw| NextProcess::try_from(raw).ok()) {
+        Some(next) => api.client.kill(next),
+        None => api.raise(Error::logic(format!("{next_process} is not a next process"))),
     });
 }
 
@@ -63,17 +60,13 @@ pub extern "C" fn Core_getLanguage() -> *const u16 {
 pub unsafe extern "C" fn Core_changeLanguage(language: *const u16) -> bool {
     // SAFETY: forwarded to the caller.
     let language = unsafe { abi::text(language) };
-    state::with(|api| {
-        let result = api.client.try_change_language(language);
-        api.or_raise(result, false)
-    })
+    state::with(|api| api.client.change_language(language))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn Core_reboot() {
     state::with(|api| {
-        let result = api.client.try_reboot();
-        api.or_raise(result, ());
+        api.client.reboot();
     });
 }
 
@@ -198,20 +191,20 @@ pub extern "C" fn Version_PatchLimit_get() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn Version_canMake_fromParts(major: u32, minor: u32, patch: u32) -> bool {
-    Version::try_from_parts(major, minor, patch).is_ok()
+    Version::can_from_parts(major, minor, patch)
 }
 
 /// `make(major, minor, patch)`; 0 for invalid parts.
 #[unsafe(no_mangle)]
 pub extern "C" fn Version_make_fromParts(major: u32, minor: u32, patch: u32) -> u32 {
-    state::with(|api| api.or_raise(Version::try_from_parts(major, minor, patch).map(Version::raw), 0))
+    state::with(|_| Version::from_parts(major, minor, patch).raw())
 }
 
-/// Parses UTF-16 version text; text that is not ASCII digits and dots is not a version.
-fn parse(src: Option<&widestring::U16Str>) -> Result<Version, Error> {
+/// The version text of a UTF-16 argument.
+fn text(src: Option<&widestring::U16Str>) -> Result<String, Error> {
     let src = src.ok_or_else(|| Error::logic("the version text is null"))?;
     let text = src.to_string().map_err(|_| Error::logic("the version text is not valid UTF-16"))?;
-    Version::try_parse(&text)
+    Ok(text)
 }
 
 /// # Safety
@@ -220,7 +213,7 @@ fn parse(src: Option<&widestring::U16Str>) -> Result<Version, Error> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Version_canMake_fromString(src: *const u16) -> bool {
     // SAFETY: forwarded to the caller.
-    parse(unsafe { abi::text(src) }).is_ok()
+    text(unsafe { abi::text(src) }).is_ok_and(|text| Version::can_parse(&text))
 }
 
 /// `make(string)`; 0 for text that is not a version.
@@ -232,7 +225,13 @@ pub unsafe extern "C" fn Version_canMake_fromString(src: *const u16) -> bool {
 pub unsafe extern "C" fn Version_make_fromString(src: *const u16) -> u32 {
     // SAFETY: forwarded to the caller.
     let src = unsafe { abi::text(src) };
-    state::with(|api| api.or_raise(parse(src).map(Version::raw), 0))
+    state::with(|api| match text(src) {
+        Ok(text) => Version::parse(&text).raw(),
+        Err(error) => {
+            api.raise(error);
+            0
+        }
+    })
 }
 
 #[unsafe(no_mangle)]

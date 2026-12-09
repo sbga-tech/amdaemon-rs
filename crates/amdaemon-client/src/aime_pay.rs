@@ -98,10 +98,6 @@ impl AimePay<'_> {
         AimePayDealResult { server: self.client.server(), index: Some(index) }
     }
 
-    pub fn try_deal_result(&self, index: u32) -> Result<AimePayDealResult<'_>, Error> {
-        deal_result(self.client.server(), Some(index))?;
-        Ok(AimePayDealResult { server: self.client.server(), index: Some(index) })
-    }
     pub fn deal_summary_count(&self) -> u32 {
         received!(self.client.server(), aime_pay).deal_summary().count()
     }
@@ -109,11 +105,6 @@ impl AimePay<'_> {
     pub fn deal_summary(&self, index: u32) -> AimePayDealSummary<'_> {
         let index = crate::error::or(summary(self.client.server(), index).map(|_| index), u32::MAX);
         AimePayDealSummary { server: self.client.server(), index }
-    }
-
-    pub fn try_deal_summary(&self, index: u32) -> Result<AimePayDealSummary<'_>, Error> {
-        summary(self.client.server(), index)?;
-        Ok(AimePayDealSummary { server: self.client.server(), index })
     }
 }
 
@@ -193,7 +184,7 @@ impl AimePayDealResult<'_> {
         crate::error::or(self.try_valid(), false)
     }
 
-    pub fn try_valid(&self) -> Result<bool, Error> {
+    fn try_valid(&self) -> Result<bool, Error> {
         Ok(self.data()?.valid())
     }
     /// Returning-exception fallback: zero.
@@ -201,7 +192,7 @@ impl AimePayDealResult<'_> {
         crate::error::or(self.try_status(), 0)
     }
 
-    pub fn try_status(&self) -> Result<u32, Error> {
+    fn try_status(&self) -> Result<u32, Error> {
         Ok(self.data()?.status())
     }
     /// Returning-exception fallback: default DateTime; raw time bits are preserved.
@@ -209,7 +200,7 @@ impl AimePayDealResult<'_> {
         crate::error::or(self.try_time(), DateTime::default())
     }
 
-    pub fn try_time(&self) -> Result<DateTime, Error> {
+    fn try_time(&self) -> Result<DateTime, Error> {
         Ok(DateTime::from_micros(self.data()?.time() as u64))
     }
     /// Returning-exception fallback: empty string.
@@ -217,7 +208,7 @@ impl AimePayDealResult<'_> {
         crate::error::or(self.try_error_code(), widestring::u16cstr!(""))
     }
 
-    pub fn try_error_code(&self) -> Result<&U16CStr, Error> {
+    fn try_error_code(&self) -> Result<&U16CStr, Error> {
         Ok(self.data()?.error_code())
     }
     /// Returning-exception fallback: zero AccessCode.
@@ -225,7 +216,7 @@ impl AimePayDealResult<'_> {
         crate::error::or(self.try_access_code(), AccessCode([0; 10]))
     }
 
-    pub fn try_access_code(&self) -> Result<AccessCode, Error> {
+    fn try_access_code(&self) -> Result<AccessCode, Error> {
         Ok(AccessCode::from_bytes(*self.data()?.access_code()))
     }
     /// Returning-exception fallback: empty string.
@@ -233,7 +224,7 @@ impl AimePayDealResult<'_> {
         crate::error::or(self.try_item_id(), widestring::u16cstr!(""))
     }
 
-    pub fn try_item_id(&self) -> Result<&U16CStr, Error> {
+    fn try_item_id(&self) -> Result<&U16CStr, Error> {
         Ok(self.data()?.item_id())
     }
     /// Returning-exception fallback: zero.
@@ -241,7 +232,7 @@ impl AimePayDealResult<'_> {
         crate::error::or(self.try_item_count(), 0)
     }
 
-    pub fn try_item_count(&self) -> Result<u32, Error> {
+    fn try_item_count(&self) -> Result<u32, Error> {
         Ok(self.data()?.item_count())
     }
     /// Returning-exception fallback: zero.
@@ -249,7 +240,7 @@ impl AimePayDealResult<'_> {
         crate::error::or(self.try_amount(), 0)
     }
 
-    pub fn try_amount(&self) -> Result<i32, Error> {
+    fn try_amount(&self) -> Result<i32, Error> {
         Ok(self.data()?.amount())
     }
     /// Returning-exception fallback: zero.
@@ -257,7 +248,7 @@ impl AimePayDealResult<'_> {
         crate::error::or(self.try_receipt_id(), 0)
     }
 
-    pub fn try_receipt_id(&self) -> Result<u64, Error> {
+    fn try_receipt_id(&self) -> Result<u64, Error> {
         Ok(self.data()?.receipt_id())
     }
 }
@@ -280,21 +271,21 @@ impl AimePayDealSummary<'_> {
         crate::error::or(self.try_date(), DateTime::default())
     }
 
-    pub fn try_date(&self) -> Result<DateTime, Error> {
+    fn try_date(&self) -> Result<DateTime, Error> {
         Ok(DateTime::from_micros(summary(self.server, self.index)?.date() as u64))
     }
     pub fn amount(&self) -> u32 {
         crate::error::or(self.try_amount(), 0)
     }
 
-    pub fn try_amount(&self) -> Result<u32, Error> {
+    fn try_amount(&self) -> Result<u32, Error> {
         Ok(summary(self.server, self.index)?.amount())
     }
     pub fn count(&self) -> u32 {
         crate::error::or(self.try_count(), 0)
     }
 
-    pub fn try_count(&self) -> Result<u32, Error> {
+    fn try_count(&self) -> Result<u32, Error> {
         Ok(summary(self.server, self.index)?.count())
     }
 }
@@ -348,7 +339,7 @@ impl AimePayOperation<'_> {
         crate::error::or(self.try_cancel(), false)
     }
 
-    pub fn try_cancel(&mut self) -> Result<bool, Error> {
+    fn try_cancel(&mut self) -> Result<bool, Error> {
         if !self.available() || !self.is_cancellable() {
             return Ok(false);
         }
@@ -367,7 +358,7 @@ impl AimePayOperation<'_> {
         crate::error::or(self.try_accept_confirm(param), false)
     }
 
-    pub fn try_accept_confirm(&mut self, param: Option<&U16Str>) -> Result<bool, Error> {
+    fn try_accept_confirm(&mut self, param: Option<&U16Str>) -> Result<bool, Error> {
         let param = param.map(until_nul);
         if !self.available() {
             return Ok(false);
@@ -413,7 +404,7 @@ impl AimePayOperation<'_> {
         crate::error::or(self.try_check_display(), false)
     }
 
-    pub fn try_check_display(&mut self) -> Result<bool, Error> {
+    fn try_check_display(&mut self) -> Result<bool, Error> {
         self.idle_request(AimePayTask::DisplayCheck)
     }
     /// No requirement that activation is currently absent. Returning-exception fallback: false.
@@ -421,7 +412,7 @@ impl AimePayOperation<'_> {
         crate::error::or(self.try_activate(), false)
     }
 
-    pub fn try_activate(&mut self) -> Result<bool, Error> {
+    fn try_activate(&mut self) -> Result<bool, Error> {
         self.idle_request(AimePayTask::Activate)
     }
     /// Returning-exception fallback: false.
@@ -429,7 +420,7 @@ impl AimePayOperation<'_> {
         crate::error::or(self.try_deactivate(), false)
     }
 
-    pub fn try_deactivate(&mut self) -> Result<bool, Error> {
+    fn try_deactivate(&mut self) -> Result<bool, Error> {
         if !received!(self.client.server(), aime_pay).activated_location().valid() {
             return Ok(false);
         }
@@ -440,7 +431,7 @@ impl AimePayOperation<'_> {
         crate::error::or(self.try_request_user_setting(aime), false)
     }
 
-    pub fn try_request_user_setting(&mut self, aime: AimeId) -> Result<bool, Error> {
+    fn try_request_user_setting(&mut self, aime: AimeId) -> Result<bool, Error> {
         validate_aime(aime)?;
         if !self.available() || !self.is_deal_available() || self.is_busy() {
             return Ok(false);
@@ -454,7 +445,7 @@ impl AimePayOperation<'_> {
         crate::error::or(self.try_pay_to_coin(player, aime, access, coin), false)
     }
 
-    pub fn try_pay_to_coin(&mut self, player: u32, aime: AimeId, access: AccessCode, coin: u32) -> Result<bool, Error> {
+    fn try_pay_to_coin(&mut self, player: u32, aime: AimeId, access: AccessCode, coin: u32) -> Result<bool, Error> {
         validate_coin(self.client, player, coin)?;
         validate_aime(aime)?;
         validate_access(access)?;
@@ -478,7 +469,7 @@ impl AimePayOperation<'_> {
         crate::error::or(self.try_can_add_coin(player, coin), false)
     }
 
-    pub fn try_can_add_coin(&self, player: u32, coin: u32) -> Result<bool, Error> {
+    fn try_can_add_coin(&self, player: u32, coin: u32) -> Result<bool, Error> {
         validate_coin(self.client, player, coin)?;
         Ok(CreditCtrl::can_add_coin(self.client.server(), self.client.player_count(), player, coin))
     }
@@ -494,7 +485,7 @@ impl AimePayOperation<'_> {
         crate::error::or(self.try_pay_amount(aime, access, item, count, option_number), false)
     }
 
-    pub fn try_pay_amount(
+    fn try_pay_amount(
         &mut self,
         aime: AimeId,
         access: AccessCode,

@@ -283,13 +283,6 @@ impl Can<'_> {
         };
         CanPort { client: self.client, port }
     }
-
-    pub fn try_port(&mut self, port: usize) -> Result<CanPort<'_>, Error> {
-        if port >= self.port_count() {
-            return Err(Error::logic("CAN port index is out of range"));
-        }
-        Ok(CanPort { client: self.client, port })
-    }
 }
 impl CanPort<'_> {
     /// The original returning-hook fallback is zero.
@@ -297,7 +290,7 @@ impl CanPort<'_> {
         crate::error::or(self.try_target_count(), 0)
     }
 
-    pub fn try_target_count(&self) -> Result<usize, Error> {
+    fn try_target_count(&self) -> Result<usize, Error> {
         self.client
             .controllers
             .can
@@ -311,11 +304,6 @@ impl CanPort<'_> {
         let target =
             crate::error::or(self.client.controllers.can.validate(self.port, target).map(|()| target), usize::MAX);
         CanTarget { client: self.client, port: self.port, target }
-    }
-
-    pub fn try_target(&mut self, target: usize) -> Result<CanTarget<'_>, Error> {
-        self.client.controllers.can.validate(self.port, target)?;
-        Ok(CanTarget { client: self.client, port: self.port, target })
     }
 }
 impl CanTarget<'_> {
@@ -331,7 +319,7 @@ impl CanTarget<'_> {
         )
     }
 
-    pub fn try_property(&self) -> Result<CanTargetProperty<'_>, Error> {
+    fn try_property(&self) -> Result<CanTargetProperty<'_>, Error> {
         self.client.controllers.can.validate(self.port, self.target)?;
         let server = received!(self.client.server(), can);
         let data = server
@@ -347,7 +335,7 @@ impl CanTarget<'_> {
         crate::error::or(self.try_send(command, data, priority), RequestState::empty())
     }
 
-    pub fn try_send(&mut self, command: u8, data: &[u8], priority: u8) -> Result<RequestState, Error> {
+    fn try_send(&mut self, command: u8, data: &[u8], priority: u8) -> Result<RequestState, Error> {
         self.client.controllers.can.send(self.port, self.target, command, data, priority)
     }
     /// Last accepted send, not received bytes. The original returning-hook fallback is null/size zero.
@@ -355,7 +343,7 @@ impl CanTarget<'_> {
         crate::error::or(self.try_last_sent_data(command), None)
     }
 
-    pub fn try_last_sent_data(&self, command: u8) -> Result<Option<&[u8]>, Error> {
+    fn try_last_sent_data(&self, command: u8) -> Result<Option<&[u8]>, Error> {
         self.client.controllers.can.last_sent_data(self.port, self.target, command)
     }
     /// Binds a live view of the latest received ACK for a command; no request is sent.
@@ -403,7 +391,7 @@ impl CanAck<'_> {
         crate::error::or(self.try_exists(), false)
     }
 
-    pub fn try_exists(&self) -> Result<bool, Error> {
+    fn try_exists(&self) -> Result<bool, Error> {
         Ok(self.cache()?.get(self.port, self.target, self.command).is_some())
     }
     /// Returns the command byte this ACK view is bound to.
@@ -415,7 +403,7 @@ impl CanAck<'_> {
         crate::error::or(self.try_error_report(), 0)
     }
 
-    pub fn try_error_report(&self) -> Result<u8, Error> {
+    fn try_error_report(&self) -> Result<u8, Error> {
         Ok(self.cache()?.get(self.port, self.target, self.command).map_or(0, |data| data.error))
     }
     /// The original invalid-index fallback is false.
@@ -423,7 +411,7 @@ impl CanAck<'_> {
         crate::error::or(self.try_is_error(), false)
     }
 
-    pub fn try_is_error(&self) -> Result<bool, Error> {
+    fn try_is_error(&self) -> Result<bool, Error> {
         Ok(self.try_error_report()? != 0)
     }
     /// The original invalid-index fallback is zero.
@@ -431,7 +419,7 @@ impl CanAck<'_> {
         crate::error::or(self.try_data_size(), 0)
     }
 
-    pub fn try_data_size(&self) -> Result<usize, Error> {
+    fn try_data_size(&self) -> Result<usize, Error> {
         Ok(self.cache()?.get(self.port, self.target, self.command).map_or(0, |data| data.size))
     }
     /// A borrow of the current cache entry, absent until an ACK is published. The original invalid-index fallback
@@ -440,7 +428,7 @@ impl CanAck<'_> {
         crate::error::or(self.try_data(), None)
     }
 
-    pub fn try_data(&self) -> Result<Option<Ref<'_, [u8]>>, Error> {
+    fn try_data(&self) -> Result<Option<Ref<'_, [u8]>>, Error> {
         Ok(Ref::filter_map(self.cache()?, |cache| {
             cache.get(self.port, self.target, self.command).map(|data| &data.data[..data.size])
         })

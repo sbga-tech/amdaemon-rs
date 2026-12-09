@@ -257,7 +257,7 @@ impl NetDelivery<'_> {
         crate::error::or(self.try_set_download_instruction_uri(app, option), false)
     }
 
-    pub fn try_set_download_instruction_uri(
+    fn try_set_download_instruction_uri(
         &mut self,
         app: Option<&U16Str>,
         option: Option<&U16Str>,

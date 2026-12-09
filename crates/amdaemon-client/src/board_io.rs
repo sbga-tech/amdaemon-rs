@@ -128,7 +128,7 @@ impl BoardIO<'_> {
         crate::error::or(self.try_is_dip_switch_on(index), false)
     }
 
-    pub fn try_is_dip_switch_on(&self, index: usize) -> Result<bool, Error> {
+    fn try_is_dip_switch_on(&self, index: usize) -> Result<bool, Error> {
         if index >= Self::DIP_SWITCH_COUNT {
             return Err(Error::logic("DIP switch index is out of range"));
         }
@@ -140,7 +140,7 @@ impl BoardIO<'_> {
         crate::error::or(self.try_is_push_switch_on(index), false)
     }
 
-    pub fn try_is_push_switch_on(&self, index: usize) -> Result<bool, Error> {
+    fn try_is_push_switch_on(&self, index: usize) -> Result<bool, Error> {
         if index >= Self::PUSH_SWITCH_COUNT {
             return Err(Error::logic("push switch index is out of range"));
         }
@@ -148,11 +148,11 @@ impl BoardIO<'_> {
     }
 
     /// Stages an LED; the original returning-hook fallback makes no change.
-    pub fn set_led_state(&mut self, index: usize, on: bool, force: bool) -> () {
+    pub fn set_led_state(&mut self, index: usize, on: bool, force: bool) {
         crate::error::or(self.try_set_led_state(index, on, force), ())
     }
 
-    pub fn try_set_led_state(&mut self, index: usize, on: bool, force: bool) -> Result<(), Error> {
+    fn try_set_led_state(&mut self, index: usize, on: bool, force: bool) -> Result<(), Error> {
         self.client.controllers.board_io.set_led(index, on, force)
     }
 
@@ -161,7 +161,7 @@ impl BoardIO<'_> {
         crate::error::or(self.try_is_current_led_state_on(index), false)
     }
 
-    pub fn try_is_current_led_state_on(&self, index: usize) -> Result<bool, Error> {
+    fn try_is_current_led_state_on(&self, index: usize) -> Result<bool, Error> {
         self.client
             .controllers
             .board_io

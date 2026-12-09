@@ -92,9 +92,10 @@ pub unsafe extern "C" fn SequenceBookkeeping_timeHistogram_get(
         if api.handles.decode(bookkeeping, "SequenceBookkeeping").is_none() {
             return std::ptr::null_mut();
         }
-        let result = api.client.sequence().bookkeeping().try_time_histogram_slot(timeHistogramIndex as u32).map(|_| ());
+        let result =
+            api.attempt(|client| client.sequence().bookkeeping().time_histogram_slot(timeHistogramIndex as u32));
         match result {
-            Ok(()) => api.handles.get("TimeHistogramItem", [timeHistogramIndex as u32, 0, 0]),
+            Ok(_) => api.handles.get("TimeHistogramItem", [timeHistogramIndex as u32, 0, 0]),
             Err(error) => {
                 api.raise(error);
                 std::ptr::null_mut()
@@ -136,48 +137,37 @@ pub unsafe extern "C" fn Sequence_beginPlay(
     state::with(|api| {
         let mut param = amdaemon_client::PlayParamHolder::new();
         if gameCostIndex >= 0 && gameCostCount > 0 {
-            let result = param.try_set_game_cost(gameCostIndex as u32, gameCostCount as u32);
-            api.or_raise(result, ());
+            param.set_game_cost(gameCostIndex as u32, gameCostCount as u32);
         }
         if abi::flag(accountingBeginValid) {
-            let result =
-                param.try_set_accounting_begin(accountingBeginKindCode as u32, accountingBeginStatusCode as u32);
-            api.or_raise(result, ());
+            param.set_accounting_begin(accountingBeginKindCode as u32, accountingBeginStatusCode as u32);
         }
         if abi::flag(accountingEndValid) {
-            let result = param.try_set_accounting_end(
+            param.set_accounting_end(
                 accountingEndKindCode as u32,
                 accountingEndStatusCode as u32,
                 accountingEndItemCount as u32,
             );
-            api.or_raise(result, ());
         }
         if aimeId != 0 && aimeId != u32::MAX {
-            let result = param.try_set_aime_id(aimeId);
-            api.or_raise(result, ());
+            param.set_aime_id(aimeId);
         }
         let mut error = amdaemon_client::PlayErrorId::Success;
-        let result = api.client.sequence().try_begin_play(playerIndex as u32, &param, &mut error);
+        let result = api.client.sequence().begin_play(playerIndex as u32, &param, &mut error);
         // SAFETY: the caller provides a writable output slot or null.
         unsafe { abi::out(errorId, error as i32) };
-        api.or_raise(result, false)
+        result
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn Sequence_beginTest() -> bool {
-    state::with(|api| {
-        let result = api.client.sequence().try_begin_test();
-        api.or_raise(result, false)
-    })
+    state::with(|api| api.client.sequence().begin_test())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn Sequence_clearBackup() -> bool {
-    state::with(|api| {
-        let result = api.client.sequence().try_clear_backup();
-        api.or_raise(result, false)
-    })
+    state::with(|api| api.client.sequence().clear_backup())
 }
 
 /// # Safety
@@ -200,28 +190,24 @@ pub unsafe extern "C" fn Sequence_continuePlay(
     state::with(|api| {
         let mut param = amdaemon_client::PlayParamHolder::new();
         if gameCostIndex >= 0 && gameCostCount > 0 {
-            let result = param.try_set_game_cost(gameCostIndex as u32, gameCostCount as u32);
-            api.or_raise(result, ());
+            param.set_game_cost(gameCostIndex as u32, gameCostCount as u32);
         }
         if abi::flag(accountingBeginValid) {
-            let result =
-                param.try_set_accounting_begin(accountingBeginKindCode as u32, accountingBeginStatusCode as u32);
-            api.or_raise(result, ());
+            param.set_accounting_begin(accountingBeginKindCode as u32, accountingBeginStatusCode as u32);
         }
         if abi::flag(accountingEndValid) {
-            let result = param.try_set_accounting_end(
+            param.set_accounting_end(
                 accountingEndKindCode as u32,
                 accountingEndStatusCode as u32,
                 accountingEndItemCount as u32,
             );
-            api.or_raise(result, ());
         }
 
         let mut error = amdaemon_client::PlayErrorId::Success;
-        let result = api.client.sequence().try_continue_play(playerIndex as u32, &param, &mut error);
+        let result = api.client.sequence().continue_play(playerIndex as u32, &param, &mut error);
         // SAFETY: the caller provides a writable output slot or null.
         unsafe { abi::out(errorId, error as i32) };
-        api.or_raise(result, false)
+        result
     })
 }
 
@@ -244,33 +230,27 @@ pub unsafe extern "C" fn Sequence_endPlay(
     state::with(|api| {
         let mut param = amdaemon_client::PlayParamHolder::new();
         if abi::flag(accountingBeginValid) {
-            let result =
-                param.try_set_accounting_begin(accountingBeginKindCode as u32, accountingBeginStatusCode as u32);
-            api.or_raise(result, ());
+            param.set_accounting_begin(accountingBeginKindCode as u32, accountingBeginStatusCode as u32);
         }
         if abi::flag(accountingEndValid) {
-            let result = param.try_set_accounting_end(
+            param.set_accounting_end(
                 accountingEndKindCode as u32,
                 accountingEndStatusCode as u32,
                 accountingEndItemCount as u32,
             );
-            api.or_raise(result, ());
         }
         param.set_cancel(abi::flag(cancel));
         let mut error = amdaemon_client::PlayErrorId::Success;
-        let result = api.client.sequence().try_end_play(playerIndex as u32, &param, &mut error);
+        let result = api.client.sequence().end_play(playerIndex as u32, &param, &mut error);
         // SAFETY: the caller provides a writable output slot or null.
         unsafe { abi::out(errorId, error as i32) };
-        api.or_raise(result, false)
+        result
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn Sequence_endTest() -> bool {
-    state::with(|api| {
-        let result = api.client.sequence().try_end_test();
-        api.or_raise(result, false)
-    })
+    state::with(|api| api.client.sequence().end_test())
 }
 
 #[unsafe(no_mangle)]
@@ -290,26 +270,17 @@ pub extern "C" fn Sequence_getPlayerCount() -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn Sequence_getPlayingAimeId(playerIndex: i32) -> u32 {
-    state::with(|api| {
-        let result = api.client.sequence().try_playing_aime_id(playerIndex as u32);
-        api.or_raise(result, u32::MAX)
-    })
+    state::with(|api| api.client.sequence().playing_aime_id(playerIndex as u32))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn Sequence_isAccountingPlaying(playerIndex: i32) -> bool {
-    state::with(|api| {
-        let result = api.client.sequence().try_is_accounting_playing(playerIndex as u32);
-        api.or_raise(result, false)
-    })
+    state::with(|api| api.client.sequence().is_accounting_playing(playerIndex as u32))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn Sequence_isPlaying(playerIndex: i32) -> bool {
-    state::with(|api| {
-        let result = api.client.sequence().try_is_playing(playerIndex as u32);
-        api.or_raise(result, false)
-    })
+    state::with(|api| api.client.sequence().is_playing(playerIndex as u32))
 }
 
 #[unsafe(no_mangle)]
@@ -330,7 +301,7 @@ pub unsafe extern "C" fn TimeHistogramItem_count_get(item: *const c_void) -> i32
     state::with(|api| {
         api.handles
             .decode(item, "TimeHistogramItem")
-            .and_then(|[i, _, _]| api.client.sequence().bookkeeping().try_time_histogram_slot(i).ok())
+            .and_then(|[i, _, _]| api.attempt(|client| client.sequence().bookkeeping().time_histogram_slot(i)).ok())
             .map_or(0, |row| row.count as i32)
     })
 }
@@ -343,7 +314,7 @@ pub unsafe extern "C" fn TimeHistogramItem_timeRangeMax_get(item: *const c_void)
     state::with(|api| {
         api.handles
             .decode(item, "TimeHistogramItem")
-            .and_then(|[i, _, _]| api.client.sequence().bookkeeping().try_time_histogram_slot(i).ok())
+            .and_then(|[i, _, _]| api.attempt(|client| client.sequence().bookkeeping().time_histogram_slot(i)).ok())
             .map_or(0, |row| row.upper)
     })
 }
@@ -356,7 +327,7 @@ pub unsafe extern "C" fn TimeHistogramItem_timeRangeMin_get(item: *const c_void)
     state::with(|api| {
         api.handles
             .decode(item, "TimeHistogramItem")
-            .and_then(|[i, _, _]| api.client.sequence().bookkeeping().try_time_histogram_slot(i).ok())
+            .and_then(|[i, _, _]| api.attempt(|client| client.sequence().bookkeeping().time_histogram_slot(i)).ok())
             .map_or(0, |row| row.lower)
     })
 }

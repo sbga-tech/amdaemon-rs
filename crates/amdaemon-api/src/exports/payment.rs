@@ -56,44 +56,39 @@ fn index(api: &Api, handle: *const c_void, kind: &'static str) -> u32 {
     api.handles.decode(handle, kind).map_or(u32::MAX, |indices| indices[0])
 }
 
-fn credit_unit<T>(
-    api: &mut Api,
-    handle: *const c_void,
-    fallback: T,
-    read: impl FnOnce(&mut CreditUnit<'_>) -> Result<T, Error>,
-) -> T {
+fn credit_unit<T>(api: &mut Api, handle: *const c_void, read: impl FnOnce(&mut CreditUnit<'_>) -> T) -> T {
     let player = index(api, handle, "CreditUnit");
-    let result = {
-        let mut credit = api.client.credit();
-        credit.try_player(player).and_then(|mut unit| read(&mut unit))
-    };
-    api.or_raise(result, fallback)
+    api.chain(|client| read(&mut client.credit().player(player)))
 }
 
 export!(Credit_isAvailable() -> bool, |api| api.client.credit().is_available());
 export!(Credit_isCoinInIgnored() -> bool, |api| api.client.credit().is_coin_in_ignored());
 export!(Credit_getPlayerCount() -> i32, |api| api.client.credit().player_count() as i32);
 export!(Credit_setCoinInIgnored(ignored: u8) -> bool, |api| {
-    let result = api.client.credit().try_set_coin_in_ignored(abi::flag(ignored));
-    api.or_raise(result, false)
+    api.client.credit().set_coin_in_ignored(abi::flag(ignored))
 });
 export!(Credit_clearBackup() -> bool, |api| {
-    let result = api.client.credit().try_clear_backup();
-    api.or_raise(result, false)
+    api.client.credit().clear_backup()
 });
 export!(Credit_getBookkeeping() -> *mut c_void, |api| api.handles.get("CreditBookkeeping", [0; 3]));
 export!(Credit_getConfig() -> *mut c_void, |api| api.handles.get("CreditConfig", [0; 3]));
 export!(Credit_getSpecialDevice() -> *mut c_void, |api| api.handles.get("CreditSpecialDevice", [0; 3]));
 export!(Credit_getPlayer(player_index: i32) -> *mut c_void, |api| {
-    let result = api.client.credit().try_player(player_index as u32).map(|_| player_index as u32);
-    let player = api.or_raise(result, u32::MAX);
+    let player = api.attempt_or(u32::MAX, |client| {
+        client.credit().player(player_index as u32);
+        player_index as u32
+    });
     api.handles.get("CreditUnit", [player, 0, 0])
 });
 
 export!(Credit_setCoinInHook_register() -> (), |api| {
     let events = Rc::clone(&api.payment.coins);
     api.client.credit().set_coin_in_hook(Box::new(move |sound, players| {
-        let mut event = CoinEvent { sound: sound.map_or(0, |sound| sound as i32), count: players.len().min(8) as i32, players: [0; 8] };
+        let mut event = CoinEvent {
+            sound: sound.map_or(0, |sound| sound as i32),
+            count: players.len().min(8) as i32,
+            players: [0; 8],
+        };
         for (slot, player) in event.players.iter_mut().zip(players.iter().take(8)) {
             *slot = *player as i32;
         }
@@ -126,13 +121,11 @@ pub unsafe extern "C" fn Credit_setCoinInHook_check(
     })
 }
 
-export!(CreditUnit_getCredit(unit: *const c_void) -> u32, |api| credit_unit(api, unit, u32::MAX, |unit| unit
-    .try_credit()));
-export!(CreditUnit_getRemain(unit: *const c_void) -> u32, |api| credit_unit(api, unit, u32::MAX, |unit| unit
-    .try_remain()));
-export!(CreditUnit_getAddableCoin(unit: *const c_void) -> u32, |api| credit_unit(api, unit, u32::MAX, |unit| unit
-    .try_addable_coin()));
-export!(CreditUnit_isZero(unit: *const c_void) -> bool, |api| credit_unit(api, unit, false, |unit| unit.try_is_zero()));
+export!(CreditUnit_getCredit(unit: *const c_void) -> u32, |api| credit_unit(api, unit, |unit| unit.credit()));
+export!(CreditUnit_getRemain(unit: *const c_void) -> u32, |api| credit_unit(api, unit, |unit| unit.remain()));
+export!(CreditUnit_getAddableCoin(unit: *const c_void) -> u32, |api| credit_unit(api, unit, |unit| unit
+    .addable_coin()));
+export!(CreditUnit_isZero(unit: *const c_void) -> bool, |api| credit_unit(api, unit, |unit| unit.is_zero()));
 // These properties deliberately do not validate the player selector.
 export!(CreditUnit_getCoinToCredit(_unit: *const c_void) -> u32, |api| api
     .client
@@ -142,13 +135,11 @@ export!(CreditUnit_getCoinToCredit(_unit: *const c_void) -> u32, |api| api
     .max(1));
 export!(CreditUnit_isFreePlay(_unit: *const c_void) -> bool, |api| api.client.credit().config().is_free_play());
 export!(CreditUnit_getGameCost(_unit: *const c_void, game_cost_index: i32) -> u32, |api| {
-    let result = api.client.credit().config().try_game_cost(game_cost_index as u32);
-    api.or_raise(result, 0)
+    api.client.credit().config().game_cost(game_cost_index as u32)
 });
 export!(CreditUnit_isGameCostEnough(unit: *const c_void, game_cost_index: i32, count: i32) -> bool, |api| {
     let player = index(api, unit, "CreditUnit");
-    let credit = api.client.credit().try_player(player).and_then(|unit| unit.try_credit());
-    let credit = match credit {
+    let credit = match api.attempt(|client| client.credit().player(player).credit()) {
         Ok(value) => value,
         Err(error) => {
             api.raise(error);
@@ -156,8 +147,7 @@ export!(CreditUnit_isGameCostEnough(unit: *const c_void, game_cost_index: i32, c
         }
     };
     // Returning from the invalid-cost exception continues with cost zero in the original.
-    let cost = api.client.credit().config().try_game_cost(game_cost_index as u32);
-    let cost = api.or_raise(cost, 0);
+    let cost = api.client.credit().config().game_cost(game_cost_index as u32);
     if !(1..=99).contains(&count) {
         api.raise(Error::logic("the count is out of range"));
         return false;
@@ -165,10 +155,11 @@ export!(CreditUnit_isGameCostEnough(unit: *const c_void, game_cost_index: i32, c
     api.client.credit().config().is_free_play() || credit >= (count as u32).wrapping_mul(cost)
 });
 export!(CreditUnit_payGameCost(unit: *const c_void, game_cost_index: i32, count: i32) -> bool, |api| {
-    credit_unit(api, unit, false, |unit| unit.try_pay_game_cost(game_cost_index as u32, count as u32))
+    credit_unit(api, unit, |unit| unit.pay_game_cost(game_cost_index as u32, count as u32))
 });
 export!(CreditUnit_toString(unit: *const c_void) -> *const u16, |api| {
-    credit_unit(api, unit, std::ptr::null(), |unit| unit.try_with_formatted_text(|text| text.as_ptr()))
+    let player = index(api, unit, "CreditUnit");
+    api.attempt_or(std::ptr::null(), |client| client.credit().player(player).with_formatted_text(|text| text.as_ptr()))
 });
 
 export!(CreditConfig_coinChuteCommon_get(_config: *const c_void) -> bool, |api| api
@@ -190,16 +181,13 @@ export!(CreditConfig_coinToCredit_get(_config: *const c_void) -> u32, |api| api
     .coin_to_credit());
 export!(CreditConfig_coinAmount_get(_config: *const c_void) -> u32, |api| api.client.credit().config().coin_amount());
 export!(CreditConfig_coinMultipliers_get(_config: *const c_void, coin_chute_index: i32) -> u32, |api| {
-    let result = api.client.credit().config().try_coin_multiplier(coin_chute_index as u32);
-    api.or_raise(result, 0)
+    api.client.credit().config().coin_multiplier(coin_chute_index as u32)
 });
 export!(CreditConfig_gameCosts_get(_config: *const c_void, game_cost_index: i32) -> u32, |api| {
-    let result = api.client.credit().config().try_game_cost(game_cost_index as u32);
-    api.or_raise(result, 0)
+    api.client.credit().config().game_cost(game_cost_index as u32)
 });
 export!(CreditBookkeeping_coins_get(_bookkeeping: *const c_void, coin_chute_index: i32) -> u32, |api| {
-    let result = api.client.credit().bookkeeping().try_coin(coin_chute_index as u32);
-    api.or_raise(result, 0)
+    api.client.credit().bookkeeping().coin(coin_chute_index as u32)
 });
 export!(CreditBookkeeping_totalCoin_get(_bookkeeping: *const c_void) -> u32, |api| api
     .client
@@ -242,8 +230,7 @@ export!(CreditSpecialDevice_isLockoutOn(_device: *const c_void) -> bool, |api| a
     .special_device()
     .is_lockout_on());
 export!(CreditSpecialDevice_lockout(_device: *const c_void, on: u8) -> bool, |api| {
-    let result = api.client.credit().special_device().try_lockout(abi::flag(on));
-    api.or_raise(result, false)
+    api.client.credit().special_device().lockout(abi::flag(on))
 });
 
 export!(EMoney_isAvailable() -> bool, |api| api.client.emoney().is_available());
@@ -258,24 +245,29 @@ export!(EMoney_getAvailableBrandCount(for_balance: u8) -> i32, |api| api
     .available_brand_count(abi::flag(for_balance))
     as i32);
 export!(EMoney_isBrandAvailable(brand_id: i32, for_balance: u8) -> bool, |api| {
-    let result = api.client.emoney().try_is_brand_available(brand_id as u32, abi::flag(for_balance));
-    api.or_raise(result, false)
+    api.client.emoney().is_brand_available(brand_id as u32, abi::flag(for_balance))
 });
 export!(EMoney_getAvailableBrand(index: i32, for_balance: u8) -> *mut c_void, |api| {
-    let result = api.client.emoney().try_available_brand(index as u32, abi::flag(for_balance)).map(|_| ());
-    let valid = api.or_raise(result.map(|()| true), false);
+    let valid = api.attempt_or(false, |client| {
+        client.emoney().available_brand(index as u32, abi::flag(for_balance));
+        true
+    });
     api.handles
         .get("EMoneyBrand", if valid { [if abi::flag(for_balance) { 2 } else { 1 }, index as u32, 0] } else { [0; 3] })
 });
 export!(EMoney_getBrand(brand_id: i32) -> *mut c_void, |api| {
-    let result = api.client.emoney().try_brand(brand_id as u32).map(|_| ());
-    let valid = api.or_raise(result.map(|()| true), false);
+    let valid = api.attempt_or(false, |client| {
+        client.emoney().brand(brand_id as u32);
+        true
+    });
     api.handles.get("EMoneyBrand", if valid { [5, brand_id as u32, 0] } else { [0; 3] })
 });
 export!(EMoney_getDealResultCount() -> i32, |api| api.client.emoney().deal_result_count() as i32);
 export!(EMoney_getDealResult(index: i32) -> *mut c_void, |api| {
-    let result = api.client.emoney().try_deal_result(index as u32).map(|_| index as u32);
-    let index = api.or_raise(result, 20);
+    let index = api.attempt_or(20, |client| {
+        client.emoney().deal_result(index as u32);
+        index as u32
+    });
     api.handles.get("EMoneyResult", [index, 0, 0])
 });
 export!(EMoney_isReporting() -> bool, |api| api.client.emoney().is_reporting());
@@ -284,8 +276,7 @@ export!(EMoney_getReportCount() -> i32, |api| api.client.emoney().report_count()
 #[unsafe(no_mangle)]
 pub extern "C" fn EMoney_getReport(index: i32) -> *mut c_void {
     state::with(|api| {
-        let result = api.client.emoney().try_report(index as u32);
-        api.or_raise(result.map(|_| ()), ());
+        api.client.emoney().report(index as u32);
         api.handles.get("EMoneyReport", [0; 3])
     })
 }
@@ -320,75 +311,54 @@ pub unsafe extern "C" fn EMoney_setSoundHook_check(id: *mut *const u16, file_pat
     })
 }
 
-fn emoney_result<T>(
-    client: &mut Client,
-    index: u32,
-    read: impl FnOnce(&EMoneyResult<'_>) -> Result<T, Error>,
-) -> Result<T, Error> {
+fn emoney_result<T>(client: &mut Client, index: u32, read: impl FnOnce(&EMoneyResult<'_>) -> T) -> T {
     let mut emoney = client.emoney();
     if index == u32::MAX {
         let operation = emoney.operation();
         read(&operation.result())
     } else {
-        read(&emoney.try_deal_result(index)?)
+        read(&emoney.deal_result(index))
     }
 }
 
-fn result_field<T>(
-    api: &mut Api,
-    handle: *const c_void,
-    fallback: T,
-    read: impl FnOnce(&EMoneyResult<'_>) -> Result<T, Error>,
-) -> T {
+fn result_field<T>(api: &mut Api, handle: *const c_void, read: impl FnOnce(&EMoneyResult<'_>) -> T) -> T {
     let index = index(api, handle, "EMoneyResult");
-    let result = emoney_result(&mut api.client, index, read);
-    api.or_raise(result, fallback)
+    api.chain(|client| emoney_result(client, index, read))
 }
 
-fn brand_field<T>(
-    api: &mut Api,
-    handle: *const c_void,
-    fallback: T,
-    read: impl FnOnce(&EMoneyBrand<'_>) -> Result<T, Error>,
-) -> T {
+fn brand_field<T>(api: &mut Api, handle: *const c_void, fallback: T, read: impl FnOnce(&EMoneyBrand<'_>) -> T) -> T {
     let [kind, index, _] = api.handles.decode(handle, "EMoneyBrand").unwrap_or([0; 3]);
-    if kind == 0 {
-        return fallback;
+    match kind {
+        0 => fallback,
+        1 | 2 => api.chain(|client| read(&client.emoney().available_brand(index, kind == 2))),
+        3 | 4 => api.chain(|client| {
+            emoney_result(client, if kind == 3 { u32::MAX } else { index }, |result| read(&result.brand()))
+        }),
+        5 => api.chain(|client| read(&client.emoney().brand(index))),
+        _ => {
+            api.raise(Error::logic("the brand reference is invalid"));
+            fallback
+        }
     }
-    let result = match kind {
-        1 | 2 => {
-            let emoney = api.client.emoney();
-            emoney.try_available_brand(index, kind == 2).and_then(|brand| read(&brand))
-        }
-        3 | 4 => {
-            emoney_result(&mut api.client, if kind == 3 { u32::MAX } else { index }, |result| read(&result.brand()))
-        }
-        5 => {
-            let emoney = api.client.emoney();
-            emoney.try_brand(index).and_then(|brand| read(&brand))
-        }
-        _ => Err(Error::logic("the brand reference is invalid")),
-    };
-    api.or_raise(result, fallback)
 }
 
 export!(EMoneyBrand_getId(brand: *const c_void) -> i32, |api| brand_field(api, brand, -1, |brand| brand
-    .try_id()
-    .map(|id| id as i32)));
+    .id()
+    .map_or(-1, |id| id as i32)));
 export!(EMoneyBrand_getName(brand: *const c_void) -> *const u16, |api| brand_field(
     api,
     brand,
     u16cstr!("").as_ptr(),
-    |brand| brand.try_name().map(|text| text.as_ptr())
+    |brand| brand.name().as_ptr()
 ));
 export!(EMoneyBrand_getIconFilePath(brand: *const c_void) -> *const u16, |api| brand_field(
     api,
     brand,
     u16cstr!("").as_ptr(),
-    |brand| brand.try_icon_file_path().map(|text| text.as_ptr())
+    |brand| brand.icon_file_path().as_ptr()
 ));
 export!(EMoneyBrand_hasBalance(brand: *const c_void) -> bool, |api| brand_field(api, brand, false, |brand| brand
-    .try_has_balance()));
+    .has_balance()));
 
 export!(EMoneyOperation_isDealAvailable(_operation: *const c_void) -> bool, |api| api
     .client
@@ -424,36 +394,25 @@ export!(EMoneyOperation_hasResult(_operation: *const c_void) -> bool, |api| api
 export!(EMoneyOperation_getResult(_operation: *const c_void) -> *mut c_void, |api| api
     .handles
     .get("EMoneyResult", [u32::MAX, 0, 0]));
-export!(EMoneyOperation_cancel(_operation: *const c_void) -> bool, |api| {
-    let result = api.client.emoney().operation().try_cancel();
-    api.or_raise(result, false)
-});
+export!(EMoneyOperation_cancel(_operation: *const c_void) -> bool, |api| { api.client.emoney().operation().cancel() });
 export!(EMoneyOperation_checkDisplay(_operation: *const c_void) -> bool, |api| {
-    let result = api.client.emoney().operation().try_check_display();
-    api.or_raise(result, false)
+    api.client.emoney().operation().check_display()
 });
 export!(EMoneyOperation_authTerminal(_operation: *const c_void) -> bool, |api| {
-    let result = api.client.emoney().operation().try_auth_terminal();
-    api.or_raise(result, false)
+    api.client.emoney().operation().auth_terminal()
 });
 export!(EMoneyOperation_removeTerminal(_operation: *const c_void) -> bool, |api| {
-    let result = api.client.emoney().operation().try_remove_terminal();
-    api.or_raise(result, false)
+    api.client.emoney().operation().remove_terminal()
 });
 export!(EMoneyOperation_requestBalance(_operation: *const c_void, brand_id: i32) -> bool, |api| {
-    let result = api.client.emoney().operation().try_request_balance(brand_id as u32);
-    api.or_raise(result, false)
+    api.client.emoney().operation().request_balance(brand_id as u32)
 });
 export!(EMoneyOperation_canAddCoin(_operation: *const c_void, player_index: i32, coin: u32) -> bool, |api| {
-    let result = api.client.emoney().operation().try_can_add_coin(player_index as u32, coin);
-    api.or_raise(result, false)
+    api.client.emoney().operation().can_add_coin(player_index as u32, coin)
 });
 export!(
     EMoneyOperation_payToCoin(_operation: *const c_void, player_index: i32, brand_id: i32, coin: u32) -> bool,
-    |api| {
-        let result = api.client.emoney().operation().try_pay_to_coin(player_index as u32, brand_id as u32, coin);
-        api.or_raise(result, false)
-    }
+    |api| { api.client.emoney().operation().pay_to_coin(player_index as u32, brand_id as u32, coin) }
 );
 
 /// # Safety
@@ -487,8 +446,7 @@ pub unsafe extern "C" fn EMoneyOperation_payAmount(
                 !pending
             }) as amdaemon_client::EMoneyPayAmountHook
         });
-        let result = api.client.emoney().operation().try_pay_amount(brand_id as u32, item, amount, count, hook);
-        let succeeded = api.or_raise(result, false);
+        let succeeded = api.client.emoney().operation().pay_amount(brand_id as u32, item, amount, count, hook);
         if succeeded {
             api.payment.amount.set((abi::flag(hooking), false));
         }
@@ -498,41 +456,36 @@ pub unsafe extern "C" fn EMoneyOperation_payAmount(
 export!(EMoneyOperation_payAmount_check() -> bool, |api| { let (pending, done) = api.payment.amount.get(); pending && done });
 export!(EMoneyOperation_payAmount_done() -> (), |api| {
     let (pending, done) = api.payment.amount.get();
-    if pending && done { api.payment.amount.set((false, done)); }
+    if pending && done {
+        api.payment.amount.set((false, done));
+    }
 });
 
-export!(EMoneyResult_valid(result: *const c_void) -> bool, |api| result_field(api, result, false, |result| result
-    .try_valid()));
-export!(EMoneyResult_getStatus(result: *const c_void) -> i32, |api| result_field(api, result, 0, |result| result
-    .try_status()
-    .map(|value| value as i32)));
-export!(EMoneyResult_getTime(result: *const c_void) -> u64, |api| result_field(api, result, 0, |result| result
-    .try_time()
-    .map(|time| time.micros())));
+export!(EMoneyResult_valid(result: *const c_void) -> bool, |api| result_field(api, result, |result| result.valid()));
+export!(EMoneyResult_getStatus(result: *const c_void) -> i32, |api| result_field(
+    api,
+    result,
+    |result| result.status() as i32
+));
+export!(EMoneyResult_getTime(result: *const c_void) -> u64, |api| result_field(api, result, |result| result
+    .time()
+    .micros()));
 export!(EMoneyResult_getBrand(result: *const c_void) -> *mut c_void, |api| {
     let index = index(api, result, "EMoneyResult");
     api.handles.get("EMoneyBrand", [if index == u32::MAX { 3 } else { 4 }, index, 0])
 });
-export!(EMoneyResult_getDealNumber(result: *const c_void) -> *const u16, |api| result_field(
-    api,
-    result,
-    u16cstr!("").as_ptr(),
-    |result| result.try_deal_number().map(|text| text.as_ptr())
-));
-export!(EMoneyResult_getCardNumber(result: *const c_void) -> *const u16, |api| result_field(
-    api,
-    result,
-    u16cstr!("").as_ptr(),
-    |result| result.try_card_number().map(|text| text.as_ptr())
-));
-export!(EMoneyResult_getAmount(result: *const c_void) -> i32, |api| result_field(api, result, 0, |result| result
-    .try_amount()));
-export!(EMoneyResult_getBalanceBefore(result: *const c_void) -> i32, |api| result_field(api, result, 0, |result| {
-    result.try_balance_before()
+export!(EMoneyResult_getDealNumber(result: *const c_void) -> *const u16, |api| result_field(api, result, |result| {
+    result.deal_number().as_ptr()
 }));
-export!(EMoneyResult_getBalanceAfter(result: *const c_void) -> i32, |api| result_field(api, result, 0, |result| {
-    result.try_balance_after()
+export!(EMoneyResult_getCardNumber(result: *const c_void) -> *const u16, |api| result_field(api, result, |result| {
+    result.card_number().as_ptr()
 }));
+export!(EMoneyResult_getAmount(result: *const c_void) -> i32, |api| result_field(api, result, |result| result
+    .amount()));
+export!(EMoneyResult_getBalanceBefore(result: *const c_void) -> i32, |api| result_field(api, result, |result| result
+    .balance_before()));
+export!(EMoneyResult_getBalanceAfter(result: *const c_void) -> i32, |api| result_field(api, result, |result| result
+    .balance_after()));
 
 // The original exposes these inert values even though obtaining a report always raises deprecated.
 export!(EMoneyReport_getTime(_report: *const c_void) -> u64, |_api| amdaemon_client::EMoneyReport.time().micros());

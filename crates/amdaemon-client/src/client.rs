@@ -165,11 +165,11 @@ impl Client {
 
     /// Ends the daemon and selects what runs next (`Core::kill`). Waits until the daemon is ready (or lost) and
     /// then for the request; nothing happens once the client [`is_exited`](Self::is_exited).
-    pub fn kill(&mut self, next: NextProcess) -> () {
+    pub fn kill(&mut self, next: NextProcess) {
         crate::error::or(self.try_kill(next), ())
     }
 
-    pub fn try_kill(&mut self, next: NextProcess) -> Result<(), Error> {
+    fn try_kill(&mut self, next: NextProcess) -> Result<(), Error> {
         if self.is_exited() {
             return Ok(());
         }
@@ -201,7 +201,7 @@ impl Client {
         crate::error::or(self.try_change_language(language), false)
     }
 
-    pub fn try_change_language(&mut self, language: Option<&U16Str>) -> Result<bool, Error> {
+    fn try_change_language(&mut self, language: Option<&U16Str>) -> Result<bool, Error> {
         let mut info = ProcessInfo::default();
         if let Some(language) = language.map(until_nul) {
             if language.is_empty() {
@@ -221,11 +221,11 @@ impl Client {
     }
 
     /// Reboots the cabinet (`Core::reboot`); waits for the daemon's answer.
-    pub fn reboot(&mut self) -> () {
+    pub fn reboot(&mut self) {
         crate::error::or(self.try_reboot(), ())
     }
 
-    pub fn try_reboot(&mut self) -> Result<(), Error> {
+    fn try_reboot(&mut self) -> Result<(), Error> {
         let state = self.controllers.process.enqueue(ProcessTask::Reboot, ProcessInfo::default());
         self.execute_blocking(ControllerId::Process, state, |c| c.process.executor_mut()).map(drop)
     }
@@ -370,7 +370,7 @@ impl Backup<'_> {
         crate::error::or(self.try_setup_records(records, buffers, game_id), RequestState::empty())
     }
 
-    pub fn try_setup_records(
+    fn try_setup_records(
         &mut self,
         records: &[BackupRecord],
         buffers: Box<dyn RecordBuffers>,
@@ -384,7 +384,7 @@ impl Backup<'_> {
         crate::error::or(self.try_save_record(index), RequestState::empty())
     }
 
-    pub fn try_save_record(&mut self, index: usize) -> Result<RequestState, Error> {
+    fn try_save_record(&mut self, index: usize) -> Result<RequestState, Error> {
         self.client.controllers.backup.save_records(&[index])
     }
 
@@ -393,7 +393,7 @@ impl Backup<'_> {
         crate::error::or(self.try_save_records(indices), RequestState::empty())
     }
 
-    pub fn try_save_records(&mut self, indices: &[usize]) -> Result<RequestState, Error> {
+    fn try_save_records(&mut self, indices: &[usize]) -> Result<RequestState, Error> {
         self.client.controllers.backup.save_records(indices)
     }
 
@@ -402,7 +402,7 @@ impl Backup<'_> {
         crate::error::or(self.try_save_all_records(), RequestState::empty())
     }
 
-    pub fn try_save_all_records(&mut self) -> Result<RequestState, Error> {
+    fn try_save_all_records(&mut self) -> Result<RequestState, Error> {
         self.client.controllers.backup.save_all_records()
     }
 
@@ -411,7 +411,7 @@ impl Backup<'_> {
         crate::error::or(self.try_execute_save(), false)
     }
 
-    pub fn try_execute_save(&mut self) -> Result<bool, Error> {
+    fn try_execute_save(&mut self) -> Result<bool, Error> {
         let state = self.client.controllers.backup.current_write();
         if !state.is_valid() {
             return Ok(false);
@@ -453,7 +453,7 @@ impl Backup<'_> {
         crate::error::or(self.try_record_status(index), amdaemon_proto::schema::backup::BackupRecordStatus::InvalidCall)
     }
 
-    pub fn try_record_status(&self, index: usize) -> Result<amdaemon_proto::schema::backup::BackupRecordStatus, Error> {
+    fn try_record_status(&self, index: usize) -> Result<amdaemon_proto::schema::backup::BackupRecordStatus, Error> {
         self.client.controllers.backup.record_status(index)
     }
 }

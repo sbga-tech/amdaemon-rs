@@ -54,7 +54,7 @@ impl System<'_> {
         crate::error::or(self.try_resolution(monitor), Resolution::default())
     }
 
-    pub fn try_resolution(&self, monitor: u32) -> Result<Resolution, Error> {
+    fn try_resolution(&self, monitor: u32) -> Result<Resolution, Error> {
         self.info()
             .resolutions()
             .get(monitor as usize)
@@ -66,7 +66,7 @@ impl System<'_> {
         crate::error::or(self.try_is_monitor_connected(monitor), false)
     }
 
-    pub fn try_is_monitor_connected(&self, monitor: u32) -> Result<bool, Error> {
+    fn try_is_monitor_connected(&self, monitor: u32) -> Result<bool, Error> {
         self.info().output_status().get(monitor as usize).ok_or_else(|| Error::logic("monitor index is out of range"))
     }
     /// Application root; direct-read inference from DLL `System_getAppRootPath`.
@@ -155,7 +155,7 @@ impl AppImage<'_> {
         )
     }
 
-    pub fn try_option_info(&self, index: u32) -> Result<OptionImageInfo<'_>, Error> {
+    fn try_option_info(&self, index: u32) -> Result<OptionImageInfo<'_>, Error> {
         let data = received!(self.client.server(), app_image);
         if index >= data.option_count() {
             return Err(Error::logic("option image index is out of range"));

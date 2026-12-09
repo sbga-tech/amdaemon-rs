@@ -295,10 +295,6 @@ impl UsbIO<'_> {
         UsbIONode { client: self.client, index }
     }
 
-    pub fn try_node(&mut self, index: usize) -> Result<UsbIONode<'_>, Error> {
-        node(self.client, index)?;
-        Ok(UsbIONode { client: self.client, index })
-    }
     /// Called when the detect counter changes in the pre-exchange stage.
     pub fn set_detect_hook(&mut self, hook: Option<Box<dyn FnMut(u32)>>) {
         self.client.controllers.usb_io.detect_hook = hook;
@@ -310,7 +306,7 @@ impl UsbIONode<'_> {
         crate::error::or(self.try_board_number(), widestring::u16cstr!(""))
     }
 
-    pub fn try_board_number(&self) -> Result<&U16CStr, Error> {
+    fn try_board_number(&self) -> Result<&U16CStr, Error> {
         Ok(node(self.client, self.index)?.name())
     }
     /// The original returning-hook fallback is an empty UTF-16 string.
@@ -318,7 +314,7 @@ impl UsbIONode<'_> {
         crate::error::or(self.try_custom_chip_number(), widestring::u16cstr!(""))
     }
 
-    pub fn try_custom_chip_number(&self) -> Result<&U16CStr, Error> {
+    fn try_custom_chip_number(&self) -> Result<&U16CStr, Error> {
         Ok(node(self.client, self.index)?.code())
     }
     /// The original returning-hook fallback is zero.
@@ -326,7 +322,7 @@ impl UsbIONode<'_> {
         crate::error::or(self.try_firm_revision(), 0)
     }
 
-    pub fn try_firm_revision(&self) -> Result<u8, Error> {
+    fn try_firm_revision(&self) -> Result<u8, Error> {
         Ok(node(self.client, self.index)?.revision())
     }
     /// Borrows this node's switch inputs from ServerIO.
@@ -362,7 +358,7 @@ impl UsbIONode<'_> {
         crate::error::or(self.try_coin_slot_count(), 0)
     }
 
-    pub fn try_coin_slot_count(&self) -> Result<u32, Error> {
+    fn try_coin_slot_count(&self) -> Result<u32, Error> {
         Ok(node(self.client, self.index)?.unique_input().reported_count())
     }
     /// The original returning-hook fallback is zero.
@@ -370,7 +366,7 @@ impl UsbIONode<'_> {
         crate::error::or(self.try_coin_value(slot), 0)
     }
 
-    pub fn try_coin_value(&self, slot: usize) -> Result<u16, Error> {
+    fn try_coin_value(&self, slot: usize) -> Result<u16, Error> {
         let input = node(self.client, self.index)?.unique_input();
         if slot >= input.reported_count() as usize {
             return Err(Error::logic("coin slot index is out of range"));
@@ -387,7 +383,7 @@ impl UsbIONode<'_> {
         crate::error::or(self.try_coin_condition(slot), UsbIOCoinCondition { flag0: false, flag1: false, reserved: 0 })
     }
 
-    pub fn try_coin_condition(&self, slot: usize) -> Result<UsbIOCoinCondition, Error> {
+    fn try_coin_condition(&self, slot: usize) -> Result<UsbIOCoinCondition, Error> {
         let input = node(self.client, self.index)?.unique_input();
         if slot >= input.reported_count() as usize {
             return Err(Error::logic("coin slot index is out of range"));
@@ -433,7 +429,7 @@ impl UsbIOSwitchInput<'_> {
         crate::error::or(self.try_is_test_on(), false)
     }
 
-    pub fn try_is_test_on(&self) -> Result<bool, Error> {
+    fn try_is_test_on(&self) -> Result<bool, Error> {
         Ok(self.system(true)?.on())
     }
     /// The original returning-hook fallback is false.
@@ -441,7 +437,7 @@ impl UsbIOSwitchInput<'_> {
         crate::error::or(self.try_is_tilt_on(), false)
     }
 
-    pub fn try_is_tilt_on(&self) -> Result<bool, Error> {
+    fn try_is_tilt_on(&self) -> Result<bool, Error> {
         Ok(self.system(false)?.on())
     }
     /// Absolute edge counter; the original returning-hook fallback is zero.
@@ -449,7 +445,7 @@ impl UsbIOSwitchInput<'_> {
         crate::error::or(self.try_test_flip_count(on), 0)
     }
 
-    pub fn try_test_flip_count(&self, on: bool) -> Result<u8, Error> {
+    fn try_test_flip_count(&self, on: bool) -> Result<u8, Error> {
         let unit = self.system(true)?;
         Ok(if on { unit.count_to_on() } else { unit.count_to_off() })
     }
@@ -458,7 +454,7 @@ impl UsbIOSwitchInput<'_> {
         crate::error::or(self.try_tilt_flip_count(on), 0)
     }
 
-    pub fn try_tilt_flip_count(&self, on: bool) -> Result<u8, Error> {
+    fn try_tilt_flip_count(&self, on: bool) -> Result<u8, Error> {
         let unit = self.system(false)?;
         Ok(if on { unit.count_to_on() } else { unit.count_to_off() })
     }
@@ -467,7 +463,7 @@ impl UsbIOSwitchInput<'_> {
         crate::error::or(self.try_player_count(), 0)
     }
 
-    pub fn try_player_count(&self) -> Result<u32, Error> {
+    fn try_player_count(&self) -> Result<u32, Error> {
         Ok(node(self.client, self.index)?.switch_input().player_count())
     }
     /// The original returning-hook fallback is zero.
@@ -475,7 +471,7 @@ impl UsbIOSwitchInput<'_> {
         crate::error::or(self.try_player_bits(player), 0)
     }
 
-    pub fn try_player_bits(&self, player: usize) -> Result<u64, Error> {
+    fn try_player_bits(&self, player: usize) -> Result<u64, Error> {
         let input = node(self.client, self.index)?.switch_input();
         if player >= input.player_count() as usize {
             return Err(Error::logic("player index is out of range"));
@@ -488,7 +484,7 @@ impl UsbIOSwitchInput<'_> {
         crate::error::or(self.try_is_player_on(player, bit), false)
     }
 
-    pub fn try_is_player_on(&self, player: usize, bit: usize) -> Result<bool, Error> {
+    fn try_is_player_on(&self, player: usize, bit: usize) -> Result<bool, Error> {
         Ok(self.player(player, bit)?.on())
     }
     /// Absolute edge counter; the original returning-hook fallback is zero.
@@ -496,7 +492,7 @@ impl UsbIOSwitchInput<'_> {
         crate::error::or(self.try_player_flip_count(player, bit, on), 0)
     }
 
-    pub fn try_player_flip_count(&self, player: usize, bit: usize, on: bool) -> Result<u8, Error> {
+    fn try_player_flip_count(&self, player: usize, bit: usize, on: bool) -> Result<u8, Error> {
         let unit = self.player(player, bit)?;
         Ok(if on { unit.count_to_on() } else { unit.count_to_off() })
     }
@@ -507,7 +503,7 @@ impl UsbIOAnalogInput<'_> {
         crate::error::or(self.try_channel_count(), 0)
     }
 
-    pub fn try_channel_count(&self) -> Result<u32, Error> {
+    fn try_channel_count(&self) -> Result<u32, Error> {
         Ok(node(self.client, self.index)?.analog_input().channel_count())
     }
     /// The original returning-hook fallback is zero.
@@ -515,7 +511,7 @@ impl UsbIOAnalogInput<'_> {
         crate::error::or(self.try_valid_bit_count(), 0)
     }
 
-    pub fn try_valid_bit_count(&self) -> Result<u16, Error> {
+    fn try_valid_bit_count(&self) -> Result<u16, Error> {
         Ok(node(self.client, self.index)?.analog_input().valid_bit_count())
     }
     /// Raw u16, not scaled. The original returning-hook fallback is zero.
@@ -523,7 +519,7 @@ impl UsbIOAnalogInput<'_> {
         crate::error::or(self.try_value(channel), 0)
     }
 
-    pub fn try_value(&self, channel: usize) -> Result<u16, Error> {
+    fn try_value(&self, channel: usize) -> Result<u16, Error> {
         let input = node(self.client, self.index)?.analog_input();
         if channel >= input.channel_count() as usize {
             return Err(Error::logic("channel index is out of range"));
@@ -537,7 +533,7 @@ impl UsbIORotaryInput<'_> {
         crate::error::or(self.try_channel_count(), 0)
     }
 
-    pub fn try_channel_count(&self) -> Result<u32, Error> {
+    fn try_channel_count(&self) -> Result<u32, Error> {
         Ok(node(self.client, self.index)?.rotary_input().channel_count())
     }
     /// Raw u16 position. The original returning-hook fallback is zero.
@@ -545,7 +541,7 @@ impl UsbIORotaryInput<'_> {
         crate::error::or(self.try_value(channel), 0)
     }
 
-    pub fn try_value(&self, channel: usize) -> Result<u16, Error> {
+    fn try_value(&self, channel: usize) -> Result<u16, Error> {
         let input = node(self.client, self.index)?.rotary_input();
         if channel >= input.channel_count() as usize {
             return Err(Error::logic("channel index is out of range"));
@@ -561,7 +557,7 @@ impl UsbIOUniqueInput<'_> {
         crate::error::or(self.try_is_supported(command), false)
     }
 
-    pub fn try_is_supported(&self, command: u8) -> Result<bool, Error> {
+    fn try_is_supported(&self, command: u8) -> Result<bool, Error> {
         let input = node(self.client, self.index)?.unique_input();
         Ok(command != 0 && input.commands().contains(&command))
     }
@@ -571,7 +567,7 @@ impl UsbIOUniqueInput<'_> {
         crate::error::or(self.try_get(command), None)
     }
 
-    pub fn try_get(&self, command: u8) -> Result<Option<&[u8]>, Error> {
+    fn try_get(&self, command: u8) -> Result<Option<&[u8]>, Error> {
         if !self.try_is_supported(command)? {
             return Err(Error::logic("unique input command is not supported"));
         }
@@ -595,7 +591,7 @@ impl UsbIOUniqueInput<'_> {
         crate::error::or(self.try_raw(), &[0; 29])
     }
 
-    pub fn try_raw(&self) -> Result<&[u8; 29], Error> {
+    fn try_raw(&self) -> Result<&[u8; 29], Error> {
         Ok(node(self.client, self.index)?.unique_input().data())
     }
 }
@@ -608,7 +604,7 @@ impl UsbIOGeneralOutput<'_> {
         crate::error::or(self.try_set_bits(bits, force), RequestState::empty())
     }
 
-    pub fn try_set_bits(&mut self, bits: u64, force: bool) -> Result<RequestState, Error> {
+    fn try_set_bits(&mut self, bits: u64, force: bool) -> Result<RequestState, Error> {
         self.client.controllers.usb_io.set_bits(self.index, bits, force)
     }
     /// The original validation fallback is an empty RequestState.
@@ -616,7 +612,7 @@ impl UsbIOGeneralOutput<'_> {
         crate::error::or(self.try_set_bit(bit, on, force), RequestState::empty())
     }
 
-    pub fn try_set_bit(&mut self, bit: usize, on: bool, force: bool) -> Result<RequestState, Error> {
+    fn try_set_bit(&mut self, bit: usize, on: bool, force: bool) -> Result<RequestState, Error> {
         if bit >= 64 {
             return Err(Error::logic("bit index is out of range"));
         }
@@ -628,7 +624,7 @@ impl UsbIOGeneralOutput<'_> {
         crate::error::or(self.try_reset_bits(force), RequestState::empty())
     }
 
-    pub fn try_reset_bits(&mut self, force: bool) -> Result<RequestState, Error> {
+    fn try_reset_bits(&mut self, force: bool) -> Result<RequestState, Error> {
         self.try_set_bits(0, force)
     }
     /// Local desired mask. The original returning-hook fallback is zero.
@@ -636,7 +632,7 @@ impl UsbIOGeneralOutput<'_> {
         crate::error::or(self.try_current_bits(), 0)
     }
 
-    pub fn try_current_bits(&self) -> Result<u64, Error> {
+    fn try_current_bits(&self) -> Result<u64, Error> {
         self.client.controllers.usb_io.current_bits(self.index)
     }
 }
@@ -646,7 +642,7 @@ impl UsbIOPwmOutput<'_> {
         crate::error::or(self.try_slot_count(), 0)
     }
 
-    pub fn try_slot_count(&self) -> Result<u32, Error> {
+    fn try_slot_count(&self) -> Result<u32, Error> {
         Ok(node(self.client, self.index)?.output_info().pwm_slot_count())
     }
     /// Stages a prefix, preserving other duties. Safe slices cannot be null even when empty. The original
@@ -655,7 +651,7 @@ impl UsbIOPwmOutput<'_> {
         crate::error::or(self.try_set_duties(duties, force), RequestState::empty())
     }
 
-    pub fn try_set_duties(&mut self, duties: &[u8], force: bool) -> Result<RequestState, Error> {
+    fn try_set_duties(&mut self, duties: &[u8], force: bool) -> Result<RequestState, Error> {
         if duties.len() > self.try_slot_count()? as usize {
             return Err(Error::logic("PWM slot count is out of range"));
         }
@@ -666,7 +662,7 @@ impl UsbIOPwmOutput<'_> {
         crate::error::or(self.try_set_duty(slot, duty, force), RequestState::empty())
     }
 
-    pub fn try_set_duty(&mut self, slot: usize, duty: u8, force: bool) -> Result<RequestState, Error> {
+    fn try_set_duty(&mut self, slot: usize, duty: u8, force: bool) -> Result<RequestState, Error> {
         if slot >= self.try_slot_count()? as usize {
             return Err(Error::logic("PWM slot index is out of range"));
         }
@@ -677,7 +673,7 @@ impl UsbIOPwmOutput<'_> {
         crate::error::or(self.try_reset_duties(force), RequestState::empty())
     }
 
-    pub fn try_reset_duties(&mut self, force: bool) -> Result<RequestState, Error> {
+    fn try_reset_duties(&mut self, force: bool) -> Result<RequestState, Error> {
         let count = self.try_slot_count()? as usize;
         if count > 8 {
             return Err(Error::logic("published PWM slot count exceeds the wire buffer"));
@@ -689,7 +685,7 @@ impl UsbIOPwmOutput<'_> {
         crate::error::or(self.try_current_duties(), &[0; 8])
     }
 
-    pub fn try_current_duties(&self) -> Result<&[u8; 8], Error> {
+    fn try_current_duties(&self) -> Result<&[u8; 8], Error> {
         self.client.controllers.usb_io.current_duties(self.index)
     }
     /// The original returning-hook fallback is zero.
@@ -697,7 +693,7 @@ impl UsbIOPwmOutput<'_> {
         crate::error::or(self.try_current_duty(slot), 0)
     }
 
-    pub fn try_current_duty(&self, slot: usize) -> Result<u8, Error> {
+    fn try_current_duty(&self, slot: usize) -> Result<u8, Error> {
         if slot >= self.try_slot_count()? as usize {
             return Err(Error::logic("PWM slot index is out of range"));
         }
@@ -712,7 +708,7 @@ impl UsbIOUniqueOutput<'_> {
         crate::error::or(self.try_is_supported(command), false)
     }
 
-    pub fn try_is_supported(&self, command: u8) -> Result<bool, Error> {
+    fn try_is_supported(&self, command: u8) -> Result<bool, Error> {
         let output = node(self.client, self.index)?.output_info();
         Ok(command != 0 && output.unique_commands().contains(&command))
     }
@@ -722,7 +718,7 @@ impl UsbIOUniqueOutput<'_> {
         crate::error::or(self.try_set(command, data), RequestState::empty())
     }
 
-    pub fn try_set(&mut self, command: u8, data: &[u8]) -> Result<RequestState, Error> {
+    fn try_set(&mut self, command: u8, data: &[u8]) -> Result<RequestState, Error> {
         let slot = self.command_slot(command)?;
         self.client.controllers.usb_io.set_unique(self.index, slot, data)
     }
@@ -731,7 +727,7 @@ impl UsbIOUniqueOutput<'_> {
         crate::error::or(self.try_current(command), &[0; 62])
     }
 
-    pub fn try_current(&self, command: u8) -> Result<&[u8; 62], Error> {
+    fn try_current(&self, command: u8) -> Result<&[u8; 62], Error> {
         let slot = self.command_slot(command)?;
         Ok(&self.client.controllers.usb_io.node(self.index)?.uniques[slot])
     }

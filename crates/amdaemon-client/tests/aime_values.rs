@@ -8,5 +8,4 @@ fn formatted_access_code_retains_native_non_roundtripping_separator_behavior() {
     let code = AccessCode::parse(source, Some(separator));
     let formatted = code.to_u16string(Some(separator));
     assert!(!AccessCode::can_make(&formatted, Some(separator)));
-    assert!(AccessCode::try_parse(&formatted, Some(separator)).is_err());
 }

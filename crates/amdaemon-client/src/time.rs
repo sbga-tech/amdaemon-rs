@@ -85,7 +85,7 @@ impl DateTime {
         })
     }
 
-    pub fn try_from_parts(parts: DateParts) -> Result<Self, Error> {
+    fn try_from_parts(parts: DateParts) -> Result<Self, Error> {
         let DateParts { year, month, day, hour, minute, second, millisecond, microsecond } = parts;
         let year = u64::from(year);
         if year == 0 || !(1..=12).contains(&month) || day == 0 || day > month_length(year, month) {
@@ -149,7 +149,7 @@ impl DateTime {
         })
     }
 
-    pub fn try_from_unix(clock: &dyn Clock, seconds: i64, utc: bool) -> Result<Self, Error> {
+    fn try_from_unix(clock: &dyn Clock, seconds: i64, utc: bool) -> Result<Self, Error> {
         Self::from_unix_micros(clock, seconds, 0, utc)
     }
 
@@ -171,7 +171,7 @@ impl DateTime {
         crate::error::or(self.try_local_to_utc(clock), self)
     }
 
-    pub fn try_local_to_utc(self, clock: &dyn Clock) -> Result<Self, Error> {
+    fn try_local_to_utc(self, clock: &dyn Clock) -> Result<Self, Error> {
         let p = self.parts();
         let local = WallTime {
             year: u16::try_from(p.year).map_err(|_| Error::logic("the time cannot be converted"))?,
@@ -193,7 +193,7 @@ impl DateTime {
         })
     }
 
-    pub fn try_utc_to_local(self, clock: &dyn Clock) -> Result<Self, Error> {
+    fn try_utc_to_local(self, clock: &dyn Clock) -> Result<Self, Error> {
         let seconds = (self.0 / MICROS_PER_SECOND) as i64 - UNIX_EPOCH_SECONDS;
         Self::from_unix_micros(clock, seconds, self.0 % MICROS_PER_SECOND, false)
     }
@@ -206,7 +206,7 @@ impl DateTime {
         })
     }
 
-    pub fn try_add(self, span: TimeSpan) -> Result<Self, Error> {
+    fn try_add(self, span: TimeSpan) -> Result<Self, Error> {
         self.0
             .checked_add_signed(span.0)
             .map(Self)
@@ -221,7 +221,7 @@ impl DateTime {
         })
     }
 
-    pub fn try_span_since(self, other: Self) -> Result<TimeSpan, Error> {
+    fn try_span_since(self, other: Self) -> Result<TimeSpan, Error> {
         i64::try_from(i128::from(self.0) - i128::from(other.0))
             .map(TimeSpan)
             .map_err(|_| Error::logic("the span is beyond the representable range"))

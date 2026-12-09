@@ -177,10 +177,6 @@ impl Jvs<'_> {
         JvsNode { client: self.client, index }
     }
 
-    pub fn try_node(&mut self, index: usize) -> Result<JvsNode<'_>, Error> {
-        node(self.client, index)?;
-        Ok(JvsNode { client: self.client, index })
-    }
     /// Replaces the detection-counter callback; called in the pre-exchange detection stage.
     pub fn set_detect_hook(&mut self, hook: Option<Box<dyn FnMut(u32)>>) {
         self.client.controllers.jvs.detect_hook = hook;
@@ -229,7 +225,7 @@ impl JvsSwitchInput<'_> {
         crate::error::or(self.try_system_bits(), 0)
     }
 
-    pub fn try_system_bits(&self) -> Result<u16, Error> {
+    fn try_system_bits(&self) -> Result<u16, Error> {
         Ok(node(self.client, self.index)?
             .switch_input()
             .systems()
@@ -242,7 +238,7 @@ impl JvsSwitchInput<'_> {
         crate::error::or(self.try_is_system_on(bit), false)
     }
 
-    pub fn try_is_system_on(&self, bit: usize) -> Result<bool, Error> {
+    fn try_is_system_on(&self, bit: usize) -> Result<bool, Error> {
         Ok(self.system(bit)?.on())
     }
     /// Absolute u8 counter. The original returning-hook fallback is zero.
@@ -250,7 +246,7 @@ impl JvsSwitchInput<'_> {
         crate::error::or(self.try_system_flip_count(bit, on), 0)
     }
 
-    pub fn try_system_flip_count(&self, bit: usize, on: bool) -> Result<u8, Error> {
+    fn try_system_flip_count(&self, bit: usize, on: bool) -> Result<u8, Error> {
         let unit = self.system(bit)?;
         Ok(if on { unit.count_to_on() } else { unit.count_to_off() })
     }
@@ -259,7 +255,7 @@ impl JvsSwitchInput<'_> {
         crate::error::or(self.try_player_count(), 0)
     }
 
-    pub fn try_player_count(&self) -> Result<u32, Error> {
+    fn try_player_count(&self) -> Result<u32, Error> {
         Ok(node(self.client, self.index)?.switch_input().player_count())
     }
     /// The original returning-hook fallback is zero.
@@ -267,7 +263,7 @@ impl JvsSwitchInput<'_> {
         crate::error::or(self.try_player_bits(player), 0)
     }
 
-    pub fn try_player_bits(&self, player: usize) -> Result<u64, Error> {
+    fn try_player_bits(&self, player: usize) -> Result<u64, Error> {
         let switches = node(self.client, self.index)?.switch_input();
         if player >= switches.player_count() as usize {
             return Err(Error::logic("player index is out of range"));
@@ -280,7 +276,7 @@ impl JvsSwitchInput<'_> {
         crate::error::or(self.try_is_player_on(player, bit), false)
     }
 
-    pub fn try_is_player_on(&self, player: usize, bit: usize) -> Result<bool, Error> {
+    fn try_is_player_on(&self, player: usize, bit: usize) -> Result<bool, Error> {
         Ok(self.player(player, bit)?.on())
     }
     /// Absolute u8 counter. The original returning-hook fallback is zero.
@@ -288,7 +284,7 @@ impl JvsSwitchInput<'_> {
         crate::error::or(self.try_player_flip_count(player, bit, on), 0)
     }
 
-    pub fn try_player_flip_count(&self, player: usize, bit: usize, on: bool) -> Result<u8, Error> {
+    fn try_player_flip_count(&self, player: usize, bit: usize, on: bool) -> Result<u8, Error> {
         let unit = self.player(player, bit)?;
         Ok(if on { unit.count_to_on() } else { unit.count_to_off() })
     }
@@ -300,7 +296,7 @@ impl JvsAnalogInput<'_> {
         crate::error::or(self.try_channel_count(), 0)
     }
 
-    pub fn try_channel_count(&self) -> Result<u32, Error> {
+    fn try_channel_count(&self) -> Result<u32, Error> {
         Ok(node(self.client, self.index)?.analog_input().channel_count())
     }
     /// The original returning-hook fallback is zero.
@@ -308,7 +304,7 @@ impl JvsAnalogInput<'_> {
         crate::error::or(self.try_valid_bit_count(), 0)
     }
 
-    pub fn try_valid_bit_count(&self) -> Result<u16, Error> {
+    fn try_valid_bit_count(&self) -> Result<u16, Error> {
         Ok(node(self.client, self.index)?.analog_input().valid_bit_count())
     }
     /// Raw u16, without logical-input scaling. The original returning-hook fallback is zero.
@@ -316,7 +312,7 @@ impl JvsAnalogInput<'_> {
         crate::error::or(self.try_value(channel), 0)
     }
 
-    pub fn try_value(&self, channel: usize) -> Result<u16, Error> {
+    fn try_value(&self, channel: usize) -> Result<u16, Error> {
         let input = node(self.client, self.index)?.analog_input();
         if channel >= input.channel_count() as usize {
             return Err(Error::logic("channel index is out of range"));
@@ -330,7 +326,7 @@ impl JvsRotaryInput<'_> {
         crate::error::or(self.try_channel_count(), 0)
     }
 
-    pub fn try_channel_count(&self) -> Result<u32, Error> {
+    fn try_channel_count(&self) -> Result<u32, Error> {
         Ok(node(self.client, self.index)?.rotary_input().channel_count())
     }
     /// Raw u16 position. The original returning-hook fallback is zero.
@@ -338,7 +334,7 @@ impl JvsRotaryInput<'_> {
         crate::error::or(self.try_value(channel), 0)
     }
 
-    pub fn try_value(&self, channel: usize) -> Result<u16, Error> {
+    fn try_value(&self, channel: usize) -> Result<u16, Error> {
         let input = node(self.client, self.index)?.rotary_input();
         if channel >= input.channel_count() as usize {
             return Err(Error::logic("channel index is out of range"));
@@ -350,20 +346,20 @@ impl JvsGeneralOutput<'_> {
     /// Number of addressable general-output bits.
     pub const BIT_COUNT: usize = 64;
     /// Stages a full mask. The original returning-hook fallback makes no change.
-    pub fn set_bits(&mut self, bits: u64, force: bool) -> () {
+    pub fn set_bits(&mut self, bits: u64, force: bool) {
         crate::error::or(self.try_set_bits(bits, force), ())
     }
 
-    pub fn try_set_bits(&mut self, bits: u64, force: bool) -> Result<(), Error> {
+    fn try_set_bits(&mut self, bits: u64, force: bool) -> Result<(), Error> {
         node(self.client, self.index)?;
         self.client.controllers.jvs.set_bits(self.index, bits, force)
     }
     /// The original returning-hook fallback makes no change.
-    pub fn set_bit(&mut self, bit: usize, on: bool, force: bool) -> () {
+    pub fn set_bit(&mut self, bit: usize, on: bool, force: bool) {
         crate::error::or(self.try_set_bit(bit, on, force), ())
     }
 
-    pub fn try_set_bit(&mut self, bit: usize, on: bool, force: bool) -> Result<(), Error> {
+    fn try_set_bit(&mut self, bit: usize, on: bool, force: bool) -> Result<(), Error> {
         if bit >= Self::BIT_COUNT {
             return Err(Error::logic("bit index is out of range"));
         }
@@ -371,11 +367,11 @@ impl JvsGeneralOutput<'_> {
         self.try_set_bits(if on { bits | (1 << bit) } else { bits & !(1 << bit) }, force)
     }
     /// Stages zero. The original returning-hook fallback makes no change.
-    pub fn reset_bits(&mut self, force: bool) -> () {
+    pub fn reset_bits(&mut self, force: bool) {
         crate::error::or(self.try_reset_bits(force), ())
     }
 
-    pub fn try_reset_bits(&mut self, force: bool) -> Result<(), Error> {
+    fn try_reset_bits(&mut self, force: bool) -> Result<(), Error> {
         self.try_set_bits(0, force)
     }
     /// Desired mask, not readback. The original returning-hook fallback is zero.
@@ -383,7 +379,7 @@ impl JvsGeneralOutput<'_> {
         crate::error::or(self.try_current_bits(), 0)
     }
 
-    pub fn try_current_bits(&self) -> Result<u64, Error> {
+    fn try_current_bits(&self) -> Result<u64, Error> {
         node(self.client, self.index)?;
         Ok(self.client.controllers.jvs.desired[self.index])
     }

@@ -209,7 +209,7 @@ impl ErrorService<'_> {
         crate::error::or(self.try_set(number, sub_number), false)
     }
 
-    pub fn try_set(&mut self, number: u32, sub_number: u32) -> Result<bool, Error> {
+    fn try_set(&mut self, number: u32, sub_number: u32) -> Result<bool, Error> {
         validate_number(number)?;
         if sub_number > 999 {
             return Err(Error::logic("error subnumber is greater than 999"));
@@ -228,7 +228,7 @@ impl ErrorService<'_> {
         crate::error::or(self.try_reset(), false)
     }
 
-    pub fn try_reset(&mut self) -> Result<bool, Error> {
+    fn try_reset(&mut self) -> Result<bool, Error> {
         if !self.can_reset() {
             return Ok(false);
         }
@@ -244,7 +244,7 @@ impl ErrorService<'_> {
         crate::error::or(self.try_clear_log(), false)
     }
 
-    pub fn try_clear_log(&mut self) -> Result<bool, Error> {
+    fn try_clear_log(&mut self) -> Result<bool, Error> {
         self.request(2, Info::default())
     }
     /// Read-only daemon histories.
@@ -285,7 +285,7 @@ impl ErrorLog<'_> {
         crate::error::or(self.try_history_item(index), ErrorInfo::none())
     }
 
-    pub fn try_history_item(&self, index: u32) -> Result<ErrorInfo<'_>, Error> {
+    fn try_history_item(&self, index: u32) -> Result<ErrorInfo<'_>, Error> {
         let history = received!(self.client.server(), error).history();
         if index >= history.count() {
             return Err(Error::logic("error history index is out of range"));
@@ -301,7 +301,7 @@ impl ErrorLog<'_> {
         crate::error::or(self.try_times_item(index), ErrorTimesItem { number: 0, times: 0 })
     }
 
-    pub fn try_times_item(&self, index: u32) -> Result<ErrorTimesItem, Error> {
+    fn try_times_item(&self, index: u32) -> Result<ErrorTimesItem, Error> {
         let times = received!(self.client.server(), error).times();
         if index >= times.count() {
             return Err(Error::logic("error times index is out of range"));
@@ -318,7 +318,7 @@ impl ErrorLog<'_> {
         crate::error::or(self.try_find_times_item(number), ErrorTimesItem { number: 0, times: 0 })
     }
 
-    pub fn try_find_times_item(&self, number: u32) -> Result<ErrorTimesItem, Error> {
+    fn try_find_times_item(&self, number: u32) -> Result<ErrorTimesItem, Error> {
         validate_number(number)?;
         let times = received!(self.client.server(), error).times();
         Ok(times
@@ -333,7 +333,7 @@ impl ErrorLog<'_> {
         crate::error::or(self.try_system_history_item(index), ErrorInfo::none())
     }
 
-    pub fn try_system_history_item(&self, index: u32) -> Result<ErrorInfo<'_>, Error> {
+    fn try_system_history_item(&self, index: u32) -> Result<ErrorInfo<'_>, Error> {
         let history = received!(self.client.server(), error).system_history();
         if index >= history.count() {
             return Err(Error::logic("system error history index is out of range"));

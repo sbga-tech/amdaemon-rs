@@ -83,7 +83,7 @@ impl Apm<'_> {
         crate::error::or(self.try_start_game(version, game_id, with_aime), false)
     }
 
-    pub fn try_start_game(&mut self, version: Version, game_id: &U16Str, with_aime: bool) -> Result<bool, Error> {
+    fn try_start_game(&mut self, version: Version, game_id: &U16Str, with_aime: bool) -> Result<bool, Error> {
         let id = until_nul(game_id);
         if id.len() != 4 {
             return Err(Error::logic("APM game id must contain four UTF-16 units"));
@@ -102,7 +102,7 @@ impl Apm<'_> {
         crate::error::or(self.try_exit_game(test), false)
     }
 
-    pub fn try_exit_game(&mut self, test: bool) -> Result<bool, Error> {
+    fn try_exit_game(&mut self, test: bool) -> Result<bool, Error> {
         let mut info = Info::default();
         payload_mut!(GameExitInfo, info).test_mut().set(u8::from(test)).expect("integer field");
         self.request(1, info)
