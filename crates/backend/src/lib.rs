@@ -52,7 +52,7 @@
 //!
 //! | file (feature) | interface | other side | default (any OS) | `windows` | `unix` (Linux, macOS) |
 //! |---|---|---|---|---|---|
-//! | `clock` | `Clock` | the OS: monotonic counters, wall clock, its zone, sleep | `NativeClock` (`std`, `quanta`, chrono) | Win32 reads; the CRT's conversions modelled over `GetTimeZoneInformation` | - |
+//! | `clock` | `Clock` | the OS: monotonic counters, wall clock, its zone, sleep | `NativeClock` (`std`, `quanta`, chrono); on wasm32 `Unsupported`, a clock that stands still, which a distro replaces | Win32 reads; the CRT's conversions modelled over `GetTimeZoneInformation` | - |
 //! | `ipc` | `IpcPlatform` | the game process: named pipes, sections, mutexes, memory protection | `Unsupported`; `LoopbackPlatform` for both ends in one process | `WindowsIpcPlatform` | - |
 //! | `registry` | `Registry` | the launcher and the platform: `HKLM` values and their named mutexes | `Unsupported` | `WindowsRegistry` | - |
 //! | `services` | `ServiceControl` | Windows services: user control codes | `Unsupported` | `WindowsServices` | - |

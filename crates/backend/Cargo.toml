@@ -76,6 +76,9 @@ serialport = { version = "4.10", default-features = false, optional = true }
 socket2 = { version = "0.6", optional = true }
 # Code page 932 of the simulated registry's ANSI reads (`mock/registry.rs`).
 encoding_rs = { version = "0.8", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Calendar arithmetic and the wall clock off Windows (`clock.rs`; Windows reads the original's
 # `GetLocalTime`/`GetSystemTime` and models its CRT conversions, `clock/crt.rs`), and the Thinca callback time
 # (`windows/thinca.rs`).
