@@ -32,6 +32,7 @@ use crate::ipc::pipe::{PipeEndpoint, PipeRole};
 use crate::ipc::protector::MemoryProtector;
 use crate::ipc::section::Section;
 use crate::ipc::{AccountName, IpcPlatform, Services};
+use crate::random::Random;
 
 #[derive(Debug, Clone, Copy)]
 struct IdentityProtector;
@@ -51,6 +52,7 @@ impl MemoryProtector for IdentityProtector {
 pub struct LoopbackPlatform {
     hub: Arc<Mutex<Hub>>,
     protector: Arc<dyn MemoryProtector>,
+    random: Arc<dyn Random>,
 }
 
 impl Default for LoopbackPlatform {
@@ -62,7 +64,11 @@ impl Default for LoopbackPlatform {
 impl LoopbackPlatform {
     /// A fresh hub with identity protection.
     pub fn new() -> Self {
-        Self { hub: Arc::new(Mutex::new(Hub::default())), protector: Arc::new(IdentityProtector) }
+        Self {
+            hub: Arc::new(Mutex::new(Hub::default())),
+            protector: Arc::new(IdentityProtector),
+            random: crate::random::builtin(),
+        }
     }
 
     /// Replaces the memory protector of this handle (and of clones made afterwards).
@@ -71,11 +77,17 @@ impl LoopbackPlatform {
         self.protector = protector;
         self
     }
+
+    #[must_use]
+    pub fn with_random(mut self, random: Arc<dyn Random>) -> Self {
+        self.random = random;
+        self
+    }
 }
 
 impl IpcPlatform for LoopbackPlatform {
     fn services(&self) -> Services {
-        Services::new(Arc::clone(&self.protector))
+        Services::new(Arc::clone(&self.protector)).with_random(Arc::clone(&self.random))
     }
 
     /// The hub has no object security: every account shares it.

@@ -376,9 +376,12 @@ impl ProbeTrace {
         if let Some(probe) = self.row.iter_mut().find(|probe| matches!(probe, Probe::Ready)) {
             let icmp = Arc::clone(&self.icmp);
             let (target, ttl) = (self.target, self.ttl);
+            #[cfg(not(target_arch = "wasm32"))]
+            let started = Instant::now();
             let answer = spawn("altr-probe", move || {
                 icmp.echo(target, ttl, PROBE_TIMEOUT).ok().map(|reply| Reply::from(reply.status))
             })?;
+            #[cfg(target_arch = "wasm32")]
             let started = Instant::now();
             *probe = Probe::Waiting { answer, started };
         }

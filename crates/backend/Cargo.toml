@@ -19,10 +19,11 @@ hid = ["dep:hidapi", "windows-sys/Win32_Devices_DeviceAndDriverInstallation", "w
 http = ["tls", "dep:ureq", "dep:reqwest", "dep:bytes", "dep:futures-util", "dep:async-speed-limit", "dep:tokio"]
 hwm = ["windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_IO"]
 icmp = ["dep:surge-ping", "dep:socket2", "dep:tokio", "windows-sys/Win32_NetworkManagement_IpHelper", "windows-sys/Win32_Networking_WinSock", "windows-sys/Win32_System_Threading"]
-ipc = ["windows-sys/Win32_Security", "windows-sys/Win32_Security_Cryptography", "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_IO", "windows-sys/Win32_System_Memory", "windows-sys/Win32_System_Pipes", "windows-sys/Win32_System_Threading", "windows-sys/Win32_System_WindowsProgramming"]
+ipc = ["random", "windows-sys/Win32_Security", "windows-sys/Win32_Security_Cryptography", "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_IO", "windows-sys/Win32_System_Memory", "windows-sys/Win32_System_Pipes", "windows-sys/Win32_System_Threading", "windows-sys/Win32_System_WindowsProgramming"]
 keychip = ["registry", "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_IO"]
 lan = ["dep:socket2"]
 preload = ["dep:proc-maps", "dep:rustix", "windows-sys/Win32_System_Diagnostics_Debug", "windows-sys/Win32_System_SystemInformation", "windows-sys/Win32_System_Threading"]
+random = ["dep:getrandom"]
 registry = ["dep:winreg", "windows-sys/Win32_System_Registry", "windows-sys/Win32_System_Threading"]
 serial = ["dep:serialport", "windows-sys/Win32_Devices_Communication", "windows-sys/Win32_System_IO"]
 services = ["dep:windows-service"]
@@ -32,7 +33,7 @@ tls = ["dep:openssl", "dep:openssl-src", "dep:openssl-sys", "dep:foreign-types",
 video = ["dep:libloading"]
 wlan = []
 # Every interface.
-full = ["adapters", "aime_db", "clock", "dns", "fs", "hid", "http", "hwm", "icmp", "ipc", "keychip", "lan", "preload", "registry", "serial", "services", "system", "thinca", "tls", "video", "wlan"]
+full = ["adapters", "aime_db", "clock", "dns", "fs", "hid", "http", "hwm", "icmp", "ipc", "keychip", "lan", "preload", "random", "registry", "serial", "services", "system", "thinca", "tls", "video", "wlan"]
 # Test doubles of the enabled interfaces (`mock`): never enabled in a release build, only by dev-dependencies.
 mock = ["dep:encoding_rs"]
 
@@ -89,6 +90,9 @@ serialport = { version = "4.10", default-features = false, optional = true }
 socket2 = { version = "0.6", optional = true }
 # The machine-wide counter behind libam's boot clock and the AS-6DB seed (`clock.rs`).
 quanta = { version = "0.13", default-features = false, optional = true }
+# `alAuthRandom` (the Auth 2.0 fallback packet): the operating system's generator, `BCryptGenRandom` family on
+# Windows (allnet.md `alAuthRandom`).
+getrandom = { version = "0.4", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Development-host trust roots (`macos/tls.rs`); Windows imports exactly current-user ROOT via schannel.

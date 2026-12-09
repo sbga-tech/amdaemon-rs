@@ -54,6 +54,7 @@
 //! |---|---|---|---|---|---|
 //! | `clock` | `Clock` | the OS: monotonic counters, wall clock, its zone, sleep | `NativeClock` (`std`, `quanta`, chrono) | Win32 reads; the CRT's conversions modelled over `GetTimeZoneInformation` | - |
 //! | `ipc` | `IpcPlatform` | the game process: named pipes, sections, mutexes, memory protection | `Unsupported`; `LoopbackPlatform` for both ends in one process | `WindowsIpcPlatform` | - |
+//! | `random` | `Random` | the OS: random bytes (session keys, the Auth 2.0 fallback packet) | `OsRandom` (`getrandom`); `Unsupported` on `wasm32` | - | - |
 //! | `registry` | `Registry` | the launcher and the platform: `HKLM` values and their named mutexes | `Unsupported` | `WindowsRegistry` | - |
 //! | `services` | `ServiceControl` | Windows services: user control codes | `Unsupported` | `WindowsServices` | - |
 //! | `system` | `SystemActions` | the OS: reboot, clock/zone setters, computer name, environment | `Unsupported` (environment from `std`) | `WindowsSystem` | `UnixSystem` (computer name) |
@@ -150,6 +151,8 @@ mod macos;
 pub mod mock;
 #[cfg(feature = "preload")]
 pub mod preload;
+#[cfg(feature = "random")]
+pub mod random;
 #[cfg(feature = "registry")]
 pub mod registry;
 #[cfg(feature = "serial")]
@@ -174,7 +177,14 @@ pub mod wlan;
 
 #[cfg(any(feature = "clock", feature = "serial"))]
 use std::rc::Rc;
-#[cfg(any(feature = "adapters", feature = "aime_db", feature = "dns", feature = "icmp", feature = "lan"))]
+#[cfg(any(
+    feature = "adapters",
+    feature = "aime_db",
+    feature = "dns",
+    feature = "icmp",
+    feature = "lan",
+    feature = "random"
+))]
 use std::sync::Arc;
 
 #[cfg(feature = "adapters")]
@@ -206,6 +216,8 @@ pub use keychip::KeychipDriver;
 pub use lan::{Datagram, LanNet, SyncListener};
 #[cfg(feature = "preload")]
 pub use preload::{PreloadError, Preloader};
+#[cfg(feature = "random")]
+pub use random::{Random, RandomError};
 #[cfg(feature = "registry")]
 pub use registry::{
     KeyMode, RawRegValue, RegValue, Registry, RegistryAccess, RegistryError, RegistryGuard, RegistryOptions,
@@ -253,6 +265,9 @@ pub struct Backend {
     /// The page-in worker behind `CommonPort::preload`.
     #[cfg(feature = "preload")]
     pub preload: Box<dyn Preloader>,
+
+    #[cfg(feature = "random")]
+    pub random: Arc<dyn Random>,
 
     // Network.
     /// Blocking HTTP client.
@@ -353,6 +368,9 @@ impl Default for Backend {
             preload: Box::new(linux::preload::LinuxPreloader),
             #[cfg(all(feature = "preload", not(any(windows, target_os = "linux"))))]
             preload: Box::new(Unsupported),
+
+            #[cfg(feature = "random")]
+            random: random::builtin(),
 
             #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
             http: Box::new(http::UreqHttp::new()),

@@ -89,9 +89,9 @@ where
     let backend = with_default(&log, machine).map_err(StartError::Machine)?;
     calibrate_counter(&*backend.clock);
     let machine_clock = Rc::clone(&backend.clock);
-    let ipc: Rc<dyn IpcPlatform> = Rc::new(LoopbackPlatform::new());
-    let client = Client::new(&backend, amdipc::client(Rc::clone(&ipc)));
-    let app = with_default(&log, || {
+    let ipc: Rc<dyn IpcPlatform> = Rc::new(LoopbackPlatform::new().with_random(backend.random.clone()));
+    let (app, client) = with_default(&log, || {
+        let client = Client::new(&backend, amdipc::client(Rc::clone(&ipc)));
         let (mut app, arguments) = compose(&argv, module_path, move || {
             let transport = amdipc::server(ipc);
             let libam = libam::Libam::new(backend);
@@ -104,7 +104,7 @@ where
             Ok(AppServices::with_ports(system, transport, libam.ports(), path))
         })?;
         app.start(&arguments)?;
-        Ok::<_, StartError>(app)
+        Ok::<_, StartError>((app, client))
     })?;
     Ok(Embedded { daemon: Daemon { running: Some(Running { app, log, lock }), status: Status::Running }, client })
 }

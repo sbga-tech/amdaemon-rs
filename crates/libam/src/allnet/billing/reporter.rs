@@ -801,7 +801,7 @@ impl Reporter {
         self.receiver = Some(receiver);
         let clock = Arc::new(AtomicI64::new(link.continuous_seconds.unwrap_or(-1)));
         self.report_clock = Some(Arc::clone(&clock));
-        let _ = std::thread::Builder::new().spawn(move || {
+        let work = move || {
             let mut report_link = report_link;
             let outcome = run_report(
                 &job,
@@ -820,7 +820,11 @@ impl Reporter {
                 },
             );
             let _ = sender.send(ReportEvent::Complete(outcome));
-        });
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::spawn(work);
+        #[cfg(target_arch = "wasm32")]
+        let _ = std::thread::Builder::new().spawn(work);
     }
 
     /// RTC elapsed seconds release worker retries; server batch limits persist for subsequent reports.

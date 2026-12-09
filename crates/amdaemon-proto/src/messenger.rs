@@ -21,12 +21,14 @@
 //! The unreferenced helpers `takeFront`, `popN`, `isSending` and `clearPendingMention` are omitted too.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::crypto::{Crypto, DecodeResult};
 use crate::frame::{FrameReader, FrameType, FrameWriter, MAX_BODY_LEN, MAX_MESSAGES_PER_TICK};
 use crate::stream::MessageSink;
 use backend::ipc::IpcPlatform;
 use backend::ipc::pipe::PipeRole;
+use backend::random::Random;
 
 /// Largest mention plaintext (`0x24000`).
 pub const MAX_MENTION_LEN: usize = 0x24000;
@@ -73,6 +75,7 @@ pub struct Messenger {
     read_in_flight: bool,
     key_send: KeySend,
     crypto: Option<Crypto>,
+    random: Option<Arc<dyn Random>>,
     reader: Option<FrameReader>,
     writer: Option<FrameWriter>,
     queue: VecDeque<Vec<u8>>,
@@ -92,7 +95,14 @@ impl Messenger {
     pub fn new(platform: &dyn IpcPlatform, name: &str, is_server: bool) -> Self {
         let services = platform.services();
         let mut messenger = Self::inert();
-        let Some(crypto) = Crypto::generate() else { return messenger };
+        let random = services.random();
+        let crypto = match Crypto::generate(&*random) {
+            Ok(crypto) => crypto,
+            Err(error) => {
+                tracing::error!(%error, name, "messenger session keys were not generated, the messenger stays inert");
+                return messenger;
+            }
+        };
         if name.is_empty() {
             tracing::error!("messenger name is empty");
         }
@@ -102,6 +112,7 @@ impl Messenger {
         let reader = FrameReader::new(platform.open_pipe(&reader_name, role, true), services.clone());
         let writer = FrameWriter::new(platform.open_pipe(&writer_name, role, false), services);
         messenger.crypto = Some(crypto);
+        messenger.random = Some(random);
         if reader.is_valid() && writer.is_valid() {
             messenger.out_plain.reserve(MAX_MENTION_LEN);
             messenger.out_encoded.reserve(MAX_BODY_LEN);
@@ -119,6 +130,7 @@ impl Messenger {
             read_in_flight: false,
             key_send: KeySend::NotSent,
             crypto: None,
+            random: None,
             reader: None,
             writer: None,
             queue: VecDeque::new(),
@@ -296,10 +308,15 @@ impl Messenger {
             self.queue.clear();
             self.key_send = KeySend::NotSent;
             if self.crypto.as_ref().is_some_and(Crypto::is_established)
-                && let Some(fresh) = Crypto::generate()
+                && let Some(random) = self.random.as_deref()
             {
                 // A fresh context only replaces the old one when it is valid (`0x140079380`).
-                self.crypto = Some(fresh);
+                match Crypto::generate(random) {
+                    Ok(fresh) => self.crypto = Some(fresh),
+                    Err(error) => {
+                        tracing::error!(%error, "messenger session keys were not regenerated, the old ones stay")
+                    }
+                }
             }
             self.write_key();
         }
@@ -440,6 +457,7 @@ mod tests {
     use super::*;
     use crate::frame::FrameHeader;
     use backend::ipc::LoopbackPlatform;
+    use backend::random::OsRandom;
 
     /// Records callbacks and optionally publishes queued mentions when idle.
     #[derive(Default)]
@@ -525,7 +543,7 @@ mod tests {
             let reader = platform.open_pipe(&format!("{name}_amdmsg_SC"), PipeRole::Client, true);
             let writer = platform.open_pipe(&format!("{name}_amdmsg_CS"), PipeRole::Client, false);
             let reader = FrameReader::new(reader, services.clone());
-            Self { reader, writer: FrameWriter::new(writer, services), crypto: Crypto::generate().unwrap() }
+            Self { reader, writer: FrameWriter::new(writer, services), crypto: Crypto::generate(&OsRandom).unwrap() }
         }
 
         /// Next complete frame, if one arrived.
@@ -719,7 +737,7 @@ mod tests {
         assert_eq!(probe.transitions.len(), transitions, "no state change, no disconnect");
 
         // A fresh Key frame renegotiates and the stream works again.
-        peer.crypto = Crypto::generate().unwrap();
+        peer.crypto = Crypto::generate(&OsRandom).unwrap();
         while !peer.send_key() {
             tick(&mut server, &mut peer, &mut probe);
         }

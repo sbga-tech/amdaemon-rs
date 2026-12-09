@@ -24,6 +24,7 @@ use crate::platform::keychip::{KeychipError, Link};
 use crate::platform::rtc::{Rtc, RtcTime};
 use backend::Clock;
 use backend::dns::{DnsTickets, TicketResult};
+use backend::random::{Random, RandomError};
 
 const NETWORK_TIMEOUT_MS: u64 = 120_000;
 const LOC_WAIT_MS: u64 = 20_000;
@@ -1256,7 +1257,13 @@ impl Auth {
             }
         };
         let fallback = if self.round == 0 { 64 } else { 32 };
-        let Some(bytes) = from_dongle.or_else(|| random_bytes(fallback).ok()) else { return Some(800) };
+        let Some(bytes) = from_dongle.or_else(|| {
+            random_bytes(&*cx.backend.random, fallback)
+                .inspect_err(|error| tracing::error!(%error, "alAuth: the random fallback packet was not generated"))
+                .ok()
+        }) else {
+            return Some(800);
+        };
         self.packet = bytes;
         self.sub = 0;
         self.phase = Phase::Auth20Server;
@@ -1631,16 +1638,10 @@ impl Auth {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn random_bytes(n: usize) -> Result<Vec<u8>, getrandom::Error> {
+fn random_bytes(random: &dyn Random, n: usize) -> Result<Vec<u8>, RandomError> {
     let mut buf = vec![0u8; n];
-    getrandom::fill(&mut buf)?;
+    random.fill(&mut buf)?;
     Ok(buf)
-}
-
-#[cfg(target_arch = "wasm32")]
-fn random_bytes(_n: usize) -> Result<Vec<u8>, ()> {
-    Err(())
 }
 
 impl std::fmt::Debug for Auth {

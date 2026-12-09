@@ -49,7 +49,7 @@ JavaScript glue and no `wasm-bindgen`, `js-sys` or `web-sys` in the graph. The t
 | portable implementations that need an operating system (`http`, `dns`, `icmp`, `lan`, `wlan`, `aime_db`, `serial`, TLS, the native clock) | not compiled; `Backend::default` takes `Unsupported`, and a distro supplies the interface through `Backend` like any other machine |
 | `fs` | `NativeFs` stays and reports `std`'s unsupported errors; disk space and directory links report `Unsupported` |
 | OpenSSL in `libam` | not built. `backend::tls::TrustStore` is an uninhabited type there, so no session has a certificate store and Auth 2.0 CMS verification refuses every object |
-| random bytes | none: the Auth 2.0 fallback packet fails like a failed generator, and Messenger session keys are not generated (`amdaemon-proto`) |
+| random bytes | `Backend::random` is `Unsupported`, which a distro replaces. It serves the Auth 2.0 fallback packet and, through `LoopbackPlatform::with_random` (`amdaemon-embed` passes it) or `Services::with_random` for an exchange of its own, the Messenger session keys. Unreplaced, the fallback packet fails like a failed generator and every Messenger stays inert, each logging an error that names the missing source |
 | worker threads (Aime DB, ALL.Net exchange and billing report, LAN install, network engine) | the spawn fails and each site takes its existing failed-worker path; no job runs inline |
 | main-loop clock of `amdaemon-embed` | `StdClock` does not exist; the host reads the machine's `Clock` (`tick_ms`, `sleep_ms`) |
 | log timestamps (`amdaemon-server`) | none: the local-time formatter reads a system clock the target lacks |

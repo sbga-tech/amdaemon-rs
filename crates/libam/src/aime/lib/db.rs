@@ -98,9 +98,13 @@ where
     let (tx, rx) = mpsc::channel();
     let abort = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&abort);
-    let _ = std::thread::Builder::new().spawn(move || {
+    let work = move || {
         let _ = tx.send(job(flag));
-    });
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(work);
+    #[cfg(target_arch = "wasm32")]
+    let _ = std::thread::Builder::new().spawn(work);
     Pending { rx, abort, done: None }
 }
 

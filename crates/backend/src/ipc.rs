@@ -32,6 +32,7 @@ use crate::ipc::mutex::NamedMutex;
 use crate::ipc::pipe::{PipeEndpoint, PipeRole, WaitResult};
 use crate::ipc::protector::MemoryProtector;
 use crate::ipc::section::Section;
+use crate::random::Random;
 
 /// Account-name selection for named-object SID lookup, scoped to one IPC factory.
 /// Ordinary IPC uses the real user; an injected game hook can supply a fixed name.
@@ -44,16 +45,27 @@ pub enum AccountName {
     Fixed(&'static str),
 }
 
-/// Process-wide memory protector every IPC object needs after construction.
+/// Process-wide memory protector and random source every IPC object needs after construction.
 #[derive(Debug, Clone)]
 pub struct Services {
     protector: Arc<dyn MemoryProtector>,
+    random: Arc<dyn Random>,
 }
 
 impl Services {
-    /// Bundles the memory protector.
+    /// Bundles the memory protector with the target's built-in random source.
     pub fn new(protector: Arc<dyn MemoryProtector>) -> Self {
-        Self { protector }
+        Self { protector, random: crate::random::builtin() }
+    }
+
+    #[must_use]
+    pub fn with_random(mut self, random: Arc<dyn Random>) -> Self {
+        self.random = random;
+        self
+    }
+
+    pub fn random(&self) -> Arc<dyn Random> {
+        Arc::clone(&self.random)
     }
 
     /// See [`MemoryProtector::protect`].

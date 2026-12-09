@@ -18,10 +18,9 @@ use aes_gcm::AesGcm;
 use aes_gcm::aead::consts::U12;
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Nonce, Tag};
+use backend::random::{Random, RandomError};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{PublicKey, SecretKey};
-#[cfg(not(target_arch = "wasm32"))]
-use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 
 /// AES-128-GCM with a 96-bit nonce and the 12-byte tag CNG reports as `AuthTagLength.dwMinLength`.
@@ -82,15 +81,11 @@ pub struct Crypto {
 }
 
 impl Crypto {
-    /// Generates three fresh key pairs (`0x14007A800`). `None` when the OS random source fails, which the
+    /// Generates three fresh key pairs (`0x14007A800`). An error when the random source fails, which the
     /// original reports as `valid == false` (the Messenger then stays in state 0).
-    pub fn generate() -> Option<Self> {
-        let mut keys = Vec::with_capacity(3);
-        for _ in 0..3 {
-            keys.push(random_secret_key()?);
-        }
-        let keys: [SecretKey; 3] = keys.try_into().ok()?;
-        Some(Self::with_keys(keys))
+    pub fn generate(random: &dyn Random) -> Result<Self, RandomError> {
+        let keys = [random_secret_key(random)?, random_secret_key(random)?, random_secret_key(random)?];
+        Ok(Self::with_keys(keys))
     }
 
     /// Builds a context around caller-chosen key pairs (deterministic tests, vectors of the spec §8.2).
@@ -201,24 +196,16 @@ impl Crypto {
     }
 }
 
-/// Draws a uniformly distributed non-zero scalar from the OS random source.
-#[cfg(not(target_arch = "wasm32"))]
-fn random_secret_key() -> Option<SecretKey> {
+/// Draws a uniformly distributed non-zero scalar from the random source.
+fn random_secret_key(random: &dyn Random) -> Result<SecretKey, RandomError> {
     let mut bytes = [0u8; COORDINATE_LEN];
     loop {
-        OsRng.try_fill_bytes(&mut bytes).ok()?;
+        random.fill(&mut bytes)?;
         // Rejects zero and values >= the group order (probability about 2^-32).
         if let Ok(key) = SecretKey::from_slice(&bytes) {
-            return Some(key);
+            return Ok(key);
         }
     }
-}
-
-/// A browser has no OS random source for session keys and no peer to talk to: key generation fails like a
-/// failed provider, so every Messenger stays inert.
-#[cfg(target_arch = "wasm32")]
-fn random_secret_key() -> Option<SecretKey> {
-    None
 }
 
 /// `BCryptExportKey(L"ECCPUBLICBLOB")`: `{magic "ECK1", cbKey 32} ‖ X ‖ Y` (big-endian coordinates).
