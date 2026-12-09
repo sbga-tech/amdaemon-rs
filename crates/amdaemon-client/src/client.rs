@@ -38,7 +38,8 @@ pub const LIBRARY_VERSION: &str = "amdaemonLib Ver.91f83d14 Build:May 20 2024 11
 #[derive(Debug)]
 pub struct Client {
     exchange: Box<dyn ClientExchange>,
-    /// The clocks the library's time functions read (the current time, the local-time conversions).
+    /// The clocks the library reads: its time functions (the current time, the local-time conversions) and its
+    /// timers (the network blink, the inactivity watchdog).
     clock: Rc<dyn Clock>,
     pub(crate) controllers: Controllers,
     registry: Registry,
@@ -67,7 +68,8 @@ impl Client {
 
     /// A client on the platform's clocks and the current user's IPC objects (the original's exchange,
     /// [`amdipc`], on [`backend::ipc::native`]). Where the platform has no IPC objects, it never claims a relation
-    /// index and never becomes ready.
+    /// index and never becomes ready. Where it has no clock either (`wasm32-unknown-unknown`), the clock stands
+    /// still: the timers never advance, so a host there builds the client with [`Client::new`] on its own clock.
     ///
     /// It takes the two interfaces' own `native()` selections rather than [`Backend::default`]: a build that unifies
     /// more backend features (a workspace or battery-included build) would otherwise construct, and on Windows link,
@@ -79,13 +81,18 @@ impl Client {
     fn build(clock: Rc<dyn Clock>, transport: ClientTransport) -> Self {
         let ClientTransport { exchange, backup } = transport;
         let shared = crate::controller::Shared::default();
-        let setup =
-            Setup { backup: RefCell::new(Some(backup)), relation_index: exchange.relation_index(), shared: &shared };
+        let setup = Setup {
+            backup: RefCell::new(Some(backup)),
+            relation_index: exchange.relation_index(),
+            shared: &shared,
+            clock: &clock,
+        };
         let controllers = Controllers::new(&setup);
         Self { exchange, clock, controllers, registry: Registry::new(), devices_changed: false }
     }
 
-    /// The clocks the library reads, for [`DateTime`](crate::DateTime)'s current time and local-time conversions.
+    /// The clocks the library reads, for [`DateTime`](crate::DateTime)'s current time and local-time conversions and
+    /// for its timers.
     pub fn clock(&self) -> &dyn Clock {
         &*self.clock
     }

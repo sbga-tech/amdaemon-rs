@@ -6,13 +6,15 @@
 //! client resets every controller and waits for readiness again. The watchdog declares the daemon lost when the
 //! primary connection has not been streaming for longer than a timeout (in both exchanges and wall time).
 
-use std::time::{Duration, Instant};
+use std::rc::Rc;
+use std::time::Duration;
 
 use amdaemon_proto::schema::image::ClientImage;
 use amdaemon_proto::schema::image::ServerMirror;
 use amdaemon_proto::schema::process::{ClientProcess, ProcessTask};
 
 use amdaemon_proto::schema::process::PreloadInfo;
+use backend::clock::Clock;
 
 use crate::controller::{Controller, Io, Setup};
 use crate::payload::{Info, payload_mut};
@@ -41,13 +43,12 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 struct Watchdog {
     frame: u64,
     baseline_frame: u64,
-    baseline: Option<Instant>,
+    baseline: Option<u64>,
     alarm: bool,
 }
 
 impl Watchdog {
-    fn update(&mut self, primary_ready: bool, timeout: Duration) {
-        let now = Instant::now();
+    fn update(&mut self, primary_ready: bool, timeout: Duration, now: u64) {
         self.frame += 1;
         if primary_ready || self.baseline_frame == 0 {
             self.alarm = false;
@@ -57,7 +58,7 @@ impl Watchdog {
         }
         let frame_budget = 3 * timeout.as_micros() / 100_000;
         if u128::from(self.frame - self.baseline_frame) > frame_budget
-            && self.baseline.is_none_or(|baseline| now.duration_since(baseline) > timeout)
+            && self.baseline.is_none_or(|baseline| Duration::from_millis(now.saturating_sub(baseline)) > timeout)
         {
             self.alarm = true;
         }
@@ -84,6 +85,7 @@ pub(crate) struct ProcessCtrl {
     /// Last observed daemon boot clock (0 before the first).
     boot_clock: i64,
     watchdog: Watchdog,
+    clock: Rc<dyn Clock>,
     /// A preload succeeded; another one is refused.
     preloaded: bool,
 }
@@ -98,7 +100,7 @@ pub(crate) enum ReadyEdge {
 }
 
 impl ProcessCtrl {
-    pub fn new(_setup: &Setup<'_>) -> Self {
+    pub fn new(setup: &Setup<'_>) -> Self {
         Self {
             snapshot: client_snapshot!(ClientProcess @ CLIENT_OFFSET),
             executor: Executor::default(),
@@ -109,6 +111,7 @@ impl ProcessCtrl {
             previous_running: false,
             boot_clock: 0,
             watchdog: Watchdog::default(),
+            clock: Rc::clone(setup.clock),
             preloaded: false,
         }
     }
@@ -181,7 +184,7 @@ impl ProcessCtrl {
         } else {
             DEFAULT_TIMEOUT
         };
-        self.watchdog.update(primary_ready, timeout);
+        self.watchdog.update(primary_ready, timeout, self.clock.tick_ms());
     }
 
     /// Queues a Process request and returns its handle.

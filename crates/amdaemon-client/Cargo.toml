@@ -21,7 +21,7 @@ arrayvec = { version = "0.7", default-features = false }
 # Diagnostics; the game installs the subscriber.
 tracing.workspace = true
 
-[dev-dependencies]
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # The simulated machine of the integration tests.
 backend = { workspace = true, features = ["mock"] }
 amdaemon-server.workspace = true

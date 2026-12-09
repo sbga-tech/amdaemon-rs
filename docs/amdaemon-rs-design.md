@@ -66,7 +66,12 @@ The game side has no composition step of its own: `Client::connect()` takes the 
 exchange on the platform's IPC objects. It uses each interface's own `native()` selection rather than
 `Backend::default()`, which in a feature-unified build would construct, and on Windows link, interfaces the game
 process never uses. A host with its own machine or exchange calls `Client::new(&backend, transport)`; the client keeps
-the interfaces it reads (the clocks).
+the interfaces it reads (the clocks), and its timers (the network blink, the inactivity watchdog) read that clock's
+`tick_ms`.
+
+`wasm32-unknown-unknown` has no clock of its own: `NativeClock` does not exist there and `backend::clock::native()` is
+`Unsupported`, a clock that stands still, so a client built by `Client::connect()` never advances its timers. A host
+there replaces `Backend::clock` with the machine's and calls `Client::new`.
 
 An embedded host (`amdaemon_embed::start`) composes both ends in the game's process, on the thread that calls it:
 
