@@ -31,6 +31,7 @@ pub enum FileAccess {
     Write,
     /// `GENERIC_READ | GENERIC_WRITE`.
     ReadWrite,
+    Append,
 }
 
 /// Win32 sharing flags. `NONE` denies every competing handle, including other readers.
@@ -136,9 +137,6 @@ impl From<&std::fs::Metadata> for Metadata {
             is_file: metadata.is_file(),
             is_dir: metadata.is_dir(),
             modified: metadata.modified().ok(),
-            #[cfg(windows)]
-            system: crate::windows::fs::is_system(metadata),
-            #[cfg(not(windows))]
             system: false,
             is_link: metadata.file_type().is_symlink(),
         }
@@ -500,7 +498,8 @@ impl Fs for NativeFs {
     fn open(&self, path: &Path, options: FileOpen) -> io::Result<File> {
         let mut open = OpenOptions::new();
         open.read(matches!(options.access, FileAccess::Read | FileAccess::ReadWrite))
-            .write(matches!(options.access, FileAccess::Write | FileAccess::ReadWrite));
+            .write(matches!(options.access, FileAccess::Write | FileAccess::ReadWrite))
+            .append(options.access == FileAccess::Append);
         match options.disposition {
             FileDisposition::OpenExisting => {}
             FileDisposition::CreateAlways => {
