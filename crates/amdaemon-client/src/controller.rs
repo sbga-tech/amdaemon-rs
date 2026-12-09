@@ -9,7 +9,10 @@
 //!
 //! [`controllers!`] declares the controllers once, in the registry order the original appends them on readiness.
 
+use std::rc::Rc;
+
 use amdaemon_proto::schema::image::{ClientImage, ServerIoMirror, ServerMirror};
+use backend::clock::Clock;
 
 /// The roots a controller stage works on.
 #[derive(Debug)]
@@ -99,6 +102,7 @@ pub(crate) struct Setup<'a> {
     pub relation_index: Option<u32>,
     /// State several controllers share.
     pub shared: &'a Shared,
+    pub clock: &'a Rc<dyn Clock>,
 }
 
 /// State that several controllers read or write: the original's controllers hold references to each other (Input

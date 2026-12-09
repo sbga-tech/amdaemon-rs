@@ -15,7 +15,6 @@
 //! objects; [`Client::new`] takes any other clock and [`amdaemon_proto::transport::ClientTransport`].
 
 mod abaas;
-mod instant;
 mod aime;
 mod aime_pay;
 mod aime_types;

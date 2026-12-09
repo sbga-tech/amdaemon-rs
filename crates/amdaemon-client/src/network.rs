@@ -4,10 +4,11 @@
 //! Status convenience behavior is inferred from the cited DLL bodies where the target's wrappers were missing.
 
 use std::net::Ipv4Addr;
-use crate::instant::Instant;
+use std::rc::Rc;
 
 use amdaemon_proto::schema::image::ServerMirror;
 use amdaemon_proto::schema::network::{ClientNetwork, ServerPropertyRef, ServerTestItemRef, ServerTestRef};
+use backend::clock::Clock;
 use widestring::{U16CStr, U16String, u16cstr};
 
 use crate::controller::{Controller, ControllerId, Io, Setup};
@@ -83,15 +84,18 @@ impl TryFrom<u32> for NetworkTestItem {
 pub(crate) struct NetworkCtrl {
     snapshot: BlockSnapshot,
     executor: Executor<()>,
-    blink_epoch: Instant,
+    clock: Rc<dyn Clock>,
+    blink_epoch: u64,
     blink_visible: bool,
 }
 impl NetworkCtrl {
-    pub fn new(_: &Setup<'_>) -> Self {
+    pub fn new(setup: &Setup<'_>) -> Self {
+        let clock = Rc::clone(setup.clock);
         Self {
             snapshot: client_snapshot!(ClientNetwork @ 0x1808),
             executor: Executor::default(),
-            blink_epoch: Instant::now(),
+            blink_epoch: clock.tick_ms(),
+            clock,
             blink_visible: true,
         }
     }
@@ -111,7 +115,7 @@ impl Controller for NetworkCtrl {
         let mut block = snapshot_mut!(ClientNetwork, self.snapshot);
         block.generation_mut().set(0).expect("integer field");
         block.task_mut().set(0).expect("integer field");
-        self.blink_epoch = Instant::now();
+        self.blink_epoch = self.clock.tick_ms();
         self.blink_visible = true;
     }
     fn before_exchange(&mut self, io: &mut Io<'_>) {
@@ -128,7 +132,7 @@ impl Controller for NetworkCtrl {
         let response = received!(io.server, network).response();
         self.executor.try_complete(self.generation(), response.generation(), response.succeeded());
         // Target timer initialization 0x59AEE0 selects 500 ms. Only post-exchange advances its visible phase.
-        self.blink_visible = (self.blink_epoch.elapsed().as_millis() / 500).is_multiple_of(2);
+        self.blink_visible = (self.clock.tick_ms().saturating_sub(self.blink_epoch) / 500).is_multiple_of(2);
     }
     fn keeps_pumping(&self, server: &ServerMirror) -> bool {
         self.executor.is_busy(self.generation(), received!(server, network).response().generation())

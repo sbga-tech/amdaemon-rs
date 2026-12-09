@@ -53,7 +53,7 @@ JavaScript glue and no `wasm-bindgen`, `js-sys` or `web-sys` in the graph. The t
 | worker threads (Aime DB, ALL.Net exchange and billing report, LAN install, network engine) | the spawn fails and each site takes its existing failed-worker path; no job runs inline |
 | main-loop clock of `amdaemon-embed` | `StdClock` does not exist; the host reads the machine's `Clock` (`tick_ms`, `sleep_ms`) |
 | log timestamps (`amdaemon-server`) | none: the local-time formatter reads a system clock the target lacks |
-| timers of the client library (network blink, inactivity watchdog) | frozen: no time passes for them, so the blink keeps its phase and the watchdog never alarms |
+| timers of the client library (network blink, inactivity watchdog) | the machine's `Clock` (`tick_ms`), which the distro supplies through `Backend::clock`: with none, `Unsupported` stands still, so the blink keeps its phase and the watchdog never alarms |
 | `amdaemon-bin` | only `launch::LaunchChecker` (a registry of the names this module holds); the process host `run` is not built |
 
 The client builds for the target with `clock` and `ipc`, as before.
@@ -85,7 +85,12 @@ The game side has no composition step of its own: `Client::connect()` takes the 
 exchange on the platform's IPC objects. It uses each interface's own `native()` selection rather than
 `Backend::default()`, which in a feature-unified build would construct, and on Windows link, interfaces the game
 process never uses. A host with its own machine or exchange calls `Client::new(&backend, transport)`; the client keeps
-the interfaces it reads (the clocks).
+the interfaces it reads (the clocks), and its timers (the network blink, the inactivity watchdog) read that clock's
+`tick_ms`.
+
+`wasm32-unknown-unknown` has no clock of its own: `NativeClock` does not exist there and `backend::clock::native()` is
+`Unsupported`, a clock that stands still, so a client built by `Client::connect()` never advances its timers. A host
+there replaces `Backend::clock` with the machine's and calls `Client::new`.
 
 An embedded host (`amdaemon_embed::start`) composes both ends in the game's process, on the thread that calls it:
 
