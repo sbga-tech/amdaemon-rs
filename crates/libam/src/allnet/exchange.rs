@@ -20,6 +20,7 @@ pub const BODY_LIMIT: usize = 4096;
 pub const SYNTAX: i32 = -300;
 /// Header too long or too many headers.
 pub const HEADER: i32 = -301;
+const BLOCKING_RETRY: Duration = Duration::from_millis(10);
 
 /// Where an exchange goes.
 #[derive(Debug, Clone)]
@@ -70,6 +71,7 @@ struct Worker {
     replies: Receiver<Reply>,
 }
 
+#[derive(Clone, Copy)]
 struct Command {
     stage: u8,
     timeout: Duration,
@@ -88,14 +90,18 @@ struct Transport {
     request: Arc<[u8]>,
     commands: Receiver<Command>,
     replies: Sender<Reply>,
+    retry: Option<Command>,
 }
 
 impl Task for Transport {
     fn step(&mut self, turn: Turn) -> Step {
-        let command = if turn.blocking {
-            self.commands.recv().map_err(|_| TryRecvError::Disconnected)
-        } else {
-            self.commands.try_recv()
+        let command = match self.retry.take() {
+            Some(command) => match self.commands.try_recv() {
+                Err(TryRecvError::Disconnected) => Err(TryRecvError::Disconnected),
+                Ok(_) | Err(TryRecvError::Empty) => Ok(command),
+            },
+            None if turn.blocking => self.commands.recv().map_err(|_| TryRecvError::Disconnected),
+            None => self.commands.try_recv(),
         };
         let command = match command {
             Ok(command) => command,
@@ -107,7 +113,7 @@ impl Task for Transport {
         };
         let session = self.session.as_mut();
         let mut reply = Reply { result: Ok(0), bytes: [0; 1024], chain: Vec::new(), store: None };
-        reply.result = match command.stage {
+        let result = match command.stage {
             0 => connect(session, &self.target, command.timeout).map(|()| {
                 reply.chain = session.peer_chain();
                 reply.store = session.trust_store();
@@ -116,6 +122,11 @@ impl Task for Transport {
             1 => session.set_io_timeout(command.timeout).and_then(|()| session.write(&self.request)).map(|()| 0),
             _ => session.set_io_timeout(command.timeout).and_then(|()| session.read(&mut reply.bytes)),
         };
+        if result == Err(TlsError::WouldBlock) {
+            self.retry = Some(command);
+            return Step::Wait(if turn.blocking { BLOCKING_RETRY } else { Duration::ZERO });
+        }
+        reply.result = result;
         if self.replies.send(reply).is_err() {
             self.session.close();
             return Step::Done;
@@ -153,7 +164,10 @@ impl Exchange {
         let (reply_tx, replies) = mpsc::channel();
         let request = request.into();
         let worker = workers
-            .start("allnet-http", Box::new(Transport { session, target, request, commands: command_rx, replies: reply_tx }))
+            .start(
+                "allnet-http",
+                Box::new(Transport { session, target, request, commands: command_rx, replies: reply_tx, retry: None }),
+            )
             .ok()
             .map(|worker| {
                 worker.detach();

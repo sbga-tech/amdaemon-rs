@@ -79,8 +79,17 @@ A step on the daemon's thread has `Turn::blocking` false, and a service loop the
 channel is empty instead of waiting on it. An Aime DB job reads time only from `Turn::now`, receives in slices of zero
 length instead of 20 ms, and returns `Wait` for its reconnect and retry pauses and between slices, so a step does no more
 than one connect with its send, or one receive. What a step calls, the machine's transports (`Dns`, `Icmp`, `Adapters`,
-`LanNet`, `AllnetTls`, `AimeDbTransport`), blocks the tick for as long as the machine lets it, so a distro without a
-network makes them fail or time out.
+`LanNet`, `AimeDbTransport`), blocks the tick for as long as the machine lets it, so a distro without a
+network makes them fail or time out. The exchange's `AllnetTls` is the exception: it may answer would-block.
+
+The ALL.Net exchange's session may answer `TlsError::WouldBlock` from `connect`, `connect_plain`, `write` or `read` when
+its transport is poll-style: the operation has done nothing yet. The exchange's task keeps the stage's command and
+returns `Wait` without replying, then asks the session again with the same arguments on a later turn (`Wait(ZERO)` on
+the daemon's thread, 10 ms where `Turn::blocking` is true). `Exchange::step` keeps answering `Poll::Pending`, and its own
+60 s stage deadline still runs on the frame's ticks, so a session that never answers ends in `ConnectTimeout` or
+`Timeout` and drops the task, which closes the session on its next turn. A session that blocks inside its operations
+never answers `WouldBlock`, so on a thread the timing, the order and the results of an exchange are what they were. The
+accounting report's link only blocks and takes `WouldBlock` for an I/O error.
 
 ## Composition
 

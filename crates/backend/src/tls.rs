@@ -93,6 +93,8 @@ pub enum TlsError {
     /// Other socket error.
     #[error("i/o error")]
     Io,
+    #[error("would block")]
+    WouldBlock,
 }
 
 impl TlsError {
@@ -122,7 +124,10 @@ pub struct TlsOptions<'a> {
     pub ocsp: bool,
 }
 
-/// One blocking TLS or plain TCP session.
+/// One TLS or plain TCP session. Its operations block for their result, except that `connect`, `connect_plain`,
+/// `write` and `read` of a session on a poll-style API may answer [`TlsError::WouldBlock`] with the operation not
+/// done: ALL.Net's exchange asks again with the same arguments on a later turn. The accounting report's link, which
+/// only blocks, takes it for an I/O error.
 pub trait AllnetTls: Send {
     /// Connects with the explicit trust/name/staple policy, without SNI.
     fn connect(

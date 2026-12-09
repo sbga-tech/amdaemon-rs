@@ -110,7 +110,7 @@ fn map(error: TlsError) -> LinkError {
         TlsError::CertificateRejected => LinkError::CertificateRejected,
         TlsError::CertificateDate => LinkError::CertificateDate,
         TlsError::Timeout => LinkError::Timeout,
-        TlsError::Closed | TlsError::Io => LinkError::Io,
+        TlsError::Closed | TlsError::Io | TlsError::WouldBlock => LinkError::Io,
     }
 }
 
