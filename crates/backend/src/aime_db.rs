@@ -6,8 +6,10 @@
 
 use std::fmt;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, SocketAddrV4, TcpStream};
 use std::time::Duration;
+
+use dns_lookup::{AddrFamily, AddrInfoHints, SockType};
 
 use crate::Unsupported;
 
@@ -29,7 +31,8 @@ pub trait AimeDbStream: Send {
 
 /// The Aime DB transport: name resolution and connections.
 pub trait AimeDbTransport: Send + Sync + fmt::Debug {
-    /// `getaddrinfo(host, port)`, IPv4 only (B.1; libam asks for `aime.naominet.jp:22345`). Blocking.
+    /// `getaddrinfo(host, port, {AF_INET, SOCK_STREAM})` as at `0x1403543D0` (B.1; libam asks for
+    /// `aime.naominet.jp:22345`). Blocking.
     fn resolve(&self, host: &str, port: u16) -> std::io::Result<ServerAddr>;
     /// Opens one socket and waits through pending connection up to `timeout`; returns hard failures without
     /// reconnecting. The caller owns the independent hard-connect and request-level retry allowances.
@@ -43,7 +46,7 @@ pub struct TcpTransport {
 }
 
 impl TcpTransport {
-    /// Resolves the requested name (`getaddrinfo`, IPv4 only).
+    /// Resolves the requested name like `0x1403543D0` (`getaddrinfo`, `AF_INET`, `SOCK_STREAM`).
     pub fn new() -> Self {
         Self::default()
     }
@@ -83,10 +86,14 @@ impl AimeDbTransport for TcpTransport {
         if let Some(addr) = self.fixed {
             return Ok(ServerAddr { addr });
         }
-        (host, port)
-            .to_socket_addrs()?
-            .find_map(|addr| match addr {
-                SocketAddr::V4(v4) => Some(ServerAddr { addr: v4 }),
+        let hints = AddrInfoHints {
+            address: AddrFamily::Inet.into(),
+            socktype: SockType::Stream.into(),
+            ..AddrInfoHints::default()
+        };
+        dns_lookup::getaddrinfo(Some(host), Some(&port.to_string()), Some(hints))?
+            .find_map(|info| match info.ok()?.sockaddr {
+                SocketAddr::V4(addr) => Some(ServerAddr { addr }),
                 SocketAddr::V6(_) => None,
             })
             .ok_or_else(|| std::io::Error::other("no IPv4 address"))

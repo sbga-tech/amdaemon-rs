@@ -11,7 +11,7 @@ publish.workspace = true
 # One feature per interface file, named after it: the interface, its platform implementations, its double and the
 # dependencies only it needs. A crate enables the interfaces it uses; nothing is on by default.
 adapters = ["dep:netdev", "dep:ipconfig", "windows-sys/Win32_NetworkManagement_IpHelper", "windows-sys/Win32_NetworkManagement_Ndis", "windows-sys/Win32_Networking_WinSock"]
-aime_db = []
+aime_db = ["dep:dns-lookup"]
 clock = ["dep:chrono", "dep:quanta", "dep:jiff", "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_SystemInformation", "windows-sys/Win32_System_Time"]
 dns = ["dep:hickory-resolver", "dep:tokio", "windows-sys/Win32_NetworkManagement_Dns"]
 fs = ["dep:symlink", "dep:fs2", "dep:libc", "windows-sys/Win32_Security", "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_IO"]
@@ -65,6 +65,8 @@ fs2 = { version = "0.4", optional = true }
 # nothing is cached; the hosts file is honoured. The current-thread runtime drives that lookup and its time limit.
 hickory-resolver = { version = "0.26", optional = true }
 tokio = { version = "1", default-features = false, features = ["rt", "time", "sync", "macros"], optional = true }
+# The Aime DB lookup (`aime_db.rs`): the platform `getaddrinfo` with explicit hints, as libam calls it.
+dns-lookup = { version = "4", optional = true }
 # The portable traceroute probe (`icmp.rs`): one ICMP echo with a TTL over a raw or unprivileged ICMP socket.
 surge-ping = { version = "0.9", optional = true }
 # COM ports (`serial.rs`): the `serialport` crate, no `libudev` (port enumeration is not used). `\\.\COM<n>`
