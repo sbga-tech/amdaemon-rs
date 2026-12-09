@@ -291,7 +291,7 @@ impl CreditUnit<'_> {
     }
     /// Published credit. Returning-exception fallback: 0xFFFFFFFF.
     pub fn credit(&self) -> u32 {
-        crate::error::or(self.try_credit(), 0)
+        crate::error::or(self.try_credit(), u32::MAX)
     }
 
     pub fn try_credit(&self) -> Result<u32, Error> {
@@ -299,7 +299,7 @@ impl CreditUnit<'_> {
     }
     /// Published fractional remainder. Returning-exception fallback: 0xFFFFFFFF.
     pub fn remain(&self) -> u32 {
-        crate::error::or(self.try_remain(), 0)
+        crate::error::or(self.try_remain(), u32::MAX)
     }
 
     pub fn try_remain(&self) -> Result<u32, Error> {
@@ -316,7 +316,7 @@ impl CreditUnit<'_> {
     }
     /// Remaining coin capacity. Returning-exception fallback: 0xFFFFFFFF.
     pub fn addable_coin(&self) -> u32 {
-        crate::error::or(self.try_addable_coin(), 0)
+        crate::error::or(self.try_addable_coin(), u32::MAX)
     }
 
     pub fn try_addable_coin(&self) -> Result<u32, Error> {

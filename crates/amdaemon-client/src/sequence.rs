@@ -242,7 +242,7 @@ impl Sequence<'_> {
     }
     /// Aime id of a playing player, otherwise UINT32_MAX. Invalid-index returning-hook fallback: UINT32_MAX.
     pub fn playing_aime_id(&self, player: u32) -> u32 {
-        crate::error::or(self.try_playing_aime_id(player), 0)
+        crate::error::or(self.try_playing_aime_id(player), u32::MAX)
     }
 
     pub fn try_playing_aime_id(&self, player: u32) -> Result<u32, Error> {

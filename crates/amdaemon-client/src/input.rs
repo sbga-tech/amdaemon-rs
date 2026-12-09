@@ -730,7 +730,7 @@ impl Input<'_> {
     /// Returns the selected edge-counter delta.
     /// The original returning-hook fallback is -1.
     pub fn switch_flip_delta(&self, id: &U16Str, on: bool) -> i64 {
-        crate::error::or(self.try_switch_flip_delta(id, on), 0)
+        crate::error::or(self.try_switch_flip_delta(id, on), -1)
     }
 
     pub fn try_switch_flip_delta(&self, id: &U16Str, on: bool) -> Result<i64, Error> {
@@ -827,7 +827,7 @@ impl InputUnit<'_> {
     /// Returns the selected edge-counter delta.
     /// The original returning-hook fallback is -1.
     pub fn switch_flip_delta(&self, id: &U16Str, on: bool) -> i64 {
-        crate::error::or(self.try_switch_flip_delta(id, on), 0)
+        crate::error::or(self.try_switch_flip_delta(id, on), -1)
     }
 
     pub fn try_switch_flip_delta(&self, id: &U16Str, on: bool) -> Result<i64, Error> {
