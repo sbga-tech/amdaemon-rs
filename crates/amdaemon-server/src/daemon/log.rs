@@ -121,7 +121,7 @@ impl LogPath {
     fn full_path_name(&self, path: &str) -> String {
         match std::path::absolute(path) {
             Ok(full) => full.to_string_lossy().into_owned(),
-            Err(_) => self.files.full_path(path),
+            Err(_) => path.to_owned(),
         }
     }
 
