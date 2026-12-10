@@ -22,6 +22,8 @@ pub const SIM_CARD_NAME: [u8; 4] = *b"SBSD";
 pub const SIM_CARD_VALUE: u32 = 0x0012_D687;
 /// The version byte of the simulated LED board.
 pub const SIM_LED_VERSION: u8 = 0x11;
+/// The PMm of a [`SimCard::FeliCaIdm`] card.
+pub const FELICA_IDM_PMM: [u8; 8] = [0x00, 0xF1, 0x00, 0x00, 0x00, 0x01, 0x43, 0x00];
 
 /// A card the simulated reader holds in its field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +69,12 @@ pub enum SimCard {
         /// The 16-byte block 0.
         block0: [u8; 16],
     },
+    /// A FeliCa card known only by its IDm, as a reader emulation backed by an aimeio presents one: PMm
+    /// [`FELICA_IDM_PMM`], system `88B4`, and one block, IDm ‖ PMm, for every read.
+    FeliCaIdm {
+        /// IDm.
+        idm: [u8; 8],
+    },
     /// A store authentication card (`spec/libam/payment.md` 6): MIFARE Classic whose sectors 1 to 3 open with key
     /// A `thinca`; the reader detects its whole ID, the key diversifier is the last four bytes.
     Store {
@@ -87,7 +95,10 @@ impl SimCard {
 
     fn idm(&self) -> Option<[u8; 8]> {
         match self {
-            Self::FeliCaLite { idm, .. } | Self::FeliCaStandard { idm, .. } | Self::FeliCaLiteS { idm, .. } => {
+            Self::FeliCaLite { idm, .. }
+            | Self::FeliCaStandard { idm, .. }
+            | Self::FeliCaLiteS { idm, .. }
+            | Self::FeliCaIdm { idm } => {
                 Some(*idm)
             }
             _ => None,
@@ -97,6 +108,7 @@ impl SimCard {
     /// PMm byte 1 selects the chip class (E.4.2).
     fn pmm(&self) -> [u8; 8] {
         let class = match self {
+            Self::FeliCaIdm { .. } => return FELICA_IDM_PMM,
             Self::FeliCaLiteS { .. } => 0xF1,
             Self::FeliCaStandard { .. } => 0x01,
             _ => 0xF0,
@@ -174,11 +186,20 @@ struct State {
     led_board: bool,
     fail_open: bool,
     com: u16,
+    led: [u8; 3],
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { port: PortState::default(), log: Vec::new(), generation: 1, led_board: true, fail_open: false, com: 0 }
+        Self {
+            port: PortState::default(),
+            log: Vec::new(),
+            generation: 1,
+            led_board: true,
+            fail_open: false,
+            com: 0,
+            led: [0; 3],
+        }
     }
 }
 
@@ -235,6 +256,11 @@ impl SimAimeReader {
     pub fn requests(&self) -> Vec<SimRequest> {
         self.0.borrow().log.clone()
     }
+
+    /// The colour of the last LED colour frame, `[R, G, B]`; black before the first.
+    pub fn led_colour(&self) -> [u8; 3] {
+        self.0.borrow().led
+    }
 }
 
 impl SerialDevice for SimAimeReader {
@@ -260,6 +286,37 @@ impl SerialDevice for SimAimeReader {
     }
 }
 
+/// The answer of a [`SimCard::FeliCaIdm`] card to a FeliCa frame: `(response code, body)`.
+fn felica_idm_answer(idm: [u8; 8], frame: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let command = frame[1];
+    if command != 0x00 && frame.get(2..10)? != idm {
+        return None;
+    }
+    let mut body = idm.to_vec();
+    match command {
+        0x00 => {
+            let system = frame.get(2..4)?;
+            if system != [0xFF, 0xFF] && system != [0x88, 0xB4] {
+                return None;
+            }
+            body.extend_from_slice(&FELICA_IDM_PMM);
+            if frame.get(4) == Some(&1) {
+                body.extend_from_slice(&[0x88, 0xB4]);
+            }
+        }
+        0x06 => {
+            body.extend_from_slice(&[0, 0, 1]);
+            body.extend_from_slice(&idm);
+            body.extend_from_slice(&FELICA_IDM_PMM);
+        }
+        0x08 => body.extend_from_slice(&[0, 0]),
+        0x0C => body.extend_from_slice(&[1, 0x88, 0xB4]),
+        0xA4 => body.push(0),
+        _ => return None,
+    }
+    Some((command + 1, body))
+}
+
 /// The answer of the card to a FeliCa through frame (`IDm | len code IDm params`); `None` when the frame is not for
 /// this card or not understood.
 fn felica_answer(card: &SimCard, port_rc: &mut [u8; 16], payload: &[u8]) -> Option<Vec<u8>> {
@@ -273,6 +330,9 @@ fn felica_answer(card: &SimCard, port_rc: &mut [u8; 16], payload: &[u8]) -> Opti
         out.extend_from_slice(body);
         out
     };
+    if matches!(card, SimCard::FeliCaIdm { .. }) {
+        return felica_idm_answer(idm, frame).map(|(code, body)| with_len(code, &body));
+    }
     let params = frame.get(10..).unwrap_or(&[]);
     match frame[1] {
         0x00 => {
@@ -470,7 +530,13 @@ impl State {
                 port.fw_blocks += 1;
                 Some((if port.fw_blocks == 48 { 8 } else { 0 }, Vec::new()))
             }
-            cmd::LED_BOOT | cmd::LED_DATA | cmd::LED_COLOUR | cmd::LED_BLINK => ok(Vec::new()),
+            cmd::LED_COLOUR => {
+                if let &[r, g, b, ..] = payload {
+                    self.led = [r, g, b];
+                }
+                ok(Vec::new())
+            }
+            cmd::LED_BOOT | cmd::LED_DATA | cmd::LED_BLINK => ok(Vec::new()),
             _ => refuse,
         }
     }
