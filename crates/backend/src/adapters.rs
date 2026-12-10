@@ -132,8 +132,11 @@ pub trait Adapters: Send + Sync + fmt::Debug {
     /// reported before this lived on the adapter interface.
     fn local_address(&self) -> Option<Ipv4Addr>;
 
-    /// Whether the OS can select a route to destination zero from this source (`GetBestRoute` in ALL.Net).
     fn route_ready(&self, source: Ipv4Addr) -> bool;
+
+    fn linkup_speed(&self, _id: &AdapterId) -> Option<u64> {
+        None
+    }
 }
 
 /// No adapter enumeration: no adapter, no read-back, no configuration.

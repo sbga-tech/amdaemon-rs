@@ -89,7 +89,7 @@ pub(crate) struct NetworkCtrl {
 impl NetworkCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
         Self {
-            snapshot: client_snapshot!(ClientNetwork @ 0x1808),
+            snapshot: client_snapshot!(ClientNetwork @ 0x1888),
             executor: Executor::default(),
             blink_epoch: Instant::now(),
             blink_visible: true,
@@ -162,6 +162,15 @@ impl Network<'_> {
     /// WAN status. Direct-read inference from the DLL facade.
     pub fn is_wan_available(&self) -> bool {
         received!(self.client.server(), network).wan_available()
+    }
+    pub fn location_address_raw(&self) -> u32 {
+        received!(self.client.server(), network).location_address()
+    }
+    pub fn location_address(&self) -> Ipv4Addr {
+        Ipv4Addr::from(received!(self.client.server(), network).location_address().to_le_bytes())
+    }
+    pub fn linkup_speed(&self) -> u64 {
+        received!(self.client.server(), network).linkup_speed()
     }
     /// Published active property.
     pub fn property(&self) -> NetworkProperty<'_> {

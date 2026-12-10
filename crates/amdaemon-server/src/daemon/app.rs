@@ -23,13 +23,13 @@ use crate::manager::{FatalPolicy, Manager};
 
 /// `amdaemonExe Ver.91f83d14 Build:May 20 2024 11:28:48\n`: the banner printed first by `App::run`
 /// (`0x1405B2A79`), the console title (`0x140002A60`) and the hidden window's title.
-pub const BANNER: &str = "amdaemonExe Ver.91f83d14 Build:May 20 2024 11:28:48\n";
+pub const BANNER: &str = "amdaemonExe Ver.b9c97c81 Build:Jul 23 2026 02:46:28\n";
 
 /// Window class and application name passed to `Manager::initialize` (`0x1405B2A60`, `0x1405B2A48`).
 pub const APP_NAME: &str = "amdaemonExe";
 
 /// Application version passed to `Manager::initialize` (`0x1405B2A28`).
-pub const APP_VERSION: &str = "Ver.91f83d14";
+pub const APP_VERSION: &str = "Ver.b9c97c81";
 
 /// Frame rate without `-f`.
 const FRAME_RATE: i64 = 66;
@@ -660,7 +660,7 @@ mod tests {
         let (_, ticks) = ticks(&trace);
         let accepts = |tick: usize| ticks[tick].iter().filter(|line| line.ends_with(":accept")).count();
         assert_eq!(accepts(0), 0, "ServerData.bootClock (42) != ClientData echo (0)");
-        assert_eq!(accepts(1), 27, "the echo arrived with the second server exchange");
+        assert_eq!(accepts(1), 28, "the echo arrived with the second server exchange");
         assert_eq!(accepts(2), 1, "only Process is still ready after the state fell to 0");
     }
 
@@ -677,8 +677,8 @@ mod tests {
         let (_, ticks) = ticks(&trace);
         let tick = &ticks[0];
         let common = tick.iter().position(|line| line == "Common:update").expect("Common updated");
-        assert_eq!(tick[common + 1..common + 28], every("app_state(3)"));
-        assert_eq!(tick[common + 28], "SystemInfo:clear");
+        assert_eq!(tick[common + 1..common + 29], every("app_state(3)"));
+        assert_eq!(tick[common + 29], "SystemInfo:clear");
     }
 
     // ---- shutdown ---------------------------------------------------------------------------------------
@@ -764,7 +764,7 @@ mod tests {
         assert_eq!(count(&trace, "am.finalize"), 1);
     }
 
-    const TITLE: &str = "console.allocate(\"amdaemonExe Ver.91f83d14 Build:May 20 2024 11:28:48\\n\")";
+    const TITLE: &str = "console.allocate(\"amdaemonExe Ver.b9c97c81 Build:Jul 23 2026 02:46:28\\n\")";
 
     #[test]
     fn explicit_show_allocates_the_console_first_and_ignores_the_dongle() {

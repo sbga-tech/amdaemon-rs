@@ -55,8 +55,8 @@ pub struct PropertyBuffer {
     pub gateway: u32,
     /// Primary DNS.
     pub dns1: u32,
-    /// Secondary DNS.
     pub dns2: u32,
+    pub linkup_speed: u64,
 }
 
 impl PropertyBuffer {
@@ -188,7 +188,8 @@ fn id_of(adapter: &Adapter) -> AdapterId {
 /// Eth0's IP configuration read back (P.8). `Err` is the request result: -17 for a duplicate address, -1
 /// otherwise.
 fn read_property(adapters: &dyn Adapters, adapter: &Adapter) -> Result<PropertyBuffer, i32> {
-    let config = adapters.read(&id_of(adapter)).map_err(|_| -1)?;
+    let id = id_of(adapter);
+    let config = adapters.read(&id).map_err(|_| -1)?;
     if config.duplicate {
         return Err(-17);
     }
@@ -203,6 +204,7 @@ fn read_property(adapters: &dyn Adapters, adapter: &Adapter) -> Result<PropertyB
     property.gateway = config.gateway.map(word).unwrap_or(0);
     property.dns1 = config.dns.first().copied().map(word).unwrap_or(0);
     property.dns2 = config.dns.get(1).copied().map(word).unwrap_or(0);
+    property.linkup_speed = adapters.linkup_speed(&id).unwrap_or(0);
     Ok(property)
 }
 

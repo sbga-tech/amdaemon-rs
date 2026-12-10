@@ -127,7 +127,7 @@ pub struct ClientSequence<'b> {
 }
 
 server_block!(sequence, sequence_mut: ServerSequence, ServerSequenceRef, ServerSequenceMut @ 0x58);
-client_block!(sequence, sequence_mut: ClientSequence, ClientSequenceRef, ClientSequenceMut @ 0xBB8);
+client_block!(sequence, sequence_mut: ClientSequence, ClientSequenceRef, ClientSequenceMut @ 0xC38);
 
 /// `ipc::sequence::Task` (name table `0x1405EEF10` read by `0x14006D980`; values >= 6 have no name).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, TryFromPrimitive)]

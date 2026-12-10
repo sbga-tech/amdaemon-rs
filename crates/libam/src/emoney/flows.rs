@@ -165,6 +165,7 @@ impl EMoney {
             EMoneyEvent::PlaySound { .. } => app.play_sound_listener,
             EMoneyEvent::NotifyCancel { .. } => app.notify_cancel_listener,
             EMoneyEvent::HoldCard => app.hold_card_listener,
+            EMoneyEvent::DisplayQrCode { .. } => app.display_qr_code_listener,
         };
         if installed {
             self.events.push(event);
@@ -270,6 +271,12 @@ impl EMoney {
         {
             let path = path.filter(|path| !path.is_empty()).map(|path| path.encode_utf16().collect());
             self.emit(EMoneyEvent::PlaySound { path });
+        }
+        if let Some(path) = callbacks.pop_qr_code()
+            && cmd
+        {
+            let path = path.filter(|path| !path.is_empty()).map(|path| path.encode_utf16().collect());
+            self.emit(EMoneyEvent::DisplayQrCode { path });
         }
         let deal_id = callbacks.pop_deal_id();
         self.save_deal_info(cx, deal_id);
@@ -532,7 +539,7 @@ impl EMoney {
             if let Some(info) = &mut self.info {
                 info.remove_brand(brand);
             }
-            for entry in 0..9 {
+            for entry in 0..deal_log::BRAND_ENTRIES {
                 if deal_log::sdk_brand_of_entry(entry) == Some(brand) {
                     self.brands.set_flag(entry, FLAG_AUTH, false);
                 }
@@ -955,9 +962,9 @@ impl EMoney {
         let tasms = self.env.as_ref().is_some_and(|env| env.use_proxy);
         let url = self.service.settings.terminals_url.clone();
         let mut legacy = 0u32;
-        for entry in 0..9 {
+        for entry in 0..deal_log::BRAND_ENTRIES {
             let Some(brand) = deal_log::sdk_brand_of_entry(entry) else { continue };
-            let present = raw & (1 << brand) != 0;
+            let present = record.has_brand(brand);
             if let Some(bit) = deal_log::mask_bit_of_entry(entry).filter(|_| present) {
                 legacy |= 1 << bit;
             }

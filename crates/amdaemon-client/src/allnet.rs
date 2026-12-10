@@ -154,7 +154,7 @@ pub(crate) struct AccountingCtrl {
 impl AccountingCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
         Self {
-            snapshot: client_snapshot!(ClientAccounting @ 0xD00),
+            snapshot: client_snapshot!(ClientAccounting @ 0xD80),
             executor: Executor::default(),
             until_report: TimeSpan::from_micros(i64::MAX),
         }
@@ -678,11 +678,11 @@ impl WiFiUnit<'_> {
 #[derive(Debug)]
 pub(crate) struct AirCtrl {
     snapshot: BlockSnapshot,
-    executor: Executor<()>,
+    executor: Executor<u8>,
 }
 impl AirCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
-        Self { snapshot: client_snapshot!(ClientAir @ 0x1A64), executor: Executor::default() }
+        Self { snapshot: client_snapshot!(ClientAir @ 0x1AE4), executor: Executor::default() }
     }
     fn generation(&self) -> u32 {
         snapshot_ref!(ClientAir, self.snapshot).generation()
@@ -700,6 +700,7 @@ impl Controller for AirCtrl {
         let mut block = snapshot_mut!(ClientAir, self.snapshot);
         block.generation_mut().set(0).expect("integer field");
         block.task_mut().set(0).expect("integer field");
+        block.valid_mut().set(0).expect("integer field");
     }
     fn before_exchange(&mut self, io: &mut Io<'_>) {
         let response = received!(io.server, allnet_air).payload().response();
@@ -707,6 +708,7 @@ impl Controller for AirCtrl {
             let mut block = snapshot_mut!(ClientAir, self.snapshot);
             block.generation_mut().set(sent.generation).expect("integer field");
             block.task_mut().set(sent.request.task).expect("integer field");
+            block.valid_mut().set(sent.request.info).expect("integer field");
         }
         self.snapshot.restore(io.client);
     }
@@ -719,35 +721,41 @@ impl Controller for AirCtrl {
     }
 }
 
-/// ALL.Net Air's published state. The 2024 wire schema, not the DLL (which lacks Air), defines this view.
 #[derive(Debug)]
 pub struct Air<'a> {
     client: &'a mut Client,
 }
 impl Air<'_> {
-    /// Configured enabled flag.
     pub fn is_enabled(&self) -> bool {
         received!(self.client.server(), allnet_air).enabled()
     }
-    /// Raw state.
     pub fn state(&self) -> u32 {
         received!(self.client.server(), allnet_air).payload().state()
     }
-    /// Raw error.
-    pub fn error(&self) -> u32 {
-        received!(self.client.server(), allnet_air).payload().error()
+    pub fn activation_code(&self) -> u32 {
+        received!(self.client.server(), allnet_air).payload().activation_code()
     }
-    /// Published text.
+    pub fn status_code(&self) -> i32 {
+        received!(self.client.server(), allnet_air).payload().status_code()
+    }
     pub fn text(&self) -> &U16CStr {
         received!(self.client.server(), allnet_air).payload().text()
     }
-    /// Explicit Clear request. This target's daemon accepts the task but has no additional effect.
     pub fn clear(&mut self) -> bool {
         crate::error::or(self.try_clear(), false)
     }
 
     fn try_clear(&mut self) -> Result<bool, Error> {
-        let state = self.client.controllers.air.executor.enqueue(0, ());
+        let state = self.client.controllers.air.executor.enqueue(0, 0);
+        self.client.execute_blocking(ControllerId::Air, state, |c| &mut c.air.executor)
+    }
+
+    pub fn validate(&mut self, valid: bool) -> bool {
+        crate::error::or(self.try_validate(valid), false)
+    }
+
+    fn try_validate(&mut self, valid: bool) -> Result<bool, Error> {
+        let state = self.client.controllers.air.executor.enqueue(1, u8::from(valid));
         self.client.execute_blocking(ControllerId::Air, state, |c| &mut c.air.executor)
     }
 }

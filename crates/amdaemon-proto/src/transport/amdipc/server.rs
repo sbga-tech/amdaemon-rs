@@ -187,7 +187,7 @@ mod tests {
     }
 
     /// Offset of `ServerData.process.bootClock`.
-    const BOOT_CLOCK_OFFSET: usize = 0x38C8;
+    const BOOT_CLOCK_OFFSET: usize = 0x51D8;
 
     /// Writes the process boot clock (`ServerData+0x38C8`) through its checked block.
     fn set_boot_clock(server: &mut ServerImage, clock: i64) {

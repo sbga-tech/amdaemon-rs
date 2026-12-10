@@ -148,7 +148,14 @@ pub trait NetworkPort {
     /// `isWanAvailable` of the active manager (`0x140217220`).
     fn is_wan_available(&self) -> bool;
 
-    /// Drains the `onTestEvent` calls libam made since the last call (they fire inside `Manager::execute`).
+    fn linkup_speed(&self) -> u64 {
+        0
+    }
+
+    fn location_address(&self) -> u32 {
+        0
+    }
+
     fn take_test_events(&mut self) -> Vec<NetworkTestEvent>;
 }
 
@@ -234,6 +241,14 @@ impl NetworkPort for NetworkHandle {
     /// slot 6); the ALL.Net manager reports a good authentication.
     fn is_wan_available(&self) -> bool {
         self.0.read(|core| core.config.allnet_auth.enable && core.allnet.is_wan_available())
+    }
+
+    fn linkup_speed(&self) -> u64 {
+        self.0.read(|core| core.network.linkup_speed())
+    }
+
+    fn location_address(&self) -> u32 {
+        self.0.read(|core| core.network.location_address())
     }
 
     fn take_test_events(&mut self) -> Vec<NetworkTestEvent> {

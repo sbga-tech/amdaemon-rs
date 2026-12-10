@@ -589,7 +589,7 @@ mod tests {
 
         assert!(rig.arcade.manager().debug_dump(), "the Manager's own config callback ran first");
         let seen: Vec<bool> = rig.probes.iter().flat_map(|probe| probe.debug_dump_seen.borrow().clone()).collect();
-        assert_eq!(seen, [true; 27], "debugDump is set before any registrant sees the config");
+        assert_eq!(seen, [true; 28], "debugDump is set before any registrant sees the config");
 
         let results = rig.handles.cabinet_results.borrow();
         let (accepted, config) = &results[0];
@@ -665,7 +665,7 @@ mod tests {
         rig.dispatch(vec![cabinet(Some(1), Some(1))]);
 
         assert!(rig.hook("app_config").is_empty());
-        assert_eq!(rig.hook("process_config").len(), 27);
+        assert_eq!(rig.hook("process_config").len(), 28);
         let results = rig.handles.cabinet_results.borrow();
         let (accepted, config) = &results[0];
         assert!(!accepted);
@@ -708,7 +708,7 @@ mod tests {
         rig.dispatch(vec![cabinet(Some(1), Some(1))]);
 
         assert!(rig.handles.cabinet_results.borrow()[0].0);
-        assert_eq!(rig.hook("app_config").len(), 27);
+        assert_eq!(rig.hook("app_config").len(), 28);
         assert_eq!(rig.arcade.log().priority(), 2);
         assert_eq!(std::fs::read_dir(&base).expect("the directory was created").count(), 1);
         let _ = std::fs::remove_dir_all(&base);

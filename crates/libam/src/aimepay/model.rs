@@ -20,10 +20,8 @@ pub const ITEM_RING: usize = 20;
 
 /// Longest store / company code (`wchar[11]`).
 pub const CODE_LEN: usize = 10;
-/// Longest store name (`wchar[21]`).
-pub const STORE_NAME_LEN: usize = 20;
-/// Longest company name (`wchar[41]`).
-pub const COMPANY_NAME_LEN: usize = 40;
+pub const STORE_NAME_LEN: usize = 60;
+pub const COMPANY_NAME_LEN: usize = 120;
 
 /// `am::aimepay::Location` (`payment.apmgr.rec.location`): four strings, all non-empty for a valid location.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,8 +59,8 @@ impl Location {
     pub fn to_api(&self) -> AimePayLocation {
         AimePayLocation {
             valid: self.is_complete(),
-            name: (!self.store_name.is_empty()).then(|| wide_array::<21>(&self.store_name)),
-            company_name: (!self.company_name.is_empty()).then(|| wide_array::<41>(&self.company_name)),
+            name: (!self.store_name.is_empty()).then(|| wide_array::<61>(&self.store_name)),
+            company_name: (!self.company_name.is_empty()).then(|| wide_array::<121>(&self.company_name)),
         }
     }
 }

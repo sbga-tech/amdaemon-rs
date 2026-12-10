@@ -1133,13 +1133,13 @@ mod tests {
         let mut port = FakePort::new(&libam);
         port.activated = AimePayLocation {
             valid: true,
-            name: Some(wide(&"n".repeat(30))),
-            company_name: Some(wide(&"c".repeat(60))),
+            name: Some(wide(&"n".repeat(70))),
+            company_name: Some(wide(&"c".repeat(130))),
         };
         port.current = AimePayLocation { valid: false, name: None, company_name: None };
         let mut controller = AimePayController::new(Box::new(port));
         let mut harness = Harness::running();
-        let stale = fit_wide_str("stale", 21);
+        let stale = fit_wide_str("stale", 61);
         let stale_location = ServerLocationPatch { name: Some(&stale), ..Default::default() };
         let mut aime_pay = harness.server.aime_pay_mut();
         aime_pay.current_location_mut().copy_from(&stale_location).expect("fitted name");
@@ -1151,8 +1151,8 @@ mod tests {
 
         let aime_pay = harness.server.aime_pay();
         assert!(aime_pay.activated_location().valid());
-        assert_eq!(text(aime_pay.activated_location().name()), "n".repeat(20));
-        assert_eq!(text(aime_pay.activated_location().company_name()), "c".repeat(40));
+        assert_eq!(text(aime_pay.activated_location().name()), "n".repeat(60));
+        assert_eq!(text(aime_pay.activated_location().company_name()), "c".repeat(120));
         assert!(!aime_pay.current_location().valid());
         assert_eq!(
             (aime_pay.current_location().name().len(), aime_pay.current_location().company_name().len()),

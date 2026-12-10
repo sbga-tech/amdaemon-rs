@@ -162,7 +162,7 @@ mod tests {
     use crate::controllers::controller::testing::{Harness, buffer, civil};
 
     /// `ServerData` offset of the Auth block.
-    const BLOCK: usize = 0x4BE0;
+    const BLOCK: usize = 0x6500;
     /// Size of the Auth block.
     const BLOCK_SIZE: usize = 0xAD0;
     /// Block offset of `location_name`.

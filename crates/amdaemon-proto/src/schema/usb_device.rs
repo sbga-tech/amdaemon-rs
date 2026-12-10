@@ -98,8 +98,8 @@ pub struct ClientUsbDevice {
     pub info: ClientReconnectInfo,
 }
 
-server_block!(usb_device, usb_device_mut: ServerUsbDevice, ServerUsbDeviceRef, ServerUsbDeviceMut @ 0x4794);
-client_block!(usb_device, usb_device_mut: ClientUsbDevice, ClientUsbDeviceRef, ClientUsbDeviceMut @ 0x161C);
+server_block!(usb_device, usb_device_mut: ServerUsbDevice, ServerUsbDeviceRef, ServerUsbDeviceMut @ 0x60AC);
+client_block!(usb_device, usb_device_mut: ClientUsbDevice, ClientUsbDeviceRef, ClientUsbDeviceMut @ 0x169C);
 
 impl ClientUsbDeviceRef<'_> {
     /// The request's task, `None` for an unknown value (the request fails).

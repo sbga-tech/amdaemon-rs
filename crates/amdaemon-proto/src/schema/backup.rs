@@ -14,8 +14,7 @@ use zero_schema::zero;
 use crate::schema::shared::Response;
 use crate::schema::{client_block, server_block};
 
-/// Capacity of every record array of the protocol (`Backup::setupRecords` rejects more, `0x14006E0A0`).
-pub const MAX_RECORDS: usize = 64;
+pub const MAX_RECORDS: usize = 80;
 
 /// `ServerData.backup`: the shared response, then the per-record load statuses of the last Setup
 /// (`ipc::backup::ServerResponse`).
@@ -37,9 +36,7 @@ pub struct ClientBackup<'b> {
     pub generation: u32,
     /// Raw [`BackupTask`]; any value other than Setup/Write fails the request with libam code 5.
     pub task: u32,
-    /// `ClientInfo` union (`0x210`, the `Setup` arm is its largest member), decoded by the
-    /// [`ClientBackupRef`] payload accessors.
-    pub info: &'b [u8; 0x210],
+    pub info: &'b [u8; 0x290],
 }
 
 /// Client block placement: `ClientData+0x0`.
@@ -164,11 +161,11 @@ impl<'w> ClientBackupRef<'w> {
 }
 
 const _: () = {
-    assert!(ServerBackup::SCHEMA_SIZE == 0x108);
-    assert!(ClientBackup::SCHEMA_SIZE == 0x218);
-    assert!(SetupInfo::SCHEMA_SIZE == 0x210);
+    assert!(ServerBackup::SCHEMA_SIZE == 0x148);
+    assert!(ClientBackup::SCHEMA_SIZE == 0x298);
+    assert!(SetupInfo::SCHEMA_SIZE == 0x290);
     assert!(SetupRecord::SCHEMA_SIZE == 0x8);
-    assert!(WriteInfo::SCHEMA_SIZE == 0x104);
+    assert!(WriteInfo::SCHEMA_SIZE == 0x144);
     assert!(SETUP_GAME_ID_OFFSET == 0x8);
     assert!(SETUP_RECORDS_OFFSET == 0x18);
     assert!(WRITE_INDICES_OFFSET == 0xC);

@@ -29,7 +29,7 @@ use crate::received::received;
 use crate::request::{Executor, RequestState};
 
 /// The library's own version string (`Core::getLibraryVersion`).
-pub const LIBRARY_VERSION: &str = "amdaemonLib Ver.91f83d14 Build:May 20 2024 11:25:02";
+pub const LIBRARY_VERSION: &str = "amdaemonLib Ver.b9c97c81 Build:Jul 23 2026 02:45:14";
 
 /// The game's connection to amdaemon and every facade of the library.
 ///

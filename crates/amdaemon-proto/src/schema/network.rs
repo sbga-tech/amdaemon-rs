@@ -105,8 +105,9 @@ pub struct ServerNetwork<'b> {
     pub lan_available: bool,
     /// `isLocationLanAvailable` snapshot (item 3 Done).
     pub location_lan_available: bool,
-    /// `isWanAvailable` snapshot (item 5 Done).
     pub wan_available: bool,
+    pub location_address: u32,
+    pub linkup_speed: u64,
 }
 
 /// `ClientData.network`: `ipc::network::ClientRequest`.
@@ -119,8 +120,8 @@ pub struct ClientNetwork {
     pub task: u32,
 }
 
-server_block!(network, network_mut: ServerNetwork, ServerNetworkRef, ServerNetworkMut @ 0x38D0);
-client_block!(network, network_mut: ClientNetwork, ClientNetworkRef, ClientNetworkMut @ 0x1808);
+server_block!(network, network_mut: ServerNetwork, ServerNetworkRef, ServerNetworkMut @ 0x51E0);
+client_block!(network, network_mut: ClientNetwork, ClientNetworkRef, ClientNetworkMut @ 0x1888);
 
 /// `ipc::network::Task` (name table `0x1405EEEE8`): only `TestStart` exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, TryFromPrimitive)]
@@ -141,6 +142,6 @@ const _: () = {
     assert!(ServerTestItem::SCHEMA_SIZE == 0xC);
     assert!(ServerTest::SCHEMA_SIZE == 0x220);
     assert!(ServerProperty::SCHEMA_SIZE == 0x18);
-    assert!(ServerNetwork::SCHEMA_SIZE == 0x470);
+    assert!(ServerNetwork::SCHEMA_SIZE == 0x478);
     assert!(ClientNetwork::SCHEMA_SIZE == 0x8);
 };

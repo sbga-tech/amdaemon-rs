@@ -17,7 +17,9 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Shutdown::{EWX_FORCE, EWX_REBOOT, ExitWindowsEx};
 use windows_sys::Win32::System::SystemInformation::{SetLocalTime, SetSystemTime};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows_sys::Win32::System::Time::{SetTimeZoneInformation, TIME_ZONE_INFORMATION};
+use windows_sys::Win32::System::Time::{
+    DYNAMIC_TIME_ZONE_INFORMATION, SetDynamicTimeZoneInformation, SetTimeZoneInformation, TIME_ZONE_INFORMATION,
+};
 use windows_sys::Win32::System::WindowsProgramming::GetComputerNameA;
 
 use crate::clock::WallTime;
@@ -177,5 +179,20 @@ impl SystemActions for WindowsSystem {
 
     fn env_var(&self, name: &str) -> Option<String> {
         std::env::var(name).ok()
+    }
+
+    fn set_dynamic_time_zone_by_name(&mut self, key_name: &str) -> Result<(), SystemError> {
+        self.prepare_time_zone()?;
+        let mut info: DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
+        for (slot, unit) in info.TimeZoneKeyName.iter_mut().take(127).zip(key_name.encode_utf16()) {
+            *slot = unit;
+        }
+        let res = if unsafe { SetDynamicTimeZoneInformation(&info) } == 0 {
+            Err(SystemError::Failed(last_error()))
+        } else {
+            Ok(())
+        };
+        self.finish_time_zone();
+        res
     }
 }

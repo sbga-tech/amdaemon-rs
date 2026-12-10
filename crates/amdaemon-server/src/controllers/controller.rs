@@ -76,17 +76,15 @@ pub enum ControllerId {
     Aime,
     /// `App+0xF30`.
     EMoney,
-    /// `App+0x1040`.
     AimePay,
-    /// `App+0x10F0`.
+    EPayment,
     AbaasLog,
-    /// `App+0x1170`.
     Apm,
 }
 
 impl ControllerId {
     /// All controllers in registry (construction, tick and busy-scan) order.
-    pub const ORDER: [Self; 27] = [
+    pub const ORDER: [Self; 28] = [
         Self::Process,
         Self::Common,
         Self::SystemInfo,
@@ -112,6 +110,7 @@ impl ControllerId {
         Self::Aime,
         Self::EMoney,
         Self::AimePay,
+        Self::EPayment,
         Self::AbaasLog,
         Self::Apm,
     ];

@@ -78,7 +78,7 @@ pub struct ServerAuth<'b> {
     pub last_auth_time: i64,
 }
 
-server_block!(allnet_auth, allnet_auth_mut: ServerAuth, ServerAuthRef, ServerAuthMut @ 0x4BE0);
+server_block!(allnet_auth, allnet_auth_mut: ServerAuth, ServerAuthRef, ServerAuthMut @ 0x6500);
 
 // ---------------------------------------------------------------------------------------------
 // Accounting: ServerData+0x0 (0x58) and ClientData+0xD00 (0x110)
@@ -184,7 +184,7 @@ pub struct ClientAccounting<'b> {
 }
 
 client_block!(
-    allnet_accounting, allnet_accounting_mut: ClientAccounting, ClientAccountingRef, ClientAccountingMut @ 0xD00
+    allnet_accounting, allnet_accounting_mut: ClientAccounting, ClientAccountingRef, ClientAccountingMut @ 0xD80
 );
 
 /// `NearFull` payload (`ClientAccountingNearFullInfo`, 1 byte): libam receives `enable != 0`.
@@ -298,61 +298,50 @@ pub struct ServerWiFi<'b> {
     pub units: [ServerWiFiUnit<'b>; MAX_WIFI_UNITS],
 }
 
-server_block!(allnet_wifi, allnet_wifi_mut: ServerWiFi, ServerWiFiRef, ServerWiFiMut @ 0x47FC);
+server_block!(allnet_wifi, allnet_wifi_mut: ServerWiFi, ServerWiFiRef, ServerWiFiMut @ 0x6118);
 
 // ---------------------------------------------------------------------------------------------
 // Air: ServerData+0x47A4 (0x58) and ClientData+0x1A64 (0x8)
 // ---------------------------------------------------------------------------------------------
 
-/// `ClientAirRequest.task` (table `0x1405EEE18`, enum name inferred): the only known value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, TryFromPrimitive)]
 #[repr(u32)]
 pub enum AirTask {
-    /// Clear: accepted, but without any effect in this build.
     Clear = 0,
+    Validation = 1,
 }
 
-/// `ipc::allnet::ServerAirData` (`ServerData+0x47A8`, `0x54` bytes): the executor response root.
 #[zero(endian = "little")]
 #[derive(Debug)]
 pub struct ServerAirData<'b> {
-    /// Executor response.
     pub response: Response,
-    /// `0` after clear, `1` while Air is enabled.
     pub state: u32,
-    /// `0` after clear, `4` while Air is enabled.
-    pub error: u32,
-    /// Empty after clear, 32 × `X` while Air is enabled.
+    pub activation_code: u32,
+    pub status_code: i32,
     #[zero(capacity = 33)]
     pub text: &'b U16CStr,
 }
 
-/// `ServerData` Air block: the config-derived flag plus the payload.
 #[zero(endian = "little")]
 #[derive(Debug)]
 pub struct ServerAir<'b> {
-    /// `process::Config.allnet_air.enable`, stored by the AirController's config observer.
     pub enabled: bool,
-    /// Payload and executor response.
     pub payload: ServerAirData<'b>,
 }
 
-server_block!(allnet_air, allnet_air_mut: ServerAir, ServerAirRef, ServerAirMut @ 0x47A4);
+server_block!(allnet_air, allnet_air_mut: ServerAir, ServerAirRef, ServerAirMut @ 0x60BC);
 
-/// `ipc::allnet::ClientAirRequest` (`ClientData+0x1A64`, `8` bytes).
 #[zero(endian = "little")]
 #[derive(Debug)]
 pub struct ClientAir {
-    /// Request generation (`requestId` in the spec).
     pub generation: u32,
-    /// Raw [`AirTask`].
     pub task: u32,
+    pub valid: u8,
 }
 
-client_block!(allnet_air, allnet_air_mut: ClientAir, ClientAirRef, ClientAirMut @ 0x1A64);
+client_block!(allnet_air, allnet_air_mut: ClientAir, ClientAirRef, ClientAirMut @ 0x1AE4);
 
 impl ClientAirRef<'_> {
-    /// The request's task, `None` for an unknown value (the request fails).
     pub fn task_kind(&self) -> Option<AirTask> {
         AirTask::try_from(self.task()).ok()
     }
@@ -363,6 +352,6 @@ const _: () = {
     assert!(ServerAccounting::SCHEMA_SIZE == 0x58);
     assert!(ClientAccounting::SCHEMA_SIZE == 0x110);
     assert!(ServerWiFi::SCHEMA_SIZE == 0x3DC);
-    assert!(ServerAir::SCHEMA_SIZE == 0x58);
-    assert!(ClientAir::SCHEMA_SIZE == 0x8);
+    assert!(ServerAir::SCHEMA_SIZE == 0x5C);
+    assert!(ClientAir::SCHEMA_SIZE == 0xC);
 };

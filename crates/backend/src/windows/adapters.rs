@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use netdev::interface::state::OperState;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetBestRoute, GetUnicastIpAddressEntry, MIB_IPFORWARDROW, MIB_UNICASTIPADDRESS_ROW,
+    GetBestRoute, GetIfEntry2, GetUnicastIpAddressEntry, MIB_IF_ROW2, MIB_IPFORWARDROW, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, IpDadStateDuplicate, SOCKADDR_IN};
 
@@ -181,7 +181,12 @@ impl Adapters for WindowsAdapters {
 
     fn route_ready(&self, source: Ipv4Addr) -> bool {
         let mut route = MIB_IPFORWARDROW::default();
-        // SAFETY: the output row is writable and the source is in the IPv4 byte order the API expects.
         unsafe { GetBestRoute(0, u32::from_ne_bytes(source.octets()), &mut route) == ERROR_SUCCESS }
+    }
+
+    fn linkup_speed(&self, id: &AdapterId) -> Option<u64> {
+        let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+        row.InterfaceIndex = id.index;
+        (unsafe { GetIfEntry2(&mut row) } == ERROR_SUCCESS).then_some(row.TransmitLinkSpeed)
     }
 }

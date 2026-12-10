@@ -53,8 +53,8 @@ pub struct ClientApm<'b> {
     pub info: &'b [u8; 0x10],
 }
 
-server_block!(apm, apm_mut: ServerApm, ServerApmRef, ServerApmMut @ 0x9020);
-client_block!(apm, apm_mut: ClientApm, ClientApmRef, ClientApmMut @ 0x1A6C);
+server_block!(apm, apm_mut: ServerApm, ServerApmRef, ServerApmMut @ 0xA940);
+client_block!(apm, apm_mut: ClientApm, ClientApmRef, ClientApmMut @ 0x1AF0);
 
 /// `ipc::apm::Task` (name table `0x1405EEE20`); values `>= 2` are rejected at accept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, TryFromPrimitive)]

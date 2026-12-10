@@ -432,7 +432,7 @@ mod tests {
         slot.controller_mut().clear_server_data(&mut harness.ctx());
 
         // `ServerData.common.language` (block `0x902C`, field `+0x04`), read raw to see behind the terminator.
-        let field = &harness.server.bytes()[0x9030..0x9030 + 2 * 15];
+        let field = &harness.server.bytes()[0xA950..0xA950 + 2 * 15];
         let units: Vec<u16> = field.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
         let text = |s: &str| s.encode_utf16().collect::<Vec<_>>();
         assert_eq!(&units[..3], &text("ja\0")[..]);

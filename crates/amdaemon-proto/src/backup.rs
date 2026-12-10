@@ -29,8 +29,7 @@ use crate::shared_memory::SharedMemory;
 
 /// Most records a Setup can describe (`0x40`).
 pub use crate::schema::backup::MAX_RECORDS;
-/// Size of the protected header region (`(0x104 + 19) & !15`).
-pub const HEADER_LEN: usize = 0x110;
+pub const HEADER_LEN: usize = 0x150;
 /// Size of the CRC-covered header content: `record_count` plus `sizes[64]`.
 const HEADER_BODY_LEN: usize = 4 + 4 * MAX_RECORDS;
 /// Prefix of the section name (`0x1405EFB18`).
@@ -397,21 +396,20 @@ mod tests {
         let plain = xor(&payload(&platform, 0, HEADER_LEN));
         assert_eq!(plain[4..8], 3u32.to_le_bytes());
         assert_eq!(plain[8..20], [0, 1, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(u32::from_le_bytes(plain[..4].try_into().unwrap()), crc32fast::hash(&plain[4..0x108]));
+        assert_eq!(u32::from_le_bytes(plain[..4].try_into().unwrap()), crc32fast::hash(&plain[4..4 + HEADER_BODY_LEN]));
 
         let data0: Vec<u8> = (0..0x100).map(|i| i as u8).collect();
         let data1 = [0xAB; 0x20];
         assert!(backup.set_record(0, &data0));
         assert!(backup.set_record(1, &data1));
         assert!(backup.set_record(2, &[]));
-        // Slots of 0x110, 0x30 and 0x10 bytes at body offsets 0, 0x110, 0x140 (payload 0x110 + ...).
-        let slot0 = xor(&payload(&platform, 0x110, 0x110));
+        let slot0 = xor(&payload(&platform, HEADER_LEN, 0x110));
         assert_eq!(slot0[..4], crc32fast::hash(&data0).to_le_bytes());
         assert_eq!(slot0[4..0x104], data0[..]);
-        let slot1 = xor(&payload(&platform, 0x220, 0x30));
+        let slot1 = xor(&payload(&platform, HEADER_LEN + 0x110, 0x30));
         assert_eq!(slot1[..4], crc32fast::hash(&data1).to_le_bytes());
         assert_eq!(slot1[4..0x24], data1);
-        let slot2 = xor(&payload(&platform, 0x250, 0x10));
+        let slot2 = xor(&payload(&platform, HEADER_LEN + 0x140, 0x10));
         assert_eq!(slot2[..4], 0u32.to_le_bytes(), "crc of the empty payload");
     }
 
@@ -432,8 +430,8 @@ mod tests {
         // Flip one payload bit behind the backup's back.
         let mut section = platform.open_section(SECTION).unwrap();
         let mut byte = [0u8; 1];
-        assert!(section.read(8 + 0x110 + 10, &mut byte));
-        assert!(section.write(8 + 0x110 + 10, &[byte[0] ^ 1]));
+        assert!(section.read(8 + HEADER_LEN + 10, &mut byte));
+        assert!(section.write(8 + HEADER_LEN + 10, &[byte[0] ^ 1]));
         assert!(!backup.get_record(0, &mut out));
 
         // Larger destination buffers are fine, smaller ones are refused.
@@ -512,7 +510,7 @@ mod tests {
         let platform = platform();
         let mut first = backup(&platform);
         assert!(first.create(0, 2048));
-        forge_header(&platform, 65, &[]);
+        forge_header(&platform, (MAX_RECORDS + 1) as u32, &[]);
         let mut again = backup(&platform);
         assert!(!again.create(0, 2048));
         assert!(!again.open(0));

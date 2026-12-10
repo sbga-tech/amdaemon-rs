@@ -193,7 +193,7 @@ mod tests {
     use crate::controllers::controller::testing::{Harness, buffer};
 
     // `ServerData.systemInfo` (`+0x9050`, `0x49C` bytes) and the fields read raw below.
-    const BLOCK: usize = 0x9050;
+    const BLOCK: usize = 0xA970;
     const SIZE: usize = 0x49C;
     const PAD_03A: usize = 0x03A;
     const KEYCHIP_ID: usize = 0x040;

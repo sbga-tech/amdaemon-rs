@@ -16,9 +16,8 @@ pub struct ResultRecord {
     pub sdk_brand: u32,
     /// `+0x08` text (deal number).
     pub text: String,
-    /// `+0x4C` brand mask, bit n = Thinca brand n.
     pub brand_mask: u32,
-    /// `+0x50` the deal.
+    pub brands: Vec<u32>,
     pub deal: EMoneyDealInfo,
     /// `+0xD8` a detail record was present, i.e. a deal exists.
     pub has_deal: bool,
@@ -36,11 +35,15 @@ impl ResultRecord {
             sdk_brand: 0,
             text: String::new(),
             brand_mask: 0,
+            brands: Vec::new(),
             deal: crate::emoney::deal_log::empty_deal(),
             has_deal: false,
             cash: false,
             idm: [0; 8],
         }
+    }
+    pub fn has_brand(&self, sdk_brand: u32) -> bool {
+        (sdk_brand < 32 && self.brand_mask & (1 << sdk_brand) != 0) || self.brands.contains(&sdk_brand)
     }
 
     /// The record builder `0x140268780`; the SDK adapter already captured any local-time fallback at receipt.
@@ -51,6 +54,7 @@ impl ResultRecord {
         record.text = result.text.chars().take(15).collect();
         // The text of the result is the deal number of the DealInfo (`0x140268780`).
         crate::emoney::deal_log::set_deal_number(&mut record.deal, &record.text);
+        record.brands = result.brands.clone();
         for &brand in result.brands.iter().filter(|&&brand| brand < 32) {
             record.brand_mask |= 1 << brand;
         }

@@ -24,7 +24,7 @@ use crate::snapshot::{BlockSnapshot, client_snapshot, snapshot_mut, snapshot_ref
 pub(crate) type ProcessInfo = Info<INFO_LEN>;
 
 /// `ClientData` offset of the Process block.
-const CLIENT_OFFSET: usize = 0x1A28;
+const CLIENT_OFFSET: usize = 0x1AA8;
 /// Size of the request info union.
 const INFO_LEN: usize = 32;
 

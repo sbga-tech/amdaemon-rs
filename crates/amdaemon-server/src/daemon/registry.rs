@@ -25,6 +25,7 @@ use crate::controllers::common::CommonController;
 use crate::controllers::controller::Controller;
 use crate::controllers::credit::CreditController;
 use crate::controllers::emoney::EMoneyController;
+use crate::controllers::epayment::EPaymentController;
 use crate::controllers::error::ErrorController;
 use crate::controllers::input::InputController;
 use crate::controllers::jvs::JvsController;
@@ -106,6 +107,7 @@ impl AppServices {
             Box::new(AimeController::new(aime)),
             Box::new(EMoneyController::new(emoney)),
             Box::new(AimePayController::new(aime_pay)),
+            Box::new(EPaymentController::new()),
             Box::new(LogController::new(abaas_log)),
             Box::new(ApmController::new(apm)),
         ];

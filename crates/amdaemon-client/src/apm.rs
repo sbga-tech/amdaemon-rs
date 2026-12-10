@@ -22,7 +22,7 @@ pub(crate) struct ApmCtrl {
 }
 impl ApmCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
-        Self { snapshot: client_snapshot!(ClientApm @ 0x1A6C), executor: Executor::default() }
+        Self { snapshot: client_snapshot!(ClientApm @ 0x1AF0), executor: Executor::default() }
     }
     fn generation(&self) -> u32 {
         snapshot_ref!(ClientApm, self.snapshot).generation()

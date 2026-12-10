@@ -105,7 +105,7 @@ pub(crate) struct ErrorCtrl {
 impl ErrorCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
         Self {
-            snapshot: client_snapshot!(ClientError @ 0x1A58),
+            snapshot: client_snapshot!(ClientError @ 0x1AD8),
             executor: Executor::default(),
             current: [0; 52],
             watchdog_alarm: false,

@@ -7,7 +7,7 @@
 //! The release build refuses `allnet_air.enable = true` at config load (spec `controllers/allnet.md`
 //! §5.6), which this crate leaves to the config loader (evidence ids `allnet.air.*`).
 
-use libam::allnet::AirPort;
+use libam::allnet::{AirEvent, AirPort};
 
 use crate::executor::{RequestExecutor, RequestState};
 use crate::manager::Manager;
@@ -17,20 +17,12 @@ use amdaemon_proto::schema::text::fit_wide;
 use crate::controllers::controller::{Controller, ControllerId, Ctx, commit_check};
 use libam::config::ProcessConfig;
 
-/// Header of the request trace.
 const TRACE_HEADER: &str = "ALL.Net Air - task: ";
-/// Label of the only task in the request logger's string table (`0x1405EEE18`).
-const CLEAR_LABEL: &str = "Clear";
-/// `ServerAirData.state` while Air is enabled.
-const ENABLED_STATE: u32 = 1;
-/// `ServerAirData.error` while Air is enabled.
-const ENABLED_ERROR: u32 = 4;
-/// `ServerAirData.text` while Air is enabled: 32 × `L'X'`.
-const ENABLED_TEXT: [u16; 32] = [b'X' as u16; 32];
 
-/// `AirController`.
 pub struct AirController {
+    port: Box<dyn AirPort>,
     executor: RequestExecutor,
+    last_task_state: RequestState,
 }
 
 impl std::fmt::Debug for AirController {
@@ -40,45 +32,65 @@ impl std::fmt::Debug for AirController {
 }
 
 impl AirController {
-    /// Constructs the controller (ctor `0x14004FE10`): idle executor, acceptor = `accept_task`, checker
-    /// = constant `Succeeded`. The config observer is delivered through
-    /// [`Controller::on_process_config`].
-    pub fn new(_port: Box<dyn AirPort>) -> Self {
-        Self { executor: RequestExecutor::default() }
+    pub fn new(port: Box<dyn AirPort>) -> Self {
+        Self { port, executor: RequestExecutor::default(), last_task_state: RequestState::Succeeded }
     }
 
-    /// `RequestExecutor::checkResult` (`0x1400511D0`) with the constant-`Succeeded` checker.
     fn check_result(&mut self, ctx: &mut Ctx<'_>) {
         let generation = ctx.client.allnet_air().generation();
+        let task = ctx.client.allnet_air().task_kind();
         let mut block = ctx.server.allnet_air_mut();
         let mut payload = block.payload_mut();
         let response_generation = payload.response().generation();
-        let outcome = self.executor.check_result(generation, response_generation, || RequestState::Succeeded);
+        let state = if task == Some(AirTask::Clear) { self.last_task_state } else { RequestState::Succeeded };
+        let outcome = self.executor.check_result(generation, response_generation, || state);
         commit_check(outcome, &mut payload.response_mut());
+    }
+
+    fn update_info(&self, ctx: &mut Ctx<'_>) {
+        if self.port.handle().is_err() {
+            tracing::warn!("libam is not ready");
+            return;
+        }
+        let status_code = self.port.status_code();
+        let text_buf = self.port.text();
+        let mut block = ctx.server.allnet_air_mut();
+        let mut payload = block.payload_mut();
+        payload.status_code_mut().set(status_code).expect("i32 accepts every value");
+        let mut text = payload.text_mut();
+        let fitted = fit_wide(text_buf.as_ref().map(|t| t.as_slice()).unwrap_or_default(), text.capacity());
+        text.set(&fitted).expect("fitted to the field");
     }
 }
 
-/// The request trace text (`0x140050180`). A task other than `Clear` has no label: the original inserts
-/// a null `wchar_t*` there and faults, this port logs the header alone.
 fn request_trace(request: &ClientAirRef<'_>) -> String {
     let mut text = String::from(TRACE_HEADER);
-    if request.task_kind() == Some(AirTask::Clear) {
-        text.push_str(CLEAR_LABEL);
+    match request.task_kind() {
+        Some(AirTask::Clear) => text.push_str("Clear"),
+        Some(AirTask::Validation) => {
+            text.push_str("Validation, valid: ");
+            text.push_str(if request.valid() != 0 { "true" } else { "false" });
+        }
+        None => {}
     }
     text
 }
 
-/// The acceptor (`0x140050080`): `Clear` is accepted without any effect, every other task fails
-/// (`Result 5 "Requested unknown task."`).
-fn accept_task(manager: &mut Manager, request: &ClientAirRef<'_>) -> RequestState {
+fn accept_task(port: &mut dyn AirPort, manager: &mut Manager, request: &ClientAirRef<'_>) -> RequestState {
     if manager.debug_dump() {
         let text = request_trace(request);
         tracing::info!("{text}");
     }
-    match request.task_kind() {
-        Some(AirTask::Clear) => RequestState::Pending,
-        None => RequestState::Failed,
+    if port.handle().is_err() {
+        tracing::warn!("libam is not ready");
+        return RequestState::Failed;
     }
+    let result = match request.task_kind() {
+        Some(AirTask::Clear) => port.clear(),
+        Some(AirTask::Validation) => port.set_validation(request.valid() != 0),
+        None => return RequestState::Failed,
+    };
+    if result.is_ok() { RequestState::Pending } else { RequestState::Failed }
 }
 
 impl Controller for AirController {
@@ -86,53 +98,63 @@ impl Controller for AirController {
         ControllerId::AllnetAir
     }
 
-    /// vf3 `isBusy` (`0x14004FF50`).
     fn is_busy(&self, ctx: &Ctx<'_>) -> bool {
         self.executor
             .is_busy(ctx.client.allnet_air().generation(), ctx.server.allnet_air().payload().response().generation())
     }
 
-    /// vf5 clear (`0x14004FF80`), on the ready edge: `state` and `error` to 0, `text` to the empty string.
-    /// `enabled`, the response and the padding are not touched, and the text keeps its stale units behind
-    /// the terminator.
     fn clear_server_data(&mut self, ctx: &mut Ctx<'_>) {
+        if self.port.handle().is_err() {
+            tracing::warn!("libam is not ready");
+            return;
+        }
+        let enabled = self.port.is_enabled();
         let mut block = ctx.server.allnet_air_mut();
+        block.enabled_mut().set(enabled).expect("bool accepts every value");
         let mut payload = block.payload_mut();
-        let patch = ServerAirDataPatch { state: Some(0), error: Some(0), ..ServerAirDataPatch::default() };
+        let patch = ServerAirDataPatch { activation_code: Some(0), ..ServerAirDataPatch::default() };
         payload.copy_from(&patch).expect("scalar fields accept every value");
-        let mut text = payload.text_mut();
-        let empty = fit_wide(&[], text.capacity());
-        text.set(&empty).expect("fitted to the field");
     }
 
-    /// vf6 update (`0x14004FFC0`): the placeholder payload while enabled, then `checkResult`.
     fn update_server_data(&mut self, ctx: &mut Ctx<'_>) {
-        let mut block = ctx.server.allnet_air_mut();
-        if block.enabled() {
-            let mut payload = block.payload_mut();
-            let patch = ServerAirDataPatch {
-                state: Some(ENABLED_STATE),
-                error: Some(ENABLED_ERROR),
-                ..ServerAirDataPatch::default()
-            };
-            payload.copy_from(&patch).expect("scalar fields accept every value");
-            let mut text = payload.text_mut();
-            let fitted = fit_wide(&ENABLED_TEXT, text.capacity());
-            text.set(&fitted).expect("fitted to the field");
-        }
+        self.update_info(ctx);
         self.check_result(ctx);
     }
 
-    /// vf7 accept edge (`0x140050020`).
     fn accept_requests(&mut self, ctx: &mut Ctx<'_>) {
         let request = ctx.client.allnet_air();
         let response_generation = ctx.server.allnet_air().payload().response().generation();
         let manager = &mut *ctx.manager;
-        self.executor.accept(request.generation(), response_generation, || accept_task(manager, &request));
+        let port = self.port.as_mut();
+        self.executor.accept(request.generation(), response_generation, || accept_task(port, manager, &request));
     }
 
-    /// Config observer (`0x140050EF0`): `ServerData[0x47A4] = Config[0x4FF9E]`. The original runs it
-    /// inside the config load, before the release gate that refuses `enable = true`.
+    fn on_libam_events(&mut self, ctx: &mut Ctx<'_>) {
+        for event in self.port.take_events() {
+            let mut block = ctx.server.allnet_air_mut();
+            let mut payload = block.payload_mut();
+            match event {
+                AirEvent::ChangeConnectStatus(state) => {
+                    payload.state_mut().set(state).expect("u32 accepts every value");
+                }
+                AirEvent::AwaitActivation(code) => {
+                    payload.state_mut().set(1).expect("u32 accepts every value");
+                    payload.activation_code_mut().set(code.to_be()).expect("u32 accepts every value");
+                }
+                AirEvent::CompleteTask { task, status } => {
+                    if task == 1 {
+                        self.last_task_state = match status {
+                            1 => RequestState::Pending,
+                            2 => RequestState::Succeeded,
+                            3 => RequestState::Failed,
+                            _ => RequestState::Idle,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     fn on_process_config(&mut self, config: &ProcessConfig, ctx: &mut Ctx<'_>) {
         ctx.server.allnet_air_mut().enabled_mut().set(config.allnet_air.enable).expect("bool accepts true and false");
     }
@@ -144,19 +166,13 @@ mod tests {
 
     use amdaemon_proto::schema::allnet::{ClientAirPatch, ServerAirPatch};
     use amdaemon_proto::schema::shared::ResponsePatch;
-    use amdaemon_proto::schema::text::fit_wide_str;
 
     use super::*;
     use crate::controllers::controller::ControllerSlot;
     use crate::controllers::controller::testing::Harness;
 
-    /// `ServerData` offset of the Air block.
-    const BLOCK: usize = 0x47A4;
-    /// Size of the Air block.
-    const BLOCK_SIZE: usize = 0x58;
-    /// Block offset of `payload.text`.
-    const TEXT: usize = 0x14;
-
+    const BLOCK: usize = 0x60BC;
+    const BLOCK_SIZE: usize = 0x5C;
     struct NoLibam;
     impl AirPort for NoLibam {}
 
@@ -189,7 +205,7 @@ mod tests {
 
         fn submit(&mut self, raw_task: u32) {
             let generation = self.h.client.allnet_air().generation() + 1;
-            let patch = ClientAirPatch { generation: Some(generation), task: Some(raw_task) };
+            let patch = ClientAirPatch { generation: Some(generation), task: Some(raw_task), valid: Some(0) };
             self.h.client.allnet_air_mut().copy_from(&patch).expect("plain fields");
         }
 
@@ -220,59 +236,34 @@ mod tests {
     }
 
     #[test]
-    fn enabled_air_publishes_the_fixed_payload() {
+    fn update_publishes_default_status_code_and_empty_text() {
         let mut rig = Rig::new();
-        rig.configure(true);
         rig.pre();
         let payload = rig.h.server.allnet_air().payload();
-        assert_eq!((payload.state(), payload.error()), (1, 4));
-        assert_eq!(String::from_utf16_lossy(payload.text().as_slice()), "X".repeat(32));
-        assert_eq!(&rig.raw()[TEXT + 64..TEXT + 66], [0, 0], "terminated behind the 32nd unit");
-    }
-
-    #[test]
-    fn disabled_air_keeps_the_cleared_payload() {
-        let mut rig = Rig::new();
-        let old = fit_wide_str("old", 33);
-        let patch =
-            ServerAirDataPatch { state: Some(9), error: Some(9), text: Some(&old), ..ServerAirDataPatch::default() };
-        rig.h.server.allnet_air_mut().payload_mut().copy_from(&patch).expect("fits the field");
-        rig.pre();
-        let payload = rig.h.server.allnet_air().payload();
-        assert_eq!((payload.state(), payload.error()), (0, 0));
+        assert_eq!((payload.state(), payload.activation_code(), payload.status_code()), (0, 0, -1));
         assert!(payload.text().is_empty());
     }
 
     #[test]
-    fn clear_leaves_the_wrapper_response_padding_and_stale_text_tail_alone() {
+    fn clear_sets_enabled_from_port_and_zeroes_activation_code() {
         let mut rig = Rig::new();
-        // Every value the clear step writes or must keep holds a sentinel, the padding bytes included.
         let stale = fit_wide(&[u16::from(b'X'); 32], 33);
         let sentinel = ServerAirPatch {
             enabled: Some(true),
             payload: Some(ServerAirDataPatch {
                 response: Some(ResponsePatch { generation: Some(0xABAB_ABAB), succeeded: Some(true) }),
                 state: Some(0xABAB_ABAB),
-                error: Some(0xABAB_ABAB),
+                activation_code: Some(0xABAB_ABAB),
+                status_code: Some(5),
                 text: Some(&stale),
             }),
         };
         rig.h.server.allnet_air_mut().copy_from(&sentinel).expect("fits the fields");
-        rig.h.server.span_mut(BLOCK + 1, 3).fill(0xAB);
-        rig.h.server.span_mut(BLOCK + 0x56, 2).fill(0xAB);
-        let before = rig.raw().to_vec();
-
         rig.slot.controller_mut().clear_server_data(&mut rig.h.ctx());
-
         let air = rig.h.server.allnet_air();
-        assert!(air.enabled());
-        assert_eq!((air.payload().state(), air.payload().error()), (0, 0));
-        assert!(air.payload().text().is_empty());
-        let after = rig.raw();
-        assert_eq!(after[..4], before[..4], "enabled and its padding");
-        assert_eq!(after[4..12], before[4..12], "the response");
-        assert_eq!(&after[TEXT..TEXT + 2], [0, 0], "empty string");
-        assert_eq!(after[TEXT + 2..], before[TEXT + 2..], "units behind the terminator keep their value");
+        assert!(!air.enabled());
+        assert_eq!(air.payload().activation_code(), 0);
+        assert_eq!(air.payload().response().generation(), 0xABAB_ABAB);
     }
 
     #[test]
@@ -297,8 +288,14 @@ mod tests {
     }
 
     #[test]
-    fn other_tasks_fail_and_are_retired_as_not_succeeded() {
-        for raw in [1, 2, u32::MAX] {
+    fn validation_succeeds_and_unknown_tasks_fail() {
+        let mut rig = Rig::new();
+        rig.pre();
+        rig.submit(1);
+        rig.post();
+        rig.pre();
+        assert_eq!(rig.response(), (1, true), "Validation task");
+        for raw in [2, u32::MAX] {
             let mut rig = Rig::new();
             rig.pre();
             rig.submit(raw);

@@ -133,8 +133,11 @@ impl Default for SerialSettings {
 /// Opens the COM ports of one cabinet. `open` is a factory: a driver keeps the returned port and reopens it
 /// without borrowing the backend.
 pub trait SerialPorts: Debug {
-    /// Opens `COM<com>` exclusively with `settings` and purges both queues.
     fn open(&self, com: u16, settings: &SerialSettings) -> io::Result<Box<dyn SerialPort>>;
+
+    fn open_path(&self, _path: &str, _settings: &SerialSettings) -> io::Result<Box<dyn SerialPort>> {
+        Err(io::ErrorKind::NotFound.into())
+    }
 }
 
 /// A cabinet without COM ports: every port is missing.
@@ -200,9 +203,9 @@ impl std::fmt::Debug for SerialportPorts {
     }
 }
 
-impl SerialPorts for SerialportPorts {
-    fn open(&self, com: u16, settings: &SerialSettings) -> io::Result<Box<dyn SerialPort>> {
-        let mut builder = serialport::new((self.name)(com), settings.baud)
+impl SerialportPorts {
+    fn open_device(device: &str, settings: &SerialSettings) -> io::Result<Box<dyn SerialPort>> {
+        let mut builder = serialport::new(device, settings.baud)
             .data_bits(data_bits(settings.data_bits))
             .parity(parity(settings.parity))
             .stop_bits(stop_bits(settings.stop_bits))
@@ -226,6 +229,16 @@ impl SerialPorts for SerialportPorts {
         let queue = Arc::clone(&shared);
         let worker = thread::spawn(move || writer_loop(writer, receiver, queue));
         Ok(Box::new(Port { read: port, jobs: Some(sender), shared, worker: Some(worker) }))
+    }
+}
+
+impl SerialPorts for SerialportPorts {
+    fn open(&self, com: u16, settings: &SerialSettings) -> io::Result<Box<dyn SerialPort>> {
+        Self::open_device(&(self.name)(com), settings)
+    }
+
+    fn open_path(&self, path: &str, settings: &SerialSettings) -> io::Result<Box<dyn SerialPort>> {
+        Self::open_device(path, settings)
     }
 }
 

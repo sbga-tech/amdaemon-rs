@@ -148,7 +148,7 @@ mod tests {
     use crate::controllers::controller::testing::{Harness, buffer};
 
     /// `ServerData.abaas_log` (`+0x3D40`): `root_path` follows the 8-byte response.
-    const ROOT_PATH: usize = 0x3D40 + 8;
+    const ROOT_PATH: usize = 0x5658 + 8;
 
     /// State behind the fake libam facade.
     struct Libam {

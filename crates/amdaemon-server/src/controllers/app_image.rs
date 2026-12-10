@@ -262,7 +262,7 @@ mod tests {
 
     /// `ServerData+0x19110`. Stale units behind a terminator are not visible through the checked strings, so
     /// these tests read the published bytes at the recovered offsets.
-    const BLOCK: usize = 0x19110;
+    const BLOCK: usize = 0x1AA30;
     /// `option_infos[0].name`: the array starts at `+0x18` and the name at `+0x08` of an entry.
     const FIRST_NAME: usize = 0x18 + 0x08;
     /// `option_root_path`.

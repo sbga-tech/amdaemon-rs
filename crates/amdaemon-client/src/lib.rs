@@ -27,6 +27,7 @@ mod client;
 mod controller;
 mod credit;
 mod emoney;
+mod epayment;
 mod error;
 mod error_ctrl;
 mod input;
@@ -74,6 +75,7 @@ pub use credit::{CoinInHook, Credit, CreditBookkeeping, CreditConfig, CreditSpec
 pub use emoney::{
     EMoney, EMoneyBrand, EMoneyOperation, EMoneyPayAmountHook, EMoneyReport, EMoneyResult, EMoneySound, EMoneySoundHook,
 };
+pub use epayment::EPayment;
 pub use error::{Category, Error};
 pub use error_ctrl::{ErrorInfo, ErrorLog, ErrorResetType, ErrorService, ErrorTimesItem};
 pub use input::{AnalogInput, Input, InputUnit, SwitchInput};

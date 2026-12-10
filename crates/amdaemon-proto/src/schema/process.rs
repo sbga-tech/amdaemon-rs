@@ -37,8 +37,8 @@ pub struct ClientProcess<'b> {
     pub server_boot_clock: i64,
 }
 
-server_block!(process, process_mut: ServerProcess, ServerProcessRef, ServerProcessMut @ 0x38B8);
-client_block!(process, process_mut: ClientProcess, ClientProcessRef, ClientProcessMut @ 0x1A28);
+server_block!(process, process_mut: ServerProcess, ServerProcessRef, ServerProcessMut @ 0x51C8);
+client_block!(process, process_mut: ClientProcess, ClientProcessRef, ClientProcessMut @ 0x1AA8);
 
 /// `ipc::process::Task` (name table `0x1405EEEF0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, TryFromPrimitive)]

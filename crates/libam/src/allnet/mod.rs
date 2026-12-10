@@ -46,7 +46,7 @@ use backend::Clock;
 use netinfo::{NetClass, NetInfo};
 
 pub use billing::AccountingHandle;
-pub use port::{AirHandle, AirPort, AirProcessConfig, AuthHandle, AuthLocation, AuthPort, TimeSlot};
+pub use port::{AirEvent, AirHandle, AirPort, AirProcessConfig, AuthHandle, AuthLocation, AuthPort, TimeSlot};
 pub use wifi::WifiHandle;
 
 use services::KeychipIdentity;

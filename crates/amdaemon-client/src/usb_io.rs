@@ -69,7 +69,7 @@ impl std::fmt::Debug for UsbIoCtrl {
 impl UsbIoCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
         Self {
-            snapshot: client_snapshot!(ClientUsbIo @ 0x218),
+            snapshot: client_snapshot!(ClientUsbIo @ 0x298),
             nodes: Vec::new(),
             detect_counter: 0,
             detect_hook: None,

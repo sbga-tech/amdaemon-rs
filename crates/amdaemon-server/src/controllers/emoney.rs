@@ -39,25 +39,41 @@ const fn brand_from_id(id: EMoneyBrandId) -> LibamBrand {
     LibamBrand(match id {
         EMoneyBrandId::Nanaco => 1,
         EMoneyBrandId::Edy => 2,
-        EMoneyBrandId::Transport => 4,
-        EMoneyBrandId::Waon => 5,
-        EMoneyBrandId::Paseli => 6,
+        EMoneyBrandId::Transport => 5,
+        EMoneyBrandId::Waon => 6,
+        EMoneyBrandId::Paseli => 7,
         EMoneyBrandId::Id => 3,
-        EMoneyBrandId::Sapica => 7,
+        EMoneyBrandId::QuicPay => 4,
+        EMoneyBrandId::Sapica => 8,
+        EMoneyBrandId::Alipay => 9,
+        EMoneyBrandId::WeChatPay => 10,
+        EMoneyBrandId::RakutenPay => 11,
+        EMoneyBrandId::DPay => 12,
+        EMoneyBrandId::PayPay => 13,
+        EMoneyBrandId::Merpay => 14,
+        EMoneyBrandId::AuPay => 15,
+        EMoneyBrandId::JCoinPay => 16,
     })
 }
 
-/// libam → amdaemon brand (`EMoneyBrand::convert`, `0x1400523D0`). Libam brand `1` (nanaco) is `0`
-/// silently; any other unknown value (including `0`) is logged and also becomes nanaco.
 fn brand_to_wire(brand: LibamBrand) -> EMoneyBrandId {
     match brand.0 {
         1 => EMoneyBrandId::Nanaco,
         2 => EMoneyBrandId::Edy,
         3 => EMoneyBrandId::Id,
-        4 => EMoneyBrandId::Transport,
-        5 => EMoneyBrandId::Waon,
-        6 => EMoneyBrandId::Paseli,
-        7 => EMoneyBrandId::Sapica,
+        4 => EMoneyBrandId::QuicPay,
+        5 => EMoneyBrandId::Transport,
+        6 => EMoneyBrandId::Waon,
+        7 => EMoneyBrandId::Paseli,
+        8 => EMoneyBrandId::Sapica,
+        9 => EMoneyBrandId::Alipay,
+        10 => EMoneyBrandId::WeChatPay,
+        11 => EMoneyBrandId::RakutenPay,
+        12 => EMoneyBrandId::DPay,
+        13 => EMoneyBrandId::PayPay,
+        14 => EMoneyBrandId::Merpay,
+        15 => EMoneyBrandId::AuPay,
+        16 => EMoneyBrandId::JCoinPay,
         _ => {
             tracing::warn!(brand = brand.0, "invalid emoney brand id");
             EMoneyBrandId::Nanaco
@@ -328,6 +344,12 @@ impl EMoneyController {
             EMoneyEvent::HoldCard => {
                 update_operation(ctx.server, &ServerOperationPatch { held_over: Some(true), ..Default::default() });
             }
+            EMoneyEvent::DisplayQrCode { path } => {
+                let mut emoney = ctx.server.emoney_mut();
+                let mut qr = emoney.qr_code_path_mut();
+                let fitted = fit_wide(path.as_deref().unwrap_or_default(), qr.capacity());
+                qr.set(&fitted).expect("fitted qr code path");
+            }
         }
     }
 
@@ -431,8 +453,9 @@ fn publish_brand(port: &dyn EMoneyPort, libam: LibamBrand, slot: &mut ServerBran
         name: Some(&name),
         icon_file_path: Some(&icon_file_path),
         balance: Some(info.map_or(0, |info| info.balance_flag)),
+        qr_code: Some(info.map_or(0, |info| info.qr_code_flag)),
     };
-    slot.copy_from(&patch).expect("fitted strings and a byte fit");
+    slot.copy_from(&patch).expect("fitted strings and bytes fit");
 }
 
 /// Accept prelude `0x140030300`: clears the operation state and result, keeping `dealAvailable` and
@@ -547,6 +570,7 @@ impl Controller for EMoneyController {
             play_sound_listener: true,
             notify_cancel_listener: true,
             hold_card_listener: true,
+            display_qr_code_listener: true,
         };
     }
 
@@ -572,7 +596,7 @@ mod tests {
     use libam::time::{DateTime, Tm};
 
     /// `SD+0x1C78`: first unit of `eMoney.sound.filePath`, for the bytes behind its terminator.
-    const SOUND_FILE_PATH: usize = 0x1C78;
+    const SOUND_FILE_PATH: usize = 0x1CB8;
 
     /// State of the fake libam e-money module shared between the test and the controller's port.
     #[derive(Default)]
@@ -605,7 +629,7 @@ mod tests {
                 libam: Rc::clone(libam),
                 terminal_id: Some(utf16("TERMINAL-ID")),
                 terminal_serial: Some(utf16("SERIAL")),
-                infos: (1..=7)
+                infos: (1..=16)
                     .map(|brand| {
                         EMoneyBrandInfo::new(
                             brand,
@@ -826,9 +850,9 @@ mod tests {
             (3, vec![], Some("terminal_remove")),
             (4, 5u32.to_le_bytes().to_vec(), Some("balance(3)")),
             (4, 99u32.to_le_bytes().to_vec(), None),
-            (5, amount_pay_info(4, "ITEM000000001", -300, 2), Some("amount_pay(-300,2,6,ITEM000000001)")),
-            (5, amount_pay_info(7, "X", 1, 1), None),
-            (6, coin_pay_info(6, 9, 3), Some("coin_pay(3,9,7)")),
+            (5, amount_pay_info(4, "ITEM000000001", -300, 2), Some("amount_pay(-300,2,7,ITEM000000001)")),
+            (5, amount_pay_info(99, "X", 1, 1), None),
+            (6, coin_pay_info(7, 9, 3), Some("coin_pay(3,9,8)")),
         ];
         for (task, info, expected) in cases {
             let libam = libam_up();
@@ -1069,37 +1093,35 @@ mod tests {
     }
 
     #[test]
-    fn update_lists_available_brands_skipping_none_and_stopping_at_seven() {
-        use EMoneyBrandId::{Edy, Id, Nanaco, Paseli, Sapica, Transport, Waon};
+    fn update_lists_available_brands_skipping_none_and_stopping_at_sixteen() {
+        use EMoneyBrandId::{Alipay, AuPay, DPay, Edy, Id, JCoinPay, Merpay, Nanaco, Paseli, PayPay, QuicPay, RakutenPay, Sapica, Transport, Waon, WeChatPay};
 
         let libam = libam_up();
-        libam.borrow_mut().brands = vec![2, 0, 1, 3, 4, 5, 6, 7, 2];
+        libam.borrow_mut().brands = vec![2, 0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 2];
         let mut controller = controller(&libam);
         let mut harness = Harness::running();
         controller.update_server_data(&mut harness.ctx());
         let emoney = harness.server.emoney();
-        assert_eq!(emoney.available_brand_count(), 7);
+        assert_eq!(emoney.available_brand_count(), 16);
         assert_eq!(
             emoney.available_brand_ids().copy_into(),
-            [Edy, Nanaco, Id, Transport, Waon, Paseli, Sapica],
-            "edy, nanaco, iD, transport, waon, paseli, sapica"
+            [Edy, Nanaco, Id, QuicPay, Transport, Waon, Paseli, Sapica, Alipay, WeChatPay, RakutenPay, DPay, PayPay, Merpay, AuPay, JCoinPay],
         );
 
-        libam.borrow_mut().brands = vec![7, 1];
+        libam.borrow_mut().brands = vec![8, 1];
         controller.update_server_data(&mut harness.ctx());
         let emoney = harness.server.emoney();
         assert_eq!(emoney.available_brand_count(), 2);
         assert_eq!(
             emoney.available_brand_ids().copy_into(),
-            [Sapica, Nanaco, Nanaco, Nanaco, Nanaco, Nanaco, Nanaco],
-            "the list is rebuilt"
+            [Sapica, Nanaco, Nanaco, Nanaco, Nanaco, Nanaco, Nanaco, Nanaco, Nanaco, Nanaco, Nanaco, Nanaco, Nanaco, Nanaco, Nanaco, Nanaco],
         );
     }
 
     #[test]
     fn update_maps_an_unknown_libam_brand_id_to_nanaco() {
         let libam = libam_up();
-        libam.borrow_mut().brands = vec![9];
+        libam.borrow_mut().brands = vec![99];
         let mut controller = controller(&libam);
         let mut harness = Harness::running();
         controller.update_server_data(&mut harness.ctx());
@@ -1116,11 +1138,17 @@ mod tests {
         let emoney = harness.server.emoney();
         let brands = emoney.brands();
         let names: Vec<String> = brands.iter().map(|brand| text(brand.name())).collect();
-        assert_eq!(names, ["brand1", "brand2", "brand4", "brand5", "brand6", "brand3", "brand7"]);
+        assert_eq!(
+            names,
+            [
+                "brand1", "brand2", "brand5", "brand6", "brand7", "brand3", "brand4", "brand8",
+                "brand9", "brand10", "brand11", "brand12", "brand13", "brand14", "brand15", "brand16",
+            ]
+        );
         let icons: Vec<String> = brands.iter().map(|brand| text(brand.icon_file_path())).collect();
         assert_eq!(icons[5], "icon3.png");
         let balances: Vec<u8> = brands.iter().map(|brand| brand.balance()).collect();
-        assert_eq!(balances, [1, 0, 0, 1, 0, 1, 1]);
+        assert_eq!(balances, [1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0]);
     }
 
     #[test]
@@ -1131,7 +1159,7 @@ mod tests {
         port.infos[1] = EMoneyBrandInfo::new(2, "", "", 0);
         let mut controller = EMoneyController::new(Box::new(port));
         let mut harness = Harness::running();
-        let stale = fit_wide_str("stale", 16);
+        let stale = fit_wide_str("stale", 33);
         let stale = ServerBrandPatch { name: Some(&stale), ..Default::default() };
         let mut emoney = harness.server.emoney_mut();
         let mut brands = emoney.brands_mut();
@@ -1139,7 +1167,7 @@ mod tests {
         controller.update_server_data(&mut harness.ctx());
         let emoney = harness.server.emoney();
         let brands = emoney.brands();
-        assert_eq!(text(brands.get(0).expect("slot").name()), "N".repeat(15));
+        assert_eq!(text(brands.get(0).expect("slot").name()), "N".repeat(32));
         assert_eq!(text(brands.get(0).expect("slot").icon_file_path()), "p".repeat(200));
         assert_eq!(brands.get(1).expect("slot").name().len(), 0);
     }
@@ -1167,7 +1195,7 @@ mod tests {
         assert_eq!((text(first.deal_number()).as_str(), text(first.card_number()).as_str()), ("D0001", "CARD-0001"));
         assert_eq!((first.amount(), first.balance_before(), first.balance_after()), (100, 1000, 900));
         assert_eq!(history_item(&harness, 1).brand_id(), EMoneyBrandId::Id, "libam iD is amdaemon 5");
-        assert_eq!(history_item(&harness, 2).brand_id(), EMoneyBrandId::Sapica);
+        assert_eq!(history_item(&harness, 2).brand_id(), EMoneyBrandId::Paseli);
         assert!(!history_item(&harness, 5).valid());
         let unused = history_item(&harness, 10);
         assert!(!unused.valid() && unused.amount() == 0, "unused slots are cleared");

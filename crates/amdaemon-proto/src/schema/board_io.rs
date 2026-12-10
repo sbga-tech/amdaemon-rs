@@ -50,8 +50,8 @@ pub struct ClientBoardIo<'b> {
     pub led_request: ClientLedRequest<'b>,
 }
 
-server_block!(board_io, board_io_mut: ServerBoardIo, ServerBoardIoRef, ServerBoardIoMut @ 0x478C);
-client_block!(board_io, board_io_mut: ClientBoardIo, ClientBoardIoRef, ClientBoardIoMut @ 0x1A1C);
+server_block!(board_io, board_io_mut: ServerBoardIo, ServerBoardIoRef, ServerBoardIoMut @ 0x60A4);
+client_block!(board_io, board_io_mut: ClientBoardIo, ClientBoardIoRef, ClientBoardIoMut @ 0x1A9C);
 
 /// `boardio::LedCommand` (one byte; name table `0x1405EEE40`: `None`, `On`, `Off`).
 ///

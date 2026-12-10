@@ -23,7 +23,7 @@ pub(crate) struct BoardIoCtrl {
 impl BoardIoCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
         Self {
-            snapshot: client_snapshot!(ClientBoardIo @ 0x1A1C),
+            snapshot: client_snapshot!(ClientBoardIo @ 0x1A9C),
             desired: [false; 2],
             initialized: [false; 2],
             dirty: [false; 2],

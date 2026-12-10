@@ -651,8 +651,8 @@ mod tests {
     }
 
     /// `ClientInfo` bytes of a Setup request: the game id, the record count and the raw `(device, size)` pairs.
-    fn setup_info(game_id: &str, record_count: u32, records: &[(u32, u32)]) -> [u8; 0x210] {
-        let mut info = [0; 0x210];
+    fn setup_info(game_id: &str, record_count: u32, records: &[(u32, u32)]) -> [u8; 0x290] {
+        let mut info = [0; 0x290];
         for (pair, unit) in info[..10].chunks_exact_mut(2).zip(game_id.encode_utf16().take(4)) {
             pair.copy_from_slice(&unit.to_le_bytes());
         }
@@ -665,8 +665,8 @@ mod tests {
     }
 
     /// `ClientInfo` bytes of a Write request: the index count, then the indices.
-    fn write_info(indices: &[u32]) -> [u8; 0x210] {
-        let mut info = [0; 0x210];
+    fn write_info(indices: &[u32]) -> [u8; 0x290] {
+        let mut info = [0; 0x290];
         info[..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
         for (slot, index) in info[4..].chunks_exact_mut(4).zip(indices) {
             slot.copy_from_slice(&index.to_le_bytes());
@@ -675,7 +675,7 @@ mod tests {
     }
 
     /// The game writes a request (what the IPC exchange between pre and post delivers).
-    fn request(h: &mut Harness, generation: u32, task: u32, info: [u8; 0x210]) {
+    fn request(h: &mut Harness, generation: u32, task: u32, info: [u8; 0x290]) {
         let patch = ClientBackupPatch { generation: Some(generation), task: Some(task), info: Some(&info) };
         h.client.backup_mut().copy_from(&patch).expect("plain fields");
     }
@@ -926,7 +926,7 @@ mod tests {
         let mut controller = controller(&libam);
         let mut h = Harness::running();
         // `records[64]` ends the block; the 65th record is the zeroed field that follows (Eeprom, size 0).
-        request(&mut h, 1, BackupTask::Setup as u32, setup_info("SBZZ", 65, &[]));
+        request(&mut h, 1, BackupTask::Setup as u32, setup_info("SBZZ", 81, &[]));
         serve(&mut controller, &mut h);
 
         assert_eq!(response(&h), (1, false));
@@ -934,7 +934,7 @@ mod tests {
             Call::SetupRecords(records) => Some(records.len()),
             _ => None,
         });
-        assert_eq!(setup_len, Some(65));
+        assert_eq!(setup_len, Some(81));
         assert!(loads(&libam).is_empty());
     }
 
@@ -943,7 +943,7 @@ mod tests {
         let libam = libam();
         let mut controller = controller(&libam);
         let mut h = Harness::running();
-        request(&mut h, 4, 7, [0; 0x210]);
+        request(&mut h, 4, 7, [0; 0x290]);
         serve(&mut controller, &mut h);
 
         assert_eq!(response(&h), (4, false));

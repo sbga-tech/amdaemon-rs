@@ -20,6 +20,6 @@ pub struct ServerLanInstall {
     pub server_count: i32,
 }
 
-server_block!(lan_install, lan_install_mut: ServerLanInstall, ServerLanInstallRef, ServerLanInstallMut @ 0x4BD8);
+server_block!(lan_install, lan_install_mut: ServerLanInstall, ServerLanInstallRef, ServerLanInstallMut @ 0x64F4);
 
 const _: () = assert!(ServerLanInstall::SCHEMA_SIZE == 0x8);

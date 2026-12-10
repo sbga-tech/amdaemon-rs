@@ -40,7 +40,7 @@ pub struct ServerAppImage<'b> {
     pub option_root_path: &'b U16CStr,
 }
 
-server_block!(app_image, app_image_mut: ServerAppImage, ServerAppImageRef, ServerAppImageMut @ 0x19110);
+server_block!(app_image, app_image_mut: ServerAppImage, ServerAppImageRef, ServerAppImageMut @ 0x1AA30);
 
 const _: () = {
     assert!(OptionImageInfo::SCHEMA_SIZE == 0x18 && OptionImageInfo::SCHEMA_ALIGN == 8);

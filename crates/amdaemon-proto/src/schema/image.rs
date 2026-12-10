@@ -19,11 +19,8 @@ use core::fmt;
 
 use zerocopy::IntoBytes;
 
-/// Size of the `ServerData` root (`memset` in `Server::Impl::Impl`, `0x14006C6B0`).
-pub const SERVER_DATA_SIZE: usize = 0x1A5E8;
-/// Size of the `ClientData` root (`memset` in `0x14006C6B0`).
-pub const CLIENT_DATA_SIZE: usize = 0x1A88;
-/// Size of the ServerIO body published through the SVIO section (`Sender::Impl+8`, `0x140075DB0`).
+pub const SERVER_DATA_SIZE: usize = 0x1BF08;
+pub const CLIENT_DATA_SIZE: usize = 0x1B08;
 pub const SERVER_IO_BODY_SIZE: usize = 0x1668;
 
 macro_rules! image {

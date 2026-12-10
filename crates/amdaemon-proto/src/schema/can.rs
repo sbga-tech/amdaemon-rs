@@ -218,8 +218,8 @@ pub struct ClientCan<'b> {
     pub ports: [ClientPort<'b>; PORT_COUNT],
 }
 
-server_block!(can, can_mut: ServerCan, ServerCanRef, ServerCanMut @ 0x3EE0);
-client_block!(can, can_mut: ClientCan, ClientCanRef, ClientCanMut @ 0x1628);
+server_block!(can, can_mut: ServerCan, ServerCanRef, ServerCanMut @ 0x57F8);
+client_block!(can, can_mut: ClientCan, ClientCanRef, ClientCanMut @ 0x16A8);
 
 impl<'w> ClientRequestRef<'w> {
     /// The request's task, `None` for an unknown value (the request fails).

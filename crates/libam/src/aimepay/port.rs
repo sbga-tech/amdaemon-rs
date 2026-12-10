@@ -62,10 +62,8 @@ pub struct AimePaySummaryItem {
 pub struct AimePayLocation {
     /// All four libam fields (ids, name, company) are non-empty (`0x1402226A0`).
     pub valid: bool,
-    /// Location name (`+0x16`, `wchar_t[21]`: bound of `0x140222740`); `None` when empty.
-    pub name: Option<[u16; 21]>,
-    /// Company name (`+0x56`, `wchar_t[41]`: bound of `0x1402227A0`); `None` when empty.
-    pub company_name: Option<[u16; 41]>,
+    pub name: Option<[u16; 61]>,
+    pub company_name: Option<[u16; 121]>,
 }
 
 /// libam `am::aimepay::UserSetting` (`0x140215340` → `0x140239B20`).

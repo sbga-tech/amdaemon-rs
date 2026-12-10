@@ -9,10 +9,7 @@ use crate::schema::image::{CLIENT_DATA_SIZE, SERVER_DATA_SIZE};
 /// Size of the application header.
 pub const HEADER_LEN: usize = 16;
 
-/// Hello body: u64 `0x0001A5E8001A8801` (`0x1405F2410`).
-///
-/// Interpreted as `ClientData size << 8 | 1` in the low half and `ServerData size` in the high half.
-pub const HELLO_TOKEN: u64 = 0x0001_A5E8_001A_8801;
+pub const HELLO_TOKEN: u64 = 0x0001_BF08_001B_0801;
 
 /// Size of the hello body.
 pub const HELLO_BODY_LEN: u32 = 8;
@@ -205,7 +202,7 @@ mod tests {
         let hello = buf.write_hello();
         assert_eq!(
             hello,
-            &[0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x88, 0x1A, 0x00, 0xE8, 0xA5, 0x01, 0x00]
+            &[0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x08, 0x1B, 0x00, 0x08, 0xBF, 0x01, 0x00]
         );
     }
 }

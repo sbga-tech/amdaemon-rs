@@ -23,7 +23,7 @@ pub(crate) struct AimePayCtrl {
 }
 impl AimePayCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
-        Self { snapshot: client_snapshot!(ClientAimePay @ 0xCC0), executor: Executor::default() }
+        Self { snapshot: client_snapshot!(ClientAimePay @ 0xD40), executor: Executor::default() }
     }
     fn generation(&self) -> u32 {
         snapshot_ref!(ClientAimePay, self.snapshot).generation()

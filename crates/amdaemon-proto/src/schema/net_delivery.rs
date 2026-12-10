@@ -88,8 +88,8 @@ pub struct ClientNetDelivery<'b> {
     pub info: &'b [u8; INFO_SIZE],
 }
 
-server_block!(net_delivery, net_delivery_mut: ServerNetDelivery, ServerNetDeliveryRef, ServerNetDeliveryMut @ 0x370);
-client_block!(net_delivery, net_delivery_mut: ClientNetDelivery, ClientNetDeliveryRef, ClientNetDeliveryMut @ 0x1810);
+server_block!(net_delivery, net_delivery_mut: ServerNetDelivery, ServerNetDeliveryRef, ServerNetDeliveryMut @ 0x3B0);
+client_block!(net_delivery, net_delivery_mut: ClientNetDelivery, ClientNetDeliveryRef, ClientNetDeliveryMut @ 0x1890);
 
 /// `ipc::install` NetDelivery task (name table `0x1405EEED8`): only `DownloadInstructionUri` exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, TryFromPrimitive)]

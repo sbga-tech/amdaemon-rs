@@ -70,7 +70,7 @@ pub(crate) struct AimeCtrl {
 impl AimeCtrl {
     pub fn new(_setup: &Setup<'_>) -> Self {
         Self {
-            snapshot: client_snapshot!(ClientAime @ 0xBF0),
+            snapshot: client_snapshot!(ClientAime @ 0xC70),
             main: Executor::default(),
             units: Vec::new(),
             campaigns: std::array::from_fn(|_| None),

@@ -510,7 +510,7 @@ fn aime(src: &Source<'_>, out: &mut AmConfig) -> Outcome {
 }
 
 /// libam brand code by `emoney.ignore_brand` index (`0x140052360`).
-const EMONEY_BRAND_CODES: [usize; 7] = [1, 2, 4, 5, 6, 3, 7];
+const EMONEY_BRAND_CODES: [usize; 16] = [1, 2, 5, 6, 7, 3, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 
 /// 18: EMoney converter (`0x140010C60`); receives the executable directory.
 fn emoney(src: &Source<'_>, out: &mut AmConfig) -> Outcome {

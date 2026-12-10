@@ -5,7 +5,7 @@
 use std::fmt;
 
 use amdaemon_proto::schema::emoney::{
-    self as wire, AmountPayInfo, BalanceInfo, ClientEMoney, CoinPayInfo, EMoneyBrandId, EMoneyTask,
+    self as wire, AmountPayInfo, BRAND_COUNT, BalanceInfo, ClientEMoney, CoinPayInfo, EMoneyBrandId, EMoneyTask,
 };
 use amdaemon_proto::schema::image::ServerMirror;
 use widestring::{U16CStr, U16Str, U16String};
@@ -73,10 +73,10 @@ impl fmt::Debug for EMoneyCtrl {
 impl EMoneyCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
         Self {
-            snapshot: client_snapshot!(ClientEMoney @ 0xC84),
+            snapshot: client_snapshot!(ClientEMoney @ 0xD04),
             executor: Executor::default(),
-            normal: Vec::with_capacity(7),
-            balance: Vec::with_capacity(7),
+            normal: Vec::with_capacity(BRAND_COUNT),
+            balance: Vec::with_capacity(BRAND_COUNT),
             sound_hook: None,
             pay_hook: None,
             dispatching: false,
@@ -90,7 +90,7 @@ impl EMoneyCtrl {
     }
     fn refresh_brands(&mut self, server: &ServerMirror) {
         let data = received!(server, emoney);
-        let count = usize::from(data.available_brand_count()).min(7);
+        let count = usize::from(data.available_brand_count()).min(BRAND_COUNT);
         if self.normal.len() == count && self.normal.iter().copied().eq(data.available_brand_ids().iter().take(count)) {
             return;
         }
@@ -98,7 +98,7 @@ impl EMoneyCtrl {
         self.balance.clear();
         for id in data.available_brand_ids().iter().take(count) {
             self.normal.push(id);
-            if data.brands().get(id as usize).expect("seven brand slots").balance() != 0 {
+            if data.brands().get(id as usize).expect("brand slot").balance() != 0 {
                 self.balance.push(id);
             }
         }
@@ -192,6 +192,9 @@ impl EMoney<'_> {
     }
     pub fn terminal_serial(&self) -> Option<&U16CStr> {
         self.is_auth_completed().then(|| received!(self.client.server(), emoney).terminal_serial())
+    }
+    pub fn qr_code_path(&self) -> &U16CStr {
+        received!(self.client.server(), emoney).qr_code_path()
     }
     pub fn set_sound_hook(&mut self, hook: EMoneySoundHook) {
         self.client.controllers.emoney.sound_hook = Some(hook);
@@ -333,6 +336,13 @@ impl EMoneyBrand<'_> {
 
     fn try_has_balance(&self) -> Result<bool, Error> {
         Ok(self.data()?.balance() != 0)
+    }
+    pub fn is_qr_code(&self) -> bool {
+        crate::error::or(self.try_is_qr_code(), false)
+    }
+
+    fn try_is_qr_code(&self) -> Result<bool, Error> {
+        Ok(self.data()?.qr_code() != 0)
     }
 }
 

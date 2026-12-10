@@ -123,6 +123,7 @@ controllers! {
     AbaasLog => abaas_log: crate::abaas::AbaasLogCtrl,
     EMoney => emoney: crate::emoney::EMoneyCtrl,
     AimePay => aime_pay: crate::aime_pay::AimePayCtrl,
+    EPayment => epayment: crate::epayment::EPaymentCtrl,
     Apm => apm: crate::apm::ApmCtrl,
     Jvs => jvs: crate::jvs::JvsCtrl,
     Can => can: crate::can::CanCtrl,

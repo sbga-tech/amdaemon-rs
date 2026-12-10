@@ -44,129 +44,194 @@ pub fn set_deal_number(deal: &mut EMoneyDealInfo, text: &str) {
     }
 }
 
-/// `L <- T` (`0x14027F360`): libam brand of a Thinca brand number.
+pub const BRAND_ENTRIES: usize = 18;
+
 pub fn libam_brand_of_sdk(thinca: u32) -> LibamBrand {
     LibamBrand(match thinca {
         1 | 7 => 1,
         2 => 2,
         3 => 3,
-        5 => 4,
-        6 => 5,
-        8 => 6,
-        9 => 7,
+        4 => 4,
+        5 => 5,
+        6 => 6,
+        8 => 7,
+        9 => 8,
+        1001 => 9,
+        1002 => 10,
+        1003 => 11,
+        1004 => 12,
+        1006 => 13,
+        1007 => 14,
+        1008 => 15,
+        1009 => 16,
         _ => 0,
     })
 }
 
-/// `L <- E` (`0x14027F200`): libam brand of a brand-list entry.
 pub fn libam_brand_of_entry(entry: usize) -> LibamBrand {
     LibamBrand(match entry {
-        1 | 7 => 1,
-        2..=6 => entry as u32,
-        8 => 7,
+        1 | 8 => 1,
+        2..=7 => entry as u32,
+        9..=17 => (entry - 1) as u32,
         _ => 0,
     })
 }
 
-/// `T <- E` (`0x14027F3E0`): Thinca brand number of a brand-list entry.
 pub fn sdk_brand_of_entry(entry: usize) -> Option<u32> {
     Some(match entry {
         1 => 1,
         2 => 2,
         3 => 3,
-        4 => 5,
-        5 => 6,
-        6 => 8,
-        7 => 7,
-        8 => 9,
+        4 => 4,
+        5 => 5,
+        6 => 6,
+        7 => 8,
+        8 => 7,
+        9 => 9,
+        10 => 1001,
+        11 => 1002,
+        12 => 1003,
+        13 => 1004,
+        14 => 1006,
+        15 => 1007,
+        16 => 1008,
+        17 => 1009,
         _ => return None,
     })
 }
 
-/// `E <- T` (`0x14027F460`).
 pub fn entry_of_sdk(thinca: u32) -> usize {
     match thinca {
         1 => 1,
         2 => 2,
         3 => 3,
-        5 => 4,
-        6 => 5,
-        7 => 7,
-        8 => 6,
-        9 => 8,
+        4 => 4,
+        5 => 5,
+        6 => 6,
+        7 => 8,
+        8 => 7,
+        9 => 9,
+        1001 => 10,
+        1002 => 11,
+        1003 => 12,
+        1004 => 13,
+        1006 => 14,
+        1007 => 15,
+        1008 => 16,
+        1009 => 17,
         _ => 0,
     }
 }
 
-/// Persisted brand byte of a Thinca brand (`0x14027F4E0`).
 fn brand_byte_of_sdk(thinca: u32) -> u8 {
     match thinca {
         1 => 1,
         2 => 2,
         3 => 7,
+        4 => 9,
         5 => 3,
         6 => 4,
         7 => 6,
         8 => 5,
         9 => 8,
+        1001 => 12,
+        1002 => 13,
+        1003 => 14,
+        1004 => 15,
+        1006 => 17,
+        1007 => 18,
+        1008 => 19,
+        1009 => 20,
         _ => 0,
     }
 }
 
-/// Thinca brand of a persisted brand byte (inverse of `brand_byte_of_sdk`).
 pub fn sdk_brand_of_byte(byte: u8) -> Option<u32> {
     Some(match byte {
         1 => 1,
         2 => 2,
         7 => 3,
+        9 => 4,
         3 => 5,
         4 => 6,
         6 => 7,
         5 => 8,
         8 => 9,
+        12 => 1001,
+        13 => 1002,
+        14 => 1003,
+        15 => 1004,
+        17 => 1006,
+        18 => 1007,
+        19 => 1008,
+        20 => 1009,
         _ => return None,
     })
 }
 
-/// `0x14027F300` (8.5): the bit of the legacy brand mask of a brand-list entry.
 pub fn mask_bit_of_entry(entry: usize) -> Option<u32> {
     Some(match entry {
         1 => 1,
         2 => 2,
         3 => 7,
-        4 => 3,
-        5 => 4,
-        6 => 5,
-        7 => 6,
-        8 => 8,
+        4 => 9,
+        5 => 3,
+        6 => 4,
+        7 => 5,
+        8 => 6,
+        9 => 8,
+        10 => 12,
+        11 => 13,
+        12 => 14,
+        13 => 15,
+        14 => 17,
+        15 => 18,
+        16 => 19,
+        17 => 20,
         _ => return None,
     })
 }
 
-/// Persisted brand byte of a libam brand (inverse of [`libam_brand_of_byte`]).
 fn brand_byte_of_libam(brand: LibamBrand) -> u8 {
     match brand.0 {
         1 => 1,
         2 => 2,
         3 => 7,
-        4 => 3,
-        5 => 4,
-        6 => 5,
-        7 => 8,
+        4 => 9,
+        5 => 3,
+        6 => 4,
+        7 => 5,
+        8 => 8,
+        9 => 12,
+        10 => 13,
+        11 => 14,
+        12 => 15,
+        13 => 17,
+        14 => 18,
+        15 => 19,
+        16 => 20,
         _ => 0,
     }
 }
 
-/// libam brand of a persisted brand byte (`0x14027F180`).
 pub fn libam_brand_of_byte(byte: u8) -> LibamBrand {
     LibamBrand(match byte {
         1 | 6 => 1,
         2 => 2,
-        3 => 4,
-        4 => 5,
-        5 => 6,
         7 => 3,
-        8 => 7,
+        9 => 4,
+        3 => 5,
+        4 => 6,
+        5 => 7,
+        8 => 8,
+        12 => 9,
+        13 => 10,
+        14 => 11,
+        15 => 12,
+        17 => 13,
+        18 => 14,
+        19 => 15,
+        20 => 16,
         _ => 0,
     })
 }

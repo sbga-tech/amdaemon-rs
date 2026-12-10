@@ -197,7 +197,10 @@ fn representative_config_fills_every_part() {
     assert_eq!((am.emoney.log_level, am.emoney.aime_unit), (2, 1));
     assert_eq!(am.emoney.log_root_path.as_str(), "emoney\\log\\");
     // `iD` is libam brand 3 and `Nanaco` brand 1; the others stay allowed.
-    assert_eq!(am.emoney.brand_enabled, [true, false, true, false, true, true, true, true]);
+    assert_eq!(
+        am.emoney.brand_enabled,
+        [true, false, true, false, true, true, true, true, true, true, true, true, true, true, true, true, true]
+    );
 
     assert!(am.aimepay.enable);
     assert_eq!(am.aimepay.resource_path.as_str(), format!("{exe_dir}emres"));

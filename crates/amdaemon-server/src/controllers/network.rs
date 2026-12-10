@@ -99,11 +99,11 @@ impl NetworkController {
         let Some(slot) = event.item.slot() else { return };
         copy_item_status(&mut test_block(&mut net, event.is_power_on), slot, &event.status);
         self.update_network_property(&mut net, event);
+        self.update_location_address(&mut net, event);
         update_hops(&mut test_block(&mut net, event.is_power_on), event);
         self.update_network_available(&mut net, event);
     }
 
-    /// `NetworkEventListener::updateNetworkProperty` (`0x14003E320`): item 0 Done captures the property.
     fn update_network_property(&self, net: &mut ServerNetworkMut<'_>, event: &NetworkTestEvent) {
         if event.item != TestItem::IpAddress || !event.status.is_done() {
             return;
@@ -112,6 +112,22 @@ impl NetworkController {
             tracing::warn!("libam is not ready");
         } else if let Some(property) = self.port.property() {
             net.property_mut().copy_from(&property_patch(&property)).expect(SCALARS);
+            net.linkup_speed_mut().set(self.port.linkup_speed()).expect(SCALARS);
+        }
+    }
+
+    fn update_location_address(&self, net: &mut ServerNetworkMut<'_>, event: &NetworkTestEvent) {
+        if !matches!(event.item, TestItem::DnsLan | TestItem::AllnetAuth)
+            || !event.status.is_done()
+            || !event.status.has_verdict()
+        {
+            return;
+        }
+        if self.port.network_handle().is_err() {
+            tracing::warn!("libam is not ready");
+        } else {
+            let addr = self.port.location_address().to_be();
+            net.location_address_mut().set(addr).expect(SCALARS);
         }
     }
 
@@ -300,6 +316,7 @@ fn track_test_progress(net: &mut ServerNetworkMut<'_>, event: &NetworkTestEvent)
                 lan_available: Some(false),
                 location_lan_available: Some(false),
                 wan_available: Some(false),
+                location_address: Some(0),
                 ..ServerNetworkPatch::default()
             };
             net.copy_from(&patch).expect(SCALARS);
@@ -565,7 +582,7 @@ mod tests {
     /// The bytes of the `error` record of a test block inside the server image: `ServerData.network`
     /// (`+0x38D0`), the block (`+0x28` power-on, `+0x248` ordinary), `error` (`+0x80`).
     fn error_span(power_on: bool) -> Range<usize> {
-        let start = 0x38D0 + if power_on { 0x28 } else { 0x248 } + 0x80;
+        let start = 0x51E0 + if power_on { 0x28 } else { 0x248 } + 0x80;
         start..start + ErrorData::SCHEMA_SIZE
     }
 

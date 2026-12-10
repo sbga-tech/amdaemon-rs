@@ -84,11 +84,42 @@ pub struct AirProcessConfig {
     pub enable: bool,
 }
 
-/// Port of the Air controller. The original makes no libam call at all (spec §5.4: no handle
-/// acquisition, no `am::` interaction), so the port has no methods; it exists only to keep the uniform
-/// `new(port)` constructor of the controller family.
-pub trait AirPort {}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AirEvent {
+    ChangeConnectStatus(u32),
+    AwaitActivation(u32),
+    CompleteTask { task: u32, status: u32 },
+}
 
+pub trait AirPort {
+    fn handle(&self) -> AmResult<()> {
+        Ok(())
+    }
+
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
+    fn clear(&mut self) -> AmResult<()> {
+        Ok(())
+    }
+
+    fn set_validation(&mut self, _valid: bool) -> AmResult<()> {
+        Ok(())
+    }
+
+    fn status_code(&self) -> i32 {
+        -1
+    }
+
+    fn text(&self) -> Option<[u16; 33]> {
+        None
+    }
+
+    fn take_events(&mut self) -> Vec<AirEvent> {
+        Vec::new()
+    }
+}
 /// `AuthPort` handle over the shared libam state.
 #[derive(Debug)]
 pub struct AuthHandle(pub(crate) Shared);

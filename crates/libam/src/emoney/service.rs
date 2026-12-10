@@ -168,9 +168,9 @@ impl EMoney {
                 203 | 204 => self.alive_run.check_ok = false,
                 _ => {}
             }
-            for entry in 0..9 {
+            for entry in 0..super::deal_log::BRAND_ENTRIES {
                 let present = super::deal_log::sdk_brand_of_entry(entry)
-                    .is_some_and(|brand| record.brand_mask & (1 << brand) != 0);
+                    .is_some_and(|brand| record.has_brand(brand));
                 self.brands.set_flag(entry, super::FLAG_USABLE, present);
             }
         }

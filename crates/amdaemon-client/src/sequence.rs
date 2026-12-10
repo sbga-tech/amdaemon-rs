@@ -147,7 +147,7 @@ pub(crate) struct SequenceCtrl {
 }
 impl SequenceCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
-        Self { snapshot: client_snapshot!(ClientSequence @ 0xBB8), executor: Executor::default() }
+        Self { snapshot: client_snapshot!(ClientSequence @ 0xC38), executor: Executor::default() }
     }
     fn generation(&self) -> u32 {
         snapshot_ref!(ClientSequence, self.snapshot).generation()

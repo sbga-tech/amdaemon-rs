@@ -201,8 +201,24 @@ impl AimePay {
     }
 }
 
-/// The brands `emoney.ignore_brand` can name, in flag order.
-pub const EMONEY_BRANDS: [&str; 7] = ["Nanaco", "Edy", "Transport", "Waon", "Paseli", "iD", "Sapica"];
+pub const EMONEY_BRANDS: [&str; 16] = [
+    "Nanaco",
+    "Edy",
+    "Transport",
+    "Waon",
+    "Paseli",
+    "iD",
+    "QuicPay",
+    "Sapica",
+    "Alipay",
+    "WeChatPay",
+    "RakutenPay",
+    "dPay",
+    "PayPay",
+    "Merpay",
+    "AuPay",
+    "JCoinPay",
+];
 
 /// Section `emoney`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -218,8 +234,7 @@ pub struct EMoney {
     pub log_level: u8,
     /// `log.root_path`: relative, at most 200 units.
     pub log_root_path: String,
-    /// `ignore_brand`: flag per entry of [`EMONEY_BRANDS`].
-    pub ignore_brand: [bool; 7],
+    pub ignore_brand: [bool; 16],
 }
 
 impl EMoney {

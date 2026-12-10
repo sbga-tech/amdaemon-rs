@@ -34,14 +34,17 @@ pub struct EMoneyBrandInfo {
     pub name: [u16; 65],
     /// `+0x086` icon file path, NUL-terminated.
     pub icon: [u16; 260],
-    /// `+0x28E` `balanceFlag`.
     pub balance_flag: u8,
+    pub qr_code_flag: u8,
 }
 
 impl EMoneyBrandInfo {
-    /// Builds a record from text (names longer than the arrays are cut).
     pub fn new(id: u32, name: &str, icon: &str, balance_flag: u8) -> Self {
-        let mut info = Self { id, name: [0; 65], icon: [0; 260], balance_flag };
+        Self::new_with_qr(id, name, icon, balance_flag, u8::from(id >= 9))
+    }
+
+    pub fn new_with_qr(id: u32, name: &str, icon: &str, balance_flag: u8, qr_code_flag: u8) -> Self {
+        let mut info = Self { id, name: [0; 65], icon: [0; 260], balance_flag, qr_code_flag };
         for (slot, unit) in info.name.iter_mut().take(64).zip(name.encode_utf16()) {
             *slot = unit;
         }
@@ -111,8 +114,10 @@ pub enum EMoneyEvent {
         /// New value of `operation.cancellable`.
         cancellable: bool,
     },
-    /// `HoldCardEventListener` (`0x14002EE10`): the card has to be held over the reader.
     HoldCard,
+    DisplayQrCode {
+        path: Option<Vec<u16>>,
+    },
 }
 
 /// The libam e-money module and display module as used by amdaemon's e-money controller.
@@ -197,8 +202,8 @@ pub struct EMoneyAppConfig {
     pub play_sound_listener: bool,
     /// `NotifyCancelEventListener` (`controller+0x98`) installed.
     pub notify_cancel_listener: bool,
-    /// `HoldCardEventListener` (`controller+0xA0`) installed.
     pub hold_card_listener: bool,
+    pub display_qr_code_listener: bool,
 }
 
 /// `EMoneyPort` handle over the shared libam state.

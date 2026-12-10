@@ -130,6 +130,7 @@ struct Rings {
     cancellable: VecDeque<bool>,
     hold: VecDeque<bool>,
     sound: VecDeque<Option<String>>,
+    qr_code: VecDeque<Option<String>>,
     deal_id: VecDeque<String>,
     progress: VecDeque<SdkResult>,
     finish: VecDeque<SdkResult>,
@@ -210,6 +211,12 @@ impl Callbacks {
         push(&mut self.rings().sound, path.map(str::to_owned));
     }
 
+    pub fn display_qr_code(&self, path: Option<&str>) {
+        let path = path
+            .map(|path| path.split('\0').next().unwrap_or_default())
+            .filter(|path| !path.is_empty() && path.encode_utf16().count() < 256);
+        push(&mut self.rings().qr_code, path.map(str::to_owned));
+    }
     /// `+0x78`: the deal id; `false` (nothing queued) for `None`. Longer than 15 characters it is cut.
     pub fn deal_id(&self, id: Option<&str>) -> bool {
         let Some(id) = id else { return false };
@@ -259,7 +266,9 @@ impl Callbacks {
     pub fn pop_sound(&self) -> Option<Option<String>> {
         self.rings().sound.pop_front()
     }
-    /// The oldest queued deal id.
+    pub fn pop_qr_code(&self) -> Option<Option<String>> {
+        self.rings().qr_code.pop_front()
+    }
     pub fn pop_deal_id(&self) -> Option<String> {
         self.rings().deal_id.pop_front()
     }
@@ -299,7 +308,9 @@ pub trait ThincaSdk {
     fn payment(&mut self, slip: u32, amount: u32, brand: u32) -> u32;
     /// `+0x178 balanceInquiry(slip, brand)`.
     fn balance_inquiry(&mut self, slip: u32, brand: u32) -> u32;
-    /// `+0x200 cancelRequest`.
+    fn void_payment(&mut self, _slip: u32, _deal_number: &str) -> u32 {
+        NO_SDK
+    }
     fn cancel_request(&mut self) -> u32;
     /// `+0x208 selectButton`.
     fn select_button(&mut self, id: u32) -> u32;

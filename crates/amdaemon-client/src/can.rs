@@ -84,7 +84,7 @@ pub(crate) struct CanCtrl {
 impl CanCtrl {
     pub fn new(setup: &Setup<'_>) -> Self {
         Self {
-            snapshot: client_snapshot!(ClientCan @ 0x1628),
+            snapshot: client_snapshot!(ClientCan @ 0x16A8),
             ports: Vec::new(),
             acks: Rc::clone(&setup.shared.can_acks),
         }

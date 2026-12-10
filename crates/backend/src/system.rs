@@ -139,8 +139,11 @@ pub trait SystemActions {
     /// Raw `GetComputerNameA` bytes and reported count; `None` on API failure.
     fn computer_name(&mut self) -> Option<ComputerName>;
 
-    /// The value of the process environment variable `name`; `None` when it is unset or not valid Unicode.
     fn env_var(&self, name: &str) -> Option<String>;
+
+    fn set_dynamic_time_zone_by_name(&mut self, _key_name: &str) -> Result<(), SystemError> {
+        Err(SystemError::Failed(NOT_SUPPORTED))
+    }
 }
 
 /// Neither reboot, clock nor time-zone setting is available, and there is no NetBIOS computer name. The process

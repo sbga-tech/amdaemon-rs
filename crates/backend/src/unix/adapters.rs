@@ -67,8 +67,14 @@ impl Adapters for UnixAdapters {
         default_route_address()
     }
 
-    /// `source` is a local address with a default route (Windows asks `GetBestRoute` for destination 0).
     fn route_ready(&self, source: Ipv4Addr) -> bool {
         UdpSocket::bind((source, 0)).and_then(|socket| socket.connect(ROUTE_PROBE)).is_ok()
+    }
+
+    fn linkup_speed(&self, id: &AdapterId) -> Option<u64> {
+        netdev::get_interfaces()
+            .into_iter()
+            .find(|interface| interface.index == id.index)
+            .and_then(|interface| interface.transmit_speed)
     }
 }

@@ -164,7 +164,7 @@ pub struct ServerInput<'b> {
     pub players: [InputRelationSet<'b>; PLAYER_SETS],
 }
 
-server_block!(input, input_mut: ServerInput, ServerInputRef, ServerInputMut @ 0x94EC);
+server_block!(input, input_mut: ServerInput, ServerInputRef, ServerInputMut @ 0xAE0C);
 
 const _: () = {
     assert!(InputDevice::SCHEMA_SIZE == 6);
@@ -199,7 +199,7 @@ mod tests {
         set.count_mut().set(3).expect("u16 accepts every value");
         set.relations_mut().get_mut(2).expect("slot below 64").copy_from(&patch).expect("id fits the field");
 
-        let bytes = &image.bytes()[0x94EC..0x94EC + ServerInput::SCHEMA_SIZE];
+        let bytes = &image.bytes()[0xAE0C..0xAE0C + ServerInput::SCHEMA_SIZE];
         let set = 0x1B04;
         assert_eq!(&bytes[set..set + 2], &[3, 0]);
         let rel = set + 2 + 2 * 0x36;

@@ -800,8 +800,7 @@ pub struct EMoneyConfig {
     pub enable: bool,
     /// Second flag (`[U]`, read by `emoney::Manager::setup`).
     pub b1: bool,
-    /// Per brand slot enable; default all `true`.
-    pub brand_enabled: [bool; 8],
+    pub brand_enabled: [bool; 17],
     /// Executable directory with trailing backslash.
     pub root_path: WideStr<260>,
     /// Resource folder.
@@ -821,7 +820,7 @@ impl Default for EMoneyConfig {
         Self {
             enable: false,
             b1: false,
-            brand_enabled: [true; 8],
+            brand_enabled: [true; 17],
             root_path: WideStr::default(),
             resource_path: WideStr::default(),
             log_level: 0,

@@ -22,7 +22,7 @@ use crate::snapshot::{BlockSnapshot, client_snapshot, snapshot_mut, snapshot_ref
 /// `ClientData` offset of the Backup block.
 const CLIENT_OFFSET: usize = 0;
 /// A Backup request's info union.
-type BackupInfo = Info<0x210>;
+type BackupInfo = Info<0x290>;
 
 /// One record of a Setup: its size and NVRAM device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

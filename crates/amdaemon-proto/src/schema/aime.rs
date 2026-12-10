@@ -461,8 +461,8 @@ pub struct ClientAime<'b> {
     pub units: [ClientAimeUnitRequest<'b>; 4],
 }
 
-server_block!(aime, aime_mut: ServerAime, ServerAimeRef, ServerAimeMut @ 0x3D0);
-client_block!(aime, aime_mut: ClientAime, ClientAimeRef, ClientAimeMut @ 0xBF0);
+server_block!(aime, aime_mut: ServerAime, ServerAimeRef, ServerAimeMut @ 0x410);
+client_block!(aime, aime_mut: ClientAime, ClientAimeRef, ClientAimeMut @ 0xC70);
 
 /// Log payload (12 bytes of the main request's `info`).
 #[zero(endian = "little")]
@@ -579,7 +579,7 @@ mod tests {
     use crate::schema::text::fit_wide_str;
 
     /// `ServerData+0x3D0` → unit 0 (`+0x18`) → result (`+0x14`) → `hard_version` (`+0x2`).
-    const UNIT0_HARD_VERSION: usize = 0x3D0 + 0x18 + 0x14 + 0x2;
+    const UNIT0_HARD_VERSION: usize = 0x410 + 0x18 + 0x14 + 0x2;
 
     #[test]
     fn access_code_validity_is_per_byte_bcd() {

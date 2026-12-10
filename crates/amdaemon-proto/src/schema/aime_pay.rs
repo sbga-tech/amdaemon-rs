@@ -73,11 +73,9 @@ pub const DEAL_SUMMARY_CAPACITY: usize = 7;
 pub struct ServerLocation<'b> {
     /// All libam location fields are non-empty.
     pub valid: bool,
-    /// Location name (at most 20 characters).
-    #[zero(capacity = 21)]
+    #[zero(capacity = 61)]
     pub name: &'b U16CStr,
-    /// Company name (at most 40 characters).
-    #[zero(capacity = 41)]
+    #[zero(capacity = 121)]
     pub company_name: &'b U16CStr,
 }
 
@@ -254,8 +252,8 @@ pub struct AmountPayInfo<'b> {
     pub option_number: i64,
 }
 
-server_block!(aime_pay, aime_pay_mut: ServerAimePay, ServerAimePayRef, ServerAimePayMut @ 0x3478);
-client_block!(aime_pay, aime_pay_mut: ClientAimePay, ClientAimePayRef, ClientAimePayMut @ 0xCC0);
+server_block!(aime_pay, aime_pay_mut: ServerAimePay, ServerAimePayRef, ServerAimePayMut @ 0x47E0);
+client_block!(aime_pay, aime_pay_mut: ClientAimePay, ClientAimePayRef, ClientAimePayMut @ 0xD40);
 
 impl<'w> ClientAimePayRef<'w> {
     /// The request's task, `None` for an unknown value (the request fails).
@@ -292,7 +290,7 @@ impl<'w> ClientAimePayRef<'w> {
 }
 
 const _: () = {
-    assert!(ServerAimePay::SCHEMA_SIZE == 0x440);
+    assert!(ServerAimePay::SCHEMA_SIZE == 0x620);
     assert!(ClientAimePay::SCHEMA_SIZE == 0x40);
     assert!(ConfirmInfo::SCHEMA_SIZE <= 0x38);
     assert!(UserSettingInfo::SCHEMA_SIZE == 4);

@@ -17,6 +17,6 @@ pub struct ServerCommon<'b> {
     pub language: &'b U16CStr,
 }
 
-server_block!(common, common_mut: ServerCommon, ServerCommonRef, ServerCommonMut @ 0x902C);
+server_block!(common, common_mut: ServerCommon, ServerCommonRef, ServerCommonMut @ 0xA94C);
 
 const _: () = assert!(ServerCommon::SCHEMA_SIZE == 0x24);

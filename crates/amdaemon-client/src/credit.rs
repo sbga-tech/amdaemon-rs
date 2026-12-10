@@ -46,7 +46,7 @@ impl fmt::Debug for CreditCtrl {
 impl CreditCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
         Self {
-            snapshot: client_snapshot!(ClientCredit @ 0xC40),
+            snapshot: client_snapshot!(ClientCredit @ 0xCC0),
             executor: Executor::default(),
             hook: None,
             hook_players: Vec::with_capacity(8),

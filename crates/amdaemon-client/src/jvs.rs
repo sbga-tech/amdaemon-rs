@@ -33,7 +33,7 @@ impl std::fmt::Debug for JvsCtrl {
 impl JvsCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
         Self {
-            snapshot: client_snapshot!(ClientJvs @ 0xB78),
+            snapshot: client_snapshot!(ClientJvs @ 0xBF8),
             desired: [0; 4],
             initialized: [false; 4],
             dirty: [false; 4],

@@ -87,6 +87,7 @@ fn cabinet_with_apm(apm: bool) -> Cabinet {
         play_sound_listener: true,
         notify_cancel_listener: true,
         hold_card_listener: true,
+        display_qr_code_listener: true,
     };
     interface.load_cabinet_type_result(true, config);
     let (port, aime_port) = (libam.emoney(), libam.aime());
@@ -215,7 +216,10 @@ fn script_authentication(sdk: &SimThinca) {
 #[test]
 fn initialized_brand_records_have_ids_and_balance_flags_before_sdk_refresh() {
     let cabinet = cabinet();
-    for (id, balance_flag) in [(0, 0), (1, 1), (2, 1), (3, 0), (4, 1), (5, 1), (6, 1), (7, 1)] {
+    for (id, balance_flag) in [
+        (0, 0), (1, 1), (2, 1), (3, 0), (4, 0), (5, 1), (6, 1), (7, 1), (8, 1),
+        (9, 0), (10, 0), (11, 0), (12, 0), (13, 0), (14, 0), (15, 0), (16, 0),
+    ] {
         assert_eq!(
             cabinet.port.brand_info(libam::emoney::LibamBrand(id)),
             libam::emoney::EMoneyBrandInfo::new(id, "", "", balance_flag),
@@ -696,6 +700,7 @@ fn persisted_certificate_is_imported_on_startup_with_configured_reader() {
         play_sound_listener: true,
         notify_cancel_listener: true,
         hold_card_listener: true,
+        display_qr_code_listener: true,
     };
     interface.load_cabinet_type_result(true, config);
     cabinet.interface = interface;
@@ -765,6 +770,7 @@ fn tfpayment_startup_writes_all_native_volatile_registry_values() {
         play_sound_listener: true,
         notify_cancel_listener: true,
         hold_card_listener: true,
+        display_qr_code_listener: true,
     };
     interface.load_cabinet_type_result(true, config);
     for _ in 0..200 {

@@ -1060,7 +1060,7 @@ mod tests {
     /// The bytes of one unit's published `ErrorData` (`ServerData+0x3D0`, unit at `+0x18 + 0x4F8·unit`, error at
     /// `+0x348`, data at `+8`).
     fn error_data_bytes(image: &ServerImage, unit: usize) -> &[u8] {
-        let start = 0x3D0 + 0x18 + 0x4F8 * unit + 0x348 + 8;
+        let start = 0x410 + 0x18 + 0x4F8 * unit + 0x348 + 8;
         &image.bytes()[start..start + ErrorData::SCHEMA_SIZE]
     }
 

@@ -60,7 +60,7 @@ pub struct ServerSystemInfo<'b> {
     pub output_status: [bool; 2],
 }
 
-server_block!(system_info, system_info_mut: ServerSystemInfo, ServerSystemInfoRef, ServerSystemInfoMut @ 0x9050);
+server_block!(system_info, system_info_mut: ServerSystemInfo, ServerSystemInfoRef, ServerSystemInfoMut @ 0xA970);
 
 const _: () = {
     assert!(SerialId::SCHEMA_SIZE == 0x3A && SerialId::SCHEMA_ALIGN == 2);

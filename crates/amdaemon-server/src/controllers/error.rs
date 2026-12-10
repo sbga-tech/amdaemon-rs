@@ -287,7 +287,7 @@ mod tests {
     use libam::time::Tm;
 
     // `ServerData.error` (`+0x56B0`) and its fields, read raw to compare whole records and the bytes between them.
-    const BLOCK: usize = 0x56B0;
+    const BLOCK: usize = 0x6FD0;
     const DATA: Range<usize> = BLOCK + 0x0008..BLOCK + 0x01A8;
     const HISTORY: Range<usize> = BLOCK + 0x01A8..BLOCK + 0x1A10;
     const TIMES: Range<usize> = BLOCK + 0x1A10..BLOCK + 0x2104;

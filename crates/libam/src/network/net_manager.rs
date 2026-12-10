@@ -79,6 +79,7 @@ impl Property {
             gateway: self.gateway,
             dns1: self.dns1,
             dns2: self.dns2,
+            linkup_speed: 0,
         }
     }
 

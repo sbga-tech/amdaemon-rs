@@ -34,7 +34,7 @@ constant! {
     CreditBookkeeping_CoinChuteCount_get: i32 = 4;
     CreditConfig_MaxCoinChuteCount_get: i32 = 2;
     CreditConfig_MaxGameCostCount_get: i32 = 8;
-    EMoneyBrandIdCount_get: i32 = 7;
+    EMoneyBrandIdCount_get: i32 = 16;
     MaxAimePayAmountCount_get: u32 = 99999;
     MaxAimePayDealResultCount_get: i32 = 5;
     MaxAimePayDealSummaryCount_get: i32 = 7;

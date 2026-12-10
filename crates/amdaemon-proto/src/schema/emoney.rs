@@ -45,38 +45,51 @@ impl EMoneyTask {
     }
 }
 
-/// `amdaemon::EMoneyBrandId` (names table `0x1405EBDE0`); libam numbers the brands differently.
 #[zero]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum EMoneyBrandId {
-    /// nanaco.
     Nanaco = 0,
-    /// Rakuten Edy.
     Edy = 1,
-    /// Transport IC cards.
     Transport = 2,
-    /// WAON.
     Waon = 3,
-    /// PASELI.
     Paseli = 4,
-    /// iD.
     Id = 5,
-    /// SAPICA.
-    Sapica = 6,
+    QuicPay = 6,
+    Sapica = 7,
+    Alipay = 8,
+    WeChatPay = 9,
+    RakutenPay = 10,
+    DPay = 11,
+    PayPay = 12,
+    Merpay = 13,
+    AuPay = 14,
+    JCoinPay = 15,
 }
 
-/// Number of brand slots published in `brands[]`.
-pub const BRAND_COUNT: usize = 7;
-/// Number of history slots in [`ServerDealResultData::items`].
+pub const BRAND_COUNT: usize = 16;
 pub const DEAL_RESULT_CAPACITY: usize = 20;
 
 impl EMoneyBrandId {
-    /// Every brand in id order (the slot order of `brands[]`).
-    pub const ALL: [Self; BRAND_COUNT] =
-        [Self::Nanaco, Self::Edy, Self::Transport, Self::Waon, Self::Paseli, Self::Id, Self::Sapica];
+    pub const ALL: [Self; BRAND_COUNT] = [
+        Self::Nanaco,
+        Self::Edy,
+        Self::Transport,
+        Self::Waon,
+        Self::Paseli,
+        Self::Id,
+        Self::QuicPay,
+        Self::Sapica,
+        Self::Alipay,
+        Self::WeChatPay,
+        Self::RakutenPay,
+        Self::DPay,
+        Self::PayPay,
+        Self::Merpay,
+        Self::AuPay,
+        Self::JCoinPay,
+    ];
 
-    /// Display name used by the request trace (`0x1405EBDE0`).
     pub const fn name(self) -> &'static str {
         match self {
             Self::Nanaco => "Nanaco",
@@ -85,7 +98,16 @@ impl EMoneyBrandId {
             Self::Waon => "Waon",
             Self::Paseli => "Paseli",
             Self::Id => "iD",
+            Self::QuicPay => "QuicPay",
             Self::Sapica => "Sapica",
+            Self::Alipay => "Alipay",
+            Self::WeChatPay => "WeChatPay",
+            Self::RakutenPay => "RakutenPay",
+            Self::DPay => "dPay",
+            Self::PayPay => "PayPay",
+            Self::Merpay => "Merpay",
+            Self::AuPay => "AuPay",
+            Self::JCoinPay => "JCoinPay",
         }
     }
 }
@@ -109,18 +131,15 @@ pub struct ServerPayCompletion {
     pub generation: u32,
 }
 
-/// `ServerBrandData` (0x1B4 bytes, stride of `brands[]`; indexed by [`EMoneyBrandId`]).
 #[zero(endian = "little")]
 #[derive(Debug)]
 pub struct ServerBrand<'b> {
-    /// Brand name (at most 15 characters).
-    #[zero(capacity = 16)]
+    #[zero(capacity = 33)]
     pub name: &'b U16CStr,
-    /// Icon file path (at most 200 characters).
     #[zero(capacity = 201)]
     pub icon_file_path: &'b U16CStr,
-    /// libam `balanceFlag`.
     pub balance: u8,
+    pub qr_code: u8,
 }
 
 /// `ServerResult` (0x78 bytes): one deal, either the current operation result or a history item.
@@ -188,11 +207,10 @@ pub struct ServerEMoney<'b> {
     pub available: bool,
     /// Executor response (`SD+0x1C6C`).
     pub response: Response,
-    /// Sound channel.
     pub sound: ServerSound<'b>,
-    /// Pay-completion channel.
+    #[zero(capacity = 201)]
+    pub qr_code_path: &'b U16CStr,
     pub pay_completion: ServerPayCompletion,
-    /// libam `alive` (three libam flags all set).
     pub alive: bool,
     /// Terminal id (at most 30 characters).
     #[zero(capacity = 31)]
@@ -268,8 +286,8 @@ pub struct CoinPayInfo {
     pub player_index: u32,
 }
 
-server_block!(emoney, emoney_mut: ServerEMoney, ServerEMoneyRef, ServerEMoneyMut @ 0x1C68);
-client_block!(emoney, emoney_mut: ClientEMoney, ClientEMoneyRef, ClientEMoneyMut @ 0xC84);
+server_block!(emoney, emoney_mut: ServerEMoney, ServerEMoneyRef, ServerEMoneyMut @ 0x1CA8);
+client_block!(emoney, emoney_mut: ClientEMoney, ClientEMoneyRef, ClientEMoneyMut @ 0xD04);
 
 impl<'w> ClientEMoneyRef<'w> {
     /// The request's task, `None` for an unknown value (the request fails).
@@ -298,7 +316,7 @@ impl<'w> ClientEMoneyRef<'w> {
 }
 
 const _: () = {
-    assert!(ServerEMoney::SCHEMA_SIZE == 0x1810);
+    assert!(ServerEMoney::SCHEMA_SIZE == 0x2B38);
     assert!(ClientEMoney::SCHEMA_SIZE == 0x38);
     assert!(BalanceInfo::SCHEMA_SIZE == 4);
     assert!(AmountPayInfo::SCHEMA_SIZE == 0x28);

@@ -19,7 +19,7 @@ pub(crate) struct UsbDeviceCtrl {
 
 impl UsbDeviceCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
-        Self { snapshot: client_snapshot!(ClientUsbDevice @ 0x161C), executor: Executor::default() }
+        Self { snapshot: client_snapshot!(ClientUsbDevice @ 0x169C), executor: Executor::default() }
     }
 }
 

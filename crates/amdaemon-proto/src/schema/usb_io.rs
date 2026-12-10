@@ -266,7 +266,7 @@ impl ServerUsbIoRef<'_> {
     }
 }
 
-client_block!(usb_io, usb_io_mut: ClientUsbIo, ClientUsbIoRef, ClientUsbIoMut @ 0x218);
+client_block!(usb_io, usb_io_mut: ClientUsbIo, ClientUsbIoRef, ClientUsbIoMut @ 0x298);
 server_io_block!(usb_io, usb_io_mut: ServerUsbIo, ServerUsbIoRef, ServerUsbIoMut @ 0x0);
 
 const _: () = {

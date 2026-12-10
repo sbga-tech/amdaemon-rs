@@ -41,8 +41,8 @@ pub struct ClientAbaasLog<'b> {
     pub info: &'b [u8; 2050],
 }
 
-server_block!(abaas_log, abaas_log_mut: ServerAbaasLog, ServerAbaasLogRef, ServerAbaasLogMut @ 0x3D40);
-client_block!(abaas_log, abaas_log_mut: ClientAbaasLog, ClientAbaasLogRef, ClientAbaasLogMut @ 0x0E10);
+server_block!(abaas_log, abaas_log_mut: ServerAbaasLog, ServerAbaasLogRef, ServerAbaasLogMut @ 0x5658);
+client_block!(abaas_log, abaas_log_mut: ClientAbaasLog, ClientAbaasLogRef, ClientAbaasLogMut @ 0x0E90);
 
 /// `ipc::abaas::LogTask`. The name table `0x1405EED58` has exactly one entry; every other value is rejected as an
 /// unknown task.

@@ -219,7 +219,7 @@ impl ServerJvsRef<'_> {
     }
 }
 
-client_block!(jvs, jvs_mut: ClientJvs, ClientJvsRef, ClientJvsMut @ 0xB78);
+client_block!(jvs, jvs_mut: ClientJvs, ClientJvsRef, ClientJvsMut @ 0xBF8);
 server_io_block!(jvs, jvs_mut: ServerJvs, ServerJvsRef, ServerJvsMut @ 0x8A0);
 
 const _: () = {

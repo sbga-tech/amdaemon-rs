@@ -156,7 +156,7 @@ pub(crate) struct NetDeliveryCtrl {
 }
 impl NetDeliveryCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
-        Self { snapshot: client_snapshot!(ClientNetDelivery @ 0x1810), executor: Executor::default() }
+        Self { snapshot: client_snapshot!(ClientNetDelivery @ 0x1890), executor: Executor::default() }
     }
     fn generation(&self) -> u32 {
         snapshot_ref!(ClientNetDelivery, self.snapshot).generation()

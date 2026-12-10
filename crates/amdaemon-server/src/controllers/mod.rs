@@ -20,6 +20,7 @@ pub mod can;
 pub mod common;
 pub mod credit;
 pub mod emoney;
+pub mod epayment;
 pub mod error;
 pub mod input;
 pub mod jvs;

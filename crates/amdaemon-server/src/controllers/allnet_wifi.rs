@@ -113,7 +113,7 @@ mod tests {
     use crate::controllers::controller::testing::Harness;
 
     /// `ServerData` offset of the WiFi block.
-    const BLOCK: usize = 0x47FC;
+    const BLOCK: usize = 0x6118;
     /// Size of the WiFi block.
     const BLOCK_SIZE: usize = 0x3DC;
     /// Block offset of the first unit and the size of one.

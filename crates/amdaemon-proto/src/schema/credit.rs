@@ -158,8 +158,8 @@ pub struct ClientCredit<'b> {
     pub coin_in: ClientCoinIn,
 }
 
-server_block!(credit, credit_mut: ServerCredit, ServerCreditRef, ServerCreditMut @ 0x1B88);
-client_block!(credit, credit_mut: ClientCredit, ClientCreditRef, ClientCreditMut @ 0xC40);
+server_block!(credit, credit_mut: ServerCredit, ServerCreditRef, ServerCreditMut @ 0x1BC8);
+client_block!(credit, credit_mut: ClientCredit, ClientCreditRef, ClientCreditMut @ 0xCC0);
 
 /// `ipc::credit::Task` (name table `0x1405EEE60`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, TryFromPrimitive)]

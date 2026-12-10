@@ -535,6 +535,19 @@ impl Network {
         })
     }
 
+    pub fn linkup_speed(&self) -> u64 {
+        if self.state != 2 {
+            return 0;
+        }
+        self.engine.property().linkup_speed
+    }
+
+    pub fn location_address(&self) -> u32 {
+        if self.state != 2 {
+            return 0;
+        }
+        self.ip.property().map_or(0, |p| p.gateway)
+    }
     /// Slot 4.
     pub fn is_lan_available(&self) -> bool {
         self.state == 2 && self.ip.lan_ready() && net_manager::lan_modes(&self.config)

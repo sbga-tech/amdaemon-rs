@@ -146,35 +146,53 @@ struct BrandEntry {
     name: String,
     icon: String,
     balance: bool,
+    qr_code: bool,
     flags: u8,
     priority: u8,
 }
 
-/// The brand list (8.1): nine entries and the available list.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct BrandList {
-    entries: [BrandEntry; 9],
+    entries: [BrandEntry; deal_log::BRAND_ENTRIES],
     available: Vec<usize>,
 }
 
+impl Default for BrandList {
+    fn default() -> Self {
+        Self { entries: std::array::from_fn(|_| BrandEntry::default()), available: Vec::new() }
+    }
+}
+
+fn brand_has_balance(id: u32) -> bool {
+    matches!(id, 1 | 2 | 5 | 6 | 7 | 8)
+}
+
+fn brand_is_qr(id: u32) -> bool {
+    (9..=16).contains(&id)
+}
+
 impl BrandList {
-    /// `0x140266380`: resets each entry (`0x140224030`) before any SDK refresh.
     fn reset(&mut self) {
         for (index, entry) in self.entries.iter_mut().enumerate() {
             let id = deal_log::libam_brand_of_entry(index).0;
-            *entry = BrandEntry { id, balance: id != 3 && id != 0, ..BrandEntry::default() };
+            *entry = BrandEntry {
+                id,
+                balance: brand_has_balance(id),
+                qr_code: brand_is_qr(id),
+                ..BrandEntry::default()
+            };
         }
         self.available.clear();
     }
 
-    /// `0x1402664A0`: the two refresh passes.
     fn refresh(&mut self, config: &EMoneyConfig, sdk: &mut dyn ThincaSdk) {
         for (index, entry) in self.entries.iter_mut().enumerate() {
             let id = deal_log::libam_brand_of_entry(index).0;
             entry.id = id;
             entry.name.clear();
             entry.icon.clear();
-            entry.balance = id != 3 && id != 0;
+            entry.balance = brand_has_balance(id);
+            entry.qr_code = brand_is_qr(id);
             if deal_log::sdk_brand_of_entry(index).is_some() {
                 entry.flags &= !FLAG_KNOWN;
                 let enabled = config.brand_enabled.get(id as usize).copied().unwrap_or(true);
@@ -211,10 +229,9 @@ impl BrandList {
         self.rebuild();
     }
 
-    /// `0x140266AD0`: the available list.
     fn rebuild(&mut self) {
         let mut list: Vec<usize> = Vec::new();
-        for index in 0..9 {
+        for index in 0..deal_log::BRAND_ENTRIES {
             if self.entries[index].flags & FLAG_READY != FLAG_READY {
                 continue;
             }
@@ -237,18 +254,17 @@ impl BrandList {
         self.available = list;
     }
 
-    /// `0x1402669A0`: the entry of a facade brand.
     fn entry_of_brand(&self, brand: LibamBrand) -> usize {
         match brand.0 {
             1 => {
-                if self.entries[7].flags & FLAG_READY == FLAG_READY {
-                    7
+                if self.entries[8].flags & FLAG_READY == FLAG_READY {
+                    8
                 } else {
                     1
                 }
             }
-            2..=6 => brand.0 as usize,
-            7 => 8,
+            2..=7 => brand.0 as usize,
+            8..=16 => (brand.0 + 1) as usize,
             _ => 0,
         }
     }
@@ -637,21 +653,24 @@ impl EMoney {
             };
             match brand {
                 1 => {
-                    enable(7, priority);
+                    enable(8, priority);
                     extra += 1;
                     enable(1, priority + 1);
                 }
-                2 | 3 | 5 | 6 | 8 | 9 => enable(deal_log::entry_of_sdk(brand), priority),
-                _ => {}
+                _ => {
+                    let entry = deal_log::entry_of_sdk(brand);
+                    if entry != 0 {
+                        enable(entry, priority);
+                    }
+                }
             }
         }
         self.brands.rebuild();
     }
 
-    /// A copy of the brand record for a facade brand (`0x140266890`).
     pub(crate) fn brand_record(&self, brand: LibamBrand) -> EMoneyBrandInfo {
         let entry = &self.brands.entries[self.brands.entry_of_brand(brand)];
-        EMoneyBrandInfo::new(entry.id, &entry.name, &entry.icon, u8::from(entry.balance))
+        EMoneyBrandInfo::new_with_qr(entry.id, &entry.name, &entry.icon, u8::from(entry.balance), u8::from(entry.qr_code))
     }
 
     pub(crate) fn brand_count(&self) -> usize {

@@ -21,7 +21,7 @@ pub(crate) struct AbaasLogCtrl {
 }
 impl AbaasLogCtrl {
     pub fn new(_: &Setup<'_>) -> Self {
-        Self { snapshot: client_snapshot!(ClientAbaasLog @ 0xE10), executor: Executor::default() }
+        Self { snapshot: client_snapshot!(ClientAbaasLog @ 0xE90), executor: Executor::default() }
     }
     fn generation(&self) -> u32 {
         snapshot_ref!(ClientAbaasLog, self.snapshot).generation()

@@ -317,29 +317,24 @@ fn com_port(cfg: &Config) -> MixedResult {
     let (ep, ap) = (e.display_port, p.display_port);
     match (e.enable, p.enable) {
         (true, true) => {
-            if ep == 0 && ap == 0 {
-                return Err("Both \"emoney.display_port\" and \"aimepay.display_port\" are zero.".to_owned());
-            }
             if ep != 0 && ap != 0 && ap != ep {
                 return Err("\"emoney.display_port\" and \"aimepay.display_port\" are different.".to_owned());
             }
             if ep != 0 {
                 entries.push((ep, "emoney.display_port".to_owned()));
-            } else {
+            } else if ap != 0 {
                 entries.push((ap, "aimepay.display_port".to_owned()));
             }
         }
         (true, false) => {
-            if ep == 0 {
-                return Err("\"emoney.display_port\" is out of range.".to_owned());
+            if ep != 0 {
+                entries.push((ep, "emoney.display_port".to_owned()));
             }
-            entries.push((ep, "emoney.display_port".to_owned()));
         }
         (false, true) => {
-            if ap == 0 {
-                return Err("\"aimepay.display_port\" is out of range.".to_owned());
+            if ap != 0 {
+                entries.push((ap, "aimepay.display_port".to_owned()));
             }
-            entries.push((ap, "aimepay.display_port".to_owned()));
         }
         (false, false) => {}
     }

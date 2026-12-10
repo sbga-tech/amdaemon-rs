@@ -71,8 +71,8 @@ pub struct ClientError<'b> {
     pub info: &'b [u8; 4],
 }
 
-server_block!(error, error_mut: ServerError, ServerErrorRef, ServerErrorMut @ 0x56B0);
-client_block!(error, error_mut: ClientError, ClientErrorRef, ClientErrorMut @ 0x1A58);
+server_block!(error, error_mut: ServerError, ServerErrorRef, ServerErrorMut @ 0x6FD0);
+client_block!(error, error_mut: ClientError, ClientErrorRef, ClientErrorMut @ 0x1AD8);
 
 /// `ipc::error::Task` (name table `0x1405EEEC0` read by `0x14006D890`; values ≥ 3 have no name).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, TryFromPrimitive)]
