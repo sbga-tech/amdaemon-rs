@@ -127,6 +127,7 @@ pub struct ServerAccounting {
     pub mode: u32,
     /// `LM.accountingEnabled()`.
     pub playable: bool,
+    pub info_valid: bool,
     /// `alpbExGetLogFullStatus == 1`.
     pub log_full: bool,
     /// `alpbExGetNearFullEnable == 1`.

@@ -235,6 +235,7 @@ pub struct EMoney {
     /// `log.root_path`: relative, at most 200 units.
     pub log_root_path: String,
     pub ignore_brand: [bool; 16],
+    pub qr_code_size: u32,
 }
 
 impl EMoney {
@@ -273,6 +274,11 @@ impl EMoney {
                 out.ignore_brand[n] = true;
             }
         }
+        if let Some(v) = section
+            .number_with("qr_code_size", |v| if (0.0..=1024.0).contains(&v) { Ok(v as u32) } else { Err("out of range.") })?
+        {
+            out.qr_code_size = v;
+        }
         Ok(out)
     }
 }
@@ -285,13 +291,14 @@ pub struct AbaasLog {
     pub root_path: String,
     /// Defaults to `true`, also for an absent section.
     pub use_network: bool,
+    pub upload_on_playing: bool,
     /// `log.level`, `0..=4`.
     pub log_level: u8,
 }
 
 impl Default for AbaasLog {
     fn default() -> Self {
-        Self { enable: false, root_path: String::new(), use_network: true, log_level: 0 }
+        Self { enable: false, root_path: String::new(), use_network: true, upload_on_playing: false, log_level: 0 }
     }
 }
 
@@ -307,6 +314,7 @@ impl AbaasLog {
             out.root_path = path;
         }
         out.use_network = section.bool("use_network")?.unwrap_or(true);
+        out.upload_on_playing = section.bool("upload_on_playing")?.unwrap_or(false);
         if let Some(log) = section.object("log")?
             && let Some(v) =
                 log.number_with("level", |v| if (0.0..=4.0).contains(&v) { Ok(v as u8) } else { Err("out of range.") })?

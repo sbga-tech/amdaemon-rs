@@ -117,7 +117,7 @@ fn serve(listener: TcpListener, connections: usize) -> JoinHandle<Vec<Wire>> {
 /// argument and serial.
 fn header(command: u16, len: u16) -> Vec<u8> {
     let mut frame = vec![0u8; usize::from(len)];
-    frame[0..4].copy_from_slice(&[0x3E, 0xA1, 0x23, 0x40]);
+    frame[0..4].copy_from_slice(&[0x3E, 0xA1, 0x03, 0x50]);
     frame[4..6].copy_from_slice(&command.to_le_bytes());
     frame[6..8].copy_from_slice(&len.to_le_bytes());
     frame[10..14].copy_from_slice(b"SBZZ");
@@ -250,7 +250,7 @@ fn unknown_reply_completes_on_the_first_block_without_waiting_for_eof() {
         let mut request = [0; 48];
         stream.read_exact(&mut request).expect("lookup request");
         let mut reply = [0; 16];
-        reply[..4].copy_from_slice(&[0x3E, 0xA1, 0x23, 0x40]);
+        reply[..4].copy_from_slice(&[0x3E, 0xA1, 0x03, 0x50]);
         reply[4..6].copy_from_slice(&0x7777u16.to_le_bytes());
         reply[8..10].copy_from_slice(&1u16.to_le_bytes());
         stream.write_all(&encrypt(&reply)).expect("unknown reply");
@@ -268,6 +268,6 @@ fn unknown_reply_completes_on_the_first_block_without_waiting_for_eof() {
     run(&mut lib, Op::AccountCheck(Box::new(block)), PollKind::AccountCheck, &mut 0);
     assert_eq!(lib.result().error, InternalCode::SERVER_TIMEOUT);
     let goodbye = server.join().expect("server thread");
-    assert_eq!(&goodbye[..8], &[0x3E, 0xA1, 0x23, 0x40, 102, 0, 32, 0]);
+    assert_eq!(&goodbye[..8], &[0x3E, 0xA1, 0x03, 0x50, 102, 0, 32, 0]);
     assert_eq!(&goodbye[8..], &[0; 24]);
 }

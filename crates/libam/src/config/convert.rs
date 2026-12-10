@@ -186,6 +186,7 @@ fn video(src: &Source<'_>, out: &mut AmConfig) -> Outcome {
     out.video.secondary_resolution = am::Resolution { width: secondary.width, height: secondary.height };
     out.video.secondary_angle = secondary.angle;
     out.video.ignore_unconnected = section.ignore_unconnected;
+    out.video.error_threshold = section.error_threshold;
     Ok(())
 }
 
@@ -193,6 +194,7 @@ fn video(src: &Source<'_>, out: &mut AmConfig) -> Outcome {
 fn backup(src: &Source<'_>, out: &mut AmConfig) -> Outcome {
     out.nvram.clear_eeprom_at_first_launch = src.config.backup.clear_eeprom_at_first_launch;
     out.nvram.clear_busram_at_first_launch = src.config.backup.clear_busram_at_first_launch;
+    out.nvram.data_area_capacity = src.config.backup.data_area_capacity;
     Ok(())
 }
 
@@ -319,6 +321,7 @@ fn credit(src: &Source<'_>, out: &mut AmConfig) -> Outcome {
         return Ok(());
     }
     credit.max_credit = section.max_credit;
+    credit.max_service_repeat = section.max_service_repeat;
     for (slot, &assign) in credit.coin_box_assign.iter_mut().zip(&section.coin_box_assign) {
         *slot = if assign == UNSET_U32 { UNSET_U64 } else { u64::from(assign) };
     }
@@ -525,6 +528,7 @@ fn emoney(src: &Source<'_>, out: &mut AmConfig) -> Outcome {
     emoney.log_level = u32::from(section.log_level);
     emoney.log_root_path = wide("emoney", &terminate_path(&section.log_root_path))?;
     emoney.aime_unit = u64::from(section.aime_unit);
+    emoney.qr_code_size = section.qr_code_size;
     for (&ignored, code) in section.ignore_brand.iter().zip(EMONEY_BRAND_CODES) {
         if ignored {
             emoney.brand_enabled[code] = false;
@@ -563,6 +567,7 @@ fn abaas_log(src: &Source<'_>, out: &mut AmConfig) -> Outcome {
     }
     abaas.root_path = wide("abaas_log", &terminate_path(&section.root_path))?;
     abaas.use_network = section.use_network;
+    abaas.upload_on_playing = section.upload_on_playing;
     abaas.level = match section.log_level {
         level @ 1..=3 => u32::from(level),
         _ => 0,

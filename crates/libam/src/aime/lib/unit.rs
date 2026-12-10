@@ -866,8 +866,37 @@ impl AimeLib {
         }
     }
 
+    fn pre_db_valid(&self) -> bool {
+        match self.status {
+            st::FELICA_ID_GET | st::FELICA_ID_REGIST => {
+                self.r.felica_idm != [0; 8] && self.r.felica_pmm != [0; 8]
+            }
+            st::ACCOUNT_REGIST | st::ACCOUNT_GET => {
+                if self.reader.is_some() && self.strings.fw.is_empty() {
+                    return false;
+                }
+                if self.r.card_kind == 1 {
+                    return self.r.aux != 0
+                        && self.r.access_code != [0xFF; 10]
+                        && self.r.card_code != [0xFF; 4];
+                }
+                true
+            }
+            st::ACCOUNT_GET_S => {
+                (!self.reader.is_some() || !self.strings.fw.is_empty())
+                    && self.r.lite_s_extra.iter().any(|&b| b != 0)
+            }
+            _ => true,
+        }
+    }
+
     fn state_db_op(&mut self, first: bool) {
         if first {
+            if !self.pre_db_valid() {
+                self.r.error = InternalCode::SERVER_ERROR;
+                self.set_status(st::STOP);
+                return;
+            }
             let op = self.state_op();
             let server = self.db.as_ref().and_then(|db| db.server);
             let job = db::spawn(db::job(Arc::clone(&self.transport), server, self.params(), op));

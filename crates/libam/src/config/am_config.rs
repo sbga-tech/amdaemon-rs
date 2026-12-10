@@ -434,12 +434,21 @@ pub struct GenericIoConfig {
 }
 
 /// `nvram` (`am::nvram::Config`, `0x1EA0`, spec §3.8): the `backup` flags.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NvramConfig {
-    /// `clear_eeprom_at_first_launch`.
     pub clear_eeprom_at_first_launch: bool,
-    /// `clear_busram_at_first_launch`.
     pub clear_busram_at_first_launch: bool,
+    pub data_area_capacity: u32,
+}
+
+impl Default for NvramConfig {
+    fn default() -> Self {
+        Self {
+            clear_eeprom_at_first_launch: false,
+            clear_busram_at_first_launch: false,
+            data_area_capacity: 8,
+        }
+    }
 }
 
 /// `CreditRule` (64 bytes, spec §4.18). [`UNSET_U32`] means "unset".
@@ -496,6 +505,7 @@ pub struct CreditConfig {
     pub enable: bool,
     /// `max_credit` ([`UNSET_U32`] unset).
     pub max_credit: u32,
+    pub max_service_repeat: u32,
     /// Coin box per play slot ([`UNSET_U64`] = unassigned).
     pub coin_box_assign: [u64; 8],
     /// Credit rule block.
@@ -513,6 +523,7 @@ impl Default for CreditConfig {
         Self {
             enable: false,
             max_credit: UNSET_U32,
+            max_service_repeat: UNSET_U32,
             coin_box_assign: [UNSET_U64; 8],
             rule: CreditRule::default(),
             notify_interval: 1,
@@ -564,22 +575,31 @@ pub struct Resolution {
 }
 
 /// `video` (`am::video::Config`, `0x2520`, spec §3.12).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoConfig {
-    /// `enable`.
     pub enable: bool,
-    /// Display mode 0/1/2.
     pub mode: u32,
-    /// Primary monitor resolution.
     pub resolution: Resolution,
-    /// Secondary monitor resolution.
     pub secondary_resolution: Resolution,
-    /// Primary monitor angle (0, 90, 180 or 270 once validated).
     pub angle: u16,
-    /// Secondary monitor angle.
     pub secondary_angle: u16,
-    /// `ignore_unconnected`.
     pub ignore_unconnected: bool,
+    pub error_threshold: u8,
+}
+
+impl Default for VideoConfig {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            mode: 0,
+            resolution: Resolution::default(),
+            secondary_resolution: Resolution::default(),
+            angle: 0,
+            secondary_angle: 0,
+            ignore_unconnected: false,
+            error_threshold: 10,
+        }
+    }
 }
 
 /// `storage` (`am::storage::Config`, `0x2540`, spec §3.13). The daemon never fills it.
@@ -811,6 +831,7 @@ pub struct EMoneyConfig {
     pub log_root_path: WideStr<260>,
     /// Aime reader index used for e-money (validated against the Aime unit count).
     pub aime_unit: u64,
+    pub qr_code_size: u32,
     /// Listeners installed by the e-money controller.
     pub app: EMoneyAppConfig,
 }
@@ -826,6 +847,7 @@ impl Default for EMoneyConfig {
             log_level: 0,
             log_root_path: WideStr::default(),
             aime_unit: 0,
+            qr_code_size: 0,
             app: EMoneyAppConfig::default(),
         }
     }
@@ -853,13 +875,14 @@ pub struct AbaasLogConfig {
     pub root_path: WideStr<200>,
     /// `use_network`; default `true`.
     pub use_network: bool,
+    pub upload_on_playing: bool,
     /// Log level `0..=3`.
     pub level: u32,
 }
 
 impl Default for AbaasLogConfig {
     fn default() -> Self {
-        Self { enable: false, root_path: WideStr::default(), use_network: true, level: 0 }
+        Self { enable: false, root_path: WideStr::default(), use_network: true, upload_on_playing: false, level: 0 }
     }
 }
 

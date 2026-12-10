@@ -13,7 +13,7 @@ use super::{InternalCode, RawCampaignClear, RawCampaignInfo, flags};
 /// Header magic (bytes `3E A1`).
 pub const MAGIC: u16 = 0xA13E;
 /// Header version (bytes `23 40`).
-pub const VERSION: u16 = 0x4023;
+pub const VERSION: u16 = 0x5003;
 /// The AES key: the first 16 bytes of `Copyright(C)SEGA` (`0x14035ED80`).
 pub const KEY: &[u8; 16] = b"Copyright(C)SEGA";
 /// Header length.

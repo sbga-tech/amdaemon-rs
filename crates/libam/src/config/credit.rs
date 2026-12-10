@@ -23,6 +23,7 @@ pub struct Credit {
     pub enable: bool,
     /// `max_credit`: `1..=99`, or [`UNSET`].
     pub max_credit: u32,
+    pub max_service_repeat: u32,
     /// `coin_box_assign`: `0..=3` per player, [`UNSET`] when not given (the prelude fills the players' slots).
     pub coin_box_assign: [u32; 8],
     /// `config.coin_chute_type_common`; `None` when the key is absent.
@@ -47,6 +48,7 @@ impl Default for Credit {
         Self {
             enable: false,
             max_credit: UNSET,
+            max_service_repeat: UNSET,
             coin_box_assign: [UNSET; 8],
             coin_chute_type_common: None,
             service_type_common: None,
@@ -84,6 +86,9 @@ impl Credit {
 
         if let Some(v) = section.number_with("max_credit", |v| minus_one_or(v, 1.0, 99.0).map(|i| i as u32))? {
             out.max_credit = v;
+        }
+        if let Some(v) = section.number_with("max_service_repeat", |v| minus_one_or(v, 1.0, 99.0).map(|i| i as u32))? {
+            out.max_service_repeat = v;
         }
         if let Some(list) = section.array("coin_box_assign")? {
             if list.len() != max_player as usize {

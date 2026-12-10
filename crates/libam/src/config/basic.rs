@@ -160,14 +160,25 @@ impl Resolution {
 }
 
 /// Section `video` (`Config+0x4EE64`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Video {
-    /// `video.enable`: `true` when the section object exists without the key.
     pub enable: bool,
     pub mode: VideoMode,
-    /// Primary and secondary resolution (the `monitor` array fills both slots in order).
     pub resolutions: [Resolution; 2],
     pub ignore_unconnected: bool,
+    pub error_threshold: u8,
+}
+
+impl Default for Video {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            mode: VideoMode::default(),
+            resolutions: [Resolution::default(); 2],
+            ignore_unconnected: false,
+            error_threshold: 10,
+        }
+    }
 }
 
 impl Video {
@@ -212,15 +223,31 @@ impl Video {
             secondary.height = primary.height;
         }
         out.ignore_unconnected = section.bool("ignore_unconnected")?.unwrap_or(false);
+        if let Some(v) = section.number_with("error_threshold", |v| {
+            if (3.0..=20.0).contains(&v) { Ok(v as u8) } else { Err("out of range.") }
+        })? {
+            out.error_threshold = v;
+        }
         Ok(out)
     }
 }
 
 /// Section `backup` (`Config+0x4F354`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Backup {
     pub clear_eeprom_at_first_launch: bool,
     pub clear_busram_at_first_launch: bool,
+    pub data_area_capacity: u32,
+}
+
+impl Default for Backup {
+    fn default() -> Self {
+        Self {
+            clear_eeprom_at_first_launch: false,
+            clear_busram_at_first_launch: false,
+            data_area_capacity: 8,
+        }
+    }
 }
 
 impl Backup {
@@ -229,6 +256,12 @@ impl Backup {
         let Some(section) = Obj::section(root, "backup")? else { return Ok(out) };
         out.clear_eeprom_at_first_launch = section.bool("clear_eeprom_at_first_launch")?.unwrap_or(false);
         out.clear_busram_at_first_launch = section.bool("clear_busram_at_first_launch")?.unwrap_or(false);
+        if let Some(v) = section.number_with("data_area_capacity", |v| {
+            let n = v as u32;
+            if matches!(n, 8 | 16 | 32) && v == f64::from(n) { Ok(n) } else { Err("out of range.") }
+        })? {
+            out.data_area_capacity = v;
+        }
         Ok(out)
     }
 }

@@ -67,12 +67,14 @@ impl AccountingController {
         let seconds_until_report =
             self.port.seconds_until_report().unwrap_or(ServerAccounting::UNKNOWN_SECONDS_UNTIL_REPORT);
         // An absent entry leaves the published value alone, which is what an unwritten item or time needs.
+        let mode = ctx.server.allnet_accounting().mode();
         let mut patch = ServerAccountingPatch {
             playable: Some(playable),
             seconds_until_report: Some(seconds_until_report),
             ..ServerAccountingPatch::default()
         };
         if let Ok(Some(info)) = info {
+            patch.info_valid = Some(true);
             patch.log_full = Some(info.log_full);
             patch.near_full_enabled = Some(info.near_full);
             if info.play_count.valid {
@@ -85,6 +87,18 @@ impl AccountingController {
             }
             patch.report_time = time_micros(&info.report_time);
             patch.bg_report_time = time_micros(&info.bg_report_time);
+        } else {
+            patch.info_valid = Some(false);
+            patch.log_full = Some(false);
+            patch.near_full_enabled = Some(mode == 1 || mode == 3);
+            let zero = || AccountingPlayCountItemPatch { month: Some(0), count: Some(0) };
+            patch.play_count = Some(AccountingPlayCountPatch {
+                current: Some(zero()),
+                last: Some(zero()),
+                before_last: Some(zero()),
+            });
+            patch.report_time = Some(0);
+            patch.bg_report_time = Some(0);
         }
         ctx.server.allnet_accounting_mut().copy_from(&patch).expect("scalar fields accept every value");
     }
@@ -276,6 +290,7 @@ impl Controller for AccountingController {
         let patch = ServerAccountingPatch {
             mode: Some(0),
             playable: Some(false),
+            info_valid: Some(false),
             log_full: Some(false),
             near_full_enabled: Some(false),
             seconds_until_report: Some(ServerAccounting::UNKNOWN_SECONDS_UNTIL_REPORT),
@@ -594,6 +609,7 @@ mod tests {
             }),
             mode: Some(3),
             playable: Some(true),
+            info_valid: Some(true),
             log_full: Some(true),
             near_full_enabled: Some(true),
             seconds_until_report: Some(5),
@@ -606,7 +622,7 @@ mod tests {
             bg_report_time: Some(0x0303_0303_0303_0303),
         };
         rig.h.server.allnet_accounting_mut().copy_from(&sentinel).expect("scalar fields accept every value");
-        let pads = [(0x13, 1), (0x24, 4), (0x34, 4), (0x44, 4)];
+        let pads = [(0x24, 4), (0x34, 4), (0x44, 4)];
         for (offset, len) in pads {
             rig.h.server.span_mut(offset, len).fill(0xAB);
         }
@@ -733,7 +749,7 @@ mod tests {
         rig.pre();
         let sd = rig.sd();
         assert!(sd.playable());
-        assert!(!sd.log_full() && !sd.near_full_enabled());
+        assert!(!sd.info_valid() && !sd.log_full() && sd.near_full_enabled());
         assert_eq!(sd.seconds_until_report(), 900);
         assert_eq!(rig.libam.borrow().info_reads, 1);
     }
