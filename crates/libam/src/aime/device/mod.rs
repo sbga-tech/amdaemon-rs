@@ -370,7 +370,7 @@ impl Reader {
     fn led(&mut self, rgb: [u8; 3]) -> Result<(), SendError> {
         self.with(|hub, u| {
             let unit = &hub.units[u];
-            if !unit.info.led_present || (rgb != [0; 3] && unit.led_cancelled) {
+            if !unit.info.led_present {
                 return Ok(());
             }
             let payload = [unit.addr, rgb[0], rgb[1], rgb[2]];
@@ -451,10 +451,12 @@ impl Reader {
         self.with(|hub, u| hub.units[u].rw || hub.units[u].pending)
     }
 
-    /// Puts the LED queue in the cancelled state (`+16850`): non-zero colours are dropped until the next
-    /// [`Reader::start_polling`]; "all off" still goes out.
+    pub(super) fn port_idle(&self) -> bool {
+        self.with(|hub, u| hub.port_idle(u))
+    }
+
     pub fn cancel_led(&mut self) {
-        self.with(|hub, u| hub.units[u].led_cancelled = true);
+        self.with(|hub, u| hub.cancel_led(u));
     }
 
     /// Sets the LED colour (`0x14032D000`, command 0x81); dropped when no LED board answered.

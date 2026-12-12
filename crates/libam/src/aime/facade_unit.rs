@@ -2,7 +2,7 @@
 //! sequencer, the commands' bodies over the aimelib core, the result blocks and the unit's events.
 
 use crate::aime::{
-    AccessCode, AimeEvent, CardInfo, FinishedStatus, FinishedTask, LibamAimeId, ReaderInfo, RelatedSegaId,
+    AccessCode, AimeEvent, CardInfo, FinishedStatus, FinishedTask, LedPattern, LibamAimeId, ReaderInfo, RelatedSegaId,
     UnitTaskFinished,
 };
 use crate::error::FatalError;
@@ -21,6 +21,34 @@ const FORCED_FAILURE: u32 = 10;
 /// Internal aimelib codes the check commands treat as "unknown to the server" (C 11.1).
 const FELICA_ID_NOT_FOUND: u32 = 12;
 const AIME_ID_NOT_FOUND: u32 = 15;
+
+const LED_WRITE_TIMEOUT_MS: u64 = 1_000;
+
+impl LedPattern {
+    fn rgb(self) -> [u8; 3] {
+        match self {
+            Self::None => [0, 0, 0],
+            Self::Scanning => [255, 255, 255],
+            Self::Success => [0, 0, 255],
+            Self::Warning => [255, 255, 0],
+            Self::Error => [255, 0, 0],
+        }
+    }
+
+    fn duration_ms(self) -> Option<u64> {
+        match self {
+            Self::None | Self::Scanning => None,
+            Self::Success | Self::Warning => Some(2_000),
+            Self::Error => Some(3_000),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LedWrite {
+    started_ms: u64,
+    saw_busy: bool,
+}
 
 /// The commands of a unit sequencer (A.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +105,7 @@ pub(super) struct Tick<'a> {
     pub permit: bool,
     /// The Aime DB answered the last alive check.
     pub db_alive: bool,
+    pub network_ready: bool,
     /// The global flag byte that selects fatal 87 instead of 84.
     pub develop: bool,
     /// The module is operational: an idle unit may re-detect.
@@ -116,7 +145,6 @@ pub(super) struct Unit {
     end_pending: bool,
     need_felica: bool,
     need_aime: bool,
-    reader_ready: bool,
     led_capable: bool,
     reader: ReaderInfo,
     card: CardInfo,
@@ -125,7 +153,10 @@ pub(super) struct Unit {
     sega: Option<RelatedSegaId>,
     /// The `(aime id, card id)` pair of the last result, until the module takes it for the user-info list.
     card_entry: Option<(u32, [u8; 8])>,
-    pattern: u32,
+    pattern: LedPattern,
+    pattern_since_ms: u64,
+    led_lit: bool,
+    led_write: Option<LedWrite>,
     idle_since_ms: u64,
     /// The unit's owner slot (`module+2680+24*i`, `0x1402563B0` / `0x1402563D0` / `0x140259670`), shared with the
     /// e-money store-card reader.
@@ -144,7 +175,7 @@ impl Unit {
     /// A unit over its aimelib object; the LED controller reports pattern 0 at construction (A.8).
     pub(super) fn new(index: usize, flag: bool, lib: AimeLib, now_ms: u64, events: &mut Vec<AimeEvent>) -> Self {
         events.push(AimeEvent::ChangeLedLightPattern { unit: index as u64, pattern: 0 });
-        Self {
+        let unit = Self {
             index,
             flag,
             lib,
@@ -164,7 +195,6 @@ impl Unit {
             end_pending: false,
             need_felica: false,
             need_aime: false,
-            reader_ready: false,
             led_capable: false,
             reader: Self::blank_reader(),
             card: CardInfo::default(),
@@ -172,10 +202,25 @@ impl Unit {
             aime: LibamAimeId { id: u32::MAX, flag: false },
             sega: None,
             card_entry: None,
-            pattern: 0,
+            pattern: LedPattern::None,
+            pattern_since_ms: now_ms,
+            led_lit: false,
+            led_write: None,
             idle_since_ms: now_ms,
             slot: UnitSlot::default(),
+        };
+        for task in [
+            FinishedTask::DetectCardReader,
+            FinishedTask::ScanNfcChip,
+            FinishedTask::CheckFelicaRegistered,
+            FinishedTask::RegisterFelica,
+            FinishedTask::CheckAimeIdRegistered,
+            FinishedTask::RegisterAimeId,
+            FinishedTask::UpdateFirmware,
+        ] {
+            unit.emit(events, task, FinishedStatus::Queued);
         }
+        unit
     }
 
     fn blank_reader() -> ReaderInfo {
@@ -223,8 +268,11 @@ impl Unit {
         self.card_entry.take()
     }
 
-    fn emit(&self, t: &mut Tick<'_>, cmd_task: FinishedTask, status: FinishedStatus) {
-        t.events.push(AimeEvent::UnitTaskFinished(Box::new(UnitTaskFinished {
+    fn emit(&self, events: &mut Vec<AimeEvent>, cmd_task: FinishedTask, status: FinishedStatus) {
+        if cmd_task == FinishedTask::None {
+            return;
+        }
+        events.push(AimeEvent::UnitTaskFinished(Box::new(UnitTaskFinished {
             unit: self.index as u64,
             task: cmd_task,
             status,
@@ -253,10 +301,9 @@ impl Unit {
         self.slot.available_to(Holder::Aime)
     }
 
-    /// The slot follows the sequence: the aime module holds the unit while a sequence (or the command of an
-    /// abandoned one) runs, and gives it back when the unit is idle.
     pub(super) fn sync_slot(&self) {
-        if self.busy() || self.end_pending || self.draining.is_some() {
+        let lighting = self.pattern != LedPattern::None || self.led_lit || self.led_write.is_some();
+        if self.busy() || self.end_pending || self.draining.is_some() || lighting {
             self.slot.acquire(Holder::Aime);
         } else {
             self.slot.release(Holder::Aime);
@@ -265,11 +312,12 @@ impl Unit {
 
     /// Starts a sequence of `kind` (A.3, A.4). `Err(3)` while another one runs or the e-money reader holds the unit.
     pub(super) fn start(&mut self, kind: u32, t: &mut Tick<'_>) -> AmResult {
-        if !self.available() || (self.busy() && !self.auto_restart) {
+        let joining_detect = self.busy() && self.auto_restart && matches!(kind, 2 | 5);
+        if !self.available() || (self.busy() && !joining_detect) {
             return Err(AmError::code(AmError::BUSY));
         }
-        if self.busy() {
-            self.abandon(t.now_ms);
+        if matches!(kind, 1 | 7) {
+            self.set_led([0; 3], t.now_ms, t.events);
         }
         self.auto_restart = kind == 1;
         self.reset_results();
@@ -279,7 +327,7 @@ impl Unit {
             2 => vec![Cmd::Detect, Cmd::Scan],
             5 => {
                 let mut list = vec![Cmd::Detect, Cmd::Scan];
-                if self.reader_ready {
+                if t.network_ready {
                     list.extend([Cmd::CheckFelica, Cmd::RegisterFelica, Cmd::CheckAime, Cmd::RegisterAime]);
                 } else {
                     list.push(Cmd::ForceFailure);
@@ -288,26 +336,19 @@ impl Unit {
             }
             _ => vec![Cmd::Firmware, Cmd::Detect],
         };
-        self.current = 0;
-        self.started = false;
-        self.confirmed = false;
-        self.cancel_sent = false;
-        self.polling = None;
+        if !joining_detect {
+            self.current = 0;
+            self.started = false;
+            self.confirmed = false;
+            self.cancel_sent = false;
+            self.polling = None;
+            self.seq = Seq::Running;
+        }
         self.error_code = 0;
         self.end_pending = false;
         self.phase = 1;
-        self.seq = Seq::Running;
-        // The unit reset (`0x140259730`): every command reports "queued".
-        for task in [
-            FinishedTask::DetectCardReader,
-            FinishedTask::ScanNfcChip,
-            FinishedTask::CheckFelicaRegistered,
-            FinishedTask::RegisterFelica,
-            FinishedTask::CheckAimeIdRegistered,
-            FinishedTask::RegisterAimeId,
-            FinishedTask::UpdateFirmware,
-        ] {
-            self.emit(t, task, FinishedStatus::Queued);
+        for cmd in &self.list[usize::from(joining_detect)..] {
+            self.emit(t.events, cmd.task(), FinishedStatus::Queued);
         }
         self.sync_slot();
         Ok(())
@@ -328,47 +369,81 @@ impl Unit {
         }
     }
 
-    /// Drops the running sequence without events (terminate, restart, a replaced auto rescan).
-    pub(super) fn abandon(&mut self, now_ms: u64) {
+    pub(super) fn abandon(&mut self, now_ms: u64, events: &mut Vec<AimeEvent>) {
         if self.started
             && let Some(kind) = self.polling.take()
         {
             self.lib.cancel(now_ms);
             self.draining = Some(kind);
         }
-        if self.led_capable && self.pattern != 0 {
-            self.lib.set_led_color([0; 3]);
+        if self.available() {
+            self.set_led([0; 3], now_ms, events);
         }
         self.seq = Seq::Idle;
         self.started = false;
         self.end_pending = false;
         self.phase = 0;
-        self.pattern = 0;
         self.sync_slot();
     }
 
-    pub(super) fn set_led(&mut self, rgb: [u8; 3]) {
+    fn write_led(&mut self, rgb: [u8; 3], now_ms: u64) {
+        let _ = self.lib.set_led_color(rgb);
+        self.led_write = Some(LedWrite { started_ms: now_ms, saw_busy: false });
+    }
+
+    pub(super) fn set_led(&mut self, rgb: [u8; 3], now_ms: u64, events: &mut Vec<AimeEvent>) {
         if self.led_capable {
-            self.lib.set_led_color(rgb);
+            self.change_pattern(LedPattern::None, events);
+            self.led_lit = false;
+            self.write_led(rgb, now_ms);
+            self.sync_slot();
         }
     }
 
-    /// `0x1402A1CD0`: patterns above 4 are ignored; a change raises the listener (`0x1402A1E10`).
-    pub(super) fn set_pattern(&mut self, pattern: u32, events: &mut Vec<AimeEvent>) {
-        if pattern > 4 {
-            return;
-        }
-        if pattern != self.pattern {
+    fn change_pattern(&mut self, pattern: LedPattern, events: &mut Vec<AimeEvent>) {
+        if self.pattern != pattern {
             self.pattern = pattern;
-            events.push(AimeEvent::ChangeLedLightPattern { unit: self.index as u64, pattern });
+            self.led_write = None;
+            events.push(AimeEvent::ChangeLedLightPattern { unit: self.index as u64, pattern: pattern as u32 });
         }
+    }
+
+    pub(super) fn set_pattern(&mut self, pattern: LedPattern, now_ms: u64, events: &mut Vec<AimeEvent>) {
         if self.led_capable {
-            self.lib.set_led_pattern(pattern as u8);
+            self.select_pattern(pattern, now_ms, events);
+        }
+    }
+
+    fn select_pattern(&mut self, pattern: LedPattern, now_ms: u64, events: &mut Vec<AimeEvent>) {
+        self.change_pattern(pattern, events);
+        self.pattern_since_ms = now_ms;
+        self.led_lit = pattern == LedPattern::None;
+        self.sync_slot();
+    }
+
+    fn step_led(&mut self, t: &mut Tick<'_>) {
+        if let Some(write) = &mut self.led_write {
+            let idle = self.lib.is_unit_idle();
+            write.saw_busy |= !idle;
+            let completed = idle && write.saw_busy;
+            if !completed && t.now_ms.saturating_sub(write.started_ms) < LED_WRITE_TIMEOUT_MS {
+                return;
+            }
+            self.led_write = None;
+        }
+        if self.pattern.duration_ms().is_some_and(|ms| t.now_ms.saturating_sub(self.pattern_since_ms) >= ms) {
+            self.change_pattern(LedPattern::None, t.events);
+        }
+        let lit = self.pattern != LedPattern::None;
+        if self.led_lit != lit {
+            self.write_led(self.pattern.rgb(), t.now_ms);
+            self.led_lit = lit;
         }
     }
 
     /// One frame of the unit (`0x140259900`). Returns the fatal error a finished sequence reports.
     pub(super) fn step(&mut self, t: &mut Tick<'_>) -> Option<(u16, u16)> {
+        self.step_led(t);
         if let Some(kind) = self.draining
             && self.lib.poll(kind, t.now_ms)
         {
@@ -391,6 +466,8 @@ impl Unit {
                 if self.auto_rescan
                     && t.rescan_ok
                     && self.phase == 2
+                    && !self.reader.detected
+                    && self.slot.holder() == Holder::Free
                     && t.now_ms.saturating_sub(self.idle_since_ms) >= RESCAN_AFTER_MS
                 {
                     let _ = self.start(1, t);
@@ -423,7 +500,10 @@ impl Unit {
             }
             self.polling = None;
         }
-        self.emit(t, cmd.task(), FinishedStatus::Cancelled);
+        if cmd == Cmd::Scan && self.started {
+            self.change_pattern(LedPattern::None, t.events);
+        }
+        self.emit(t.events, cmd.task(), FinishedStatus::Cancelled);
         self.seq = Seq::Failed;
         self.end_pending = true;
     }
@@ -434,10 +514,13 @@ impl Unit {
             if cmd == Cmd::Scan && !t.permit {
                 return;
             }
-            self.emit(t, cmd.task(), FinishedStatus::Started);
+            self.emit(t.events, cmd.task(), FinishedStatus::Started);
             self.started = true;
             self.confirmed = false;
             let first = self.start_cmd(cmd, t);
+            if cmd == Cmd::Scan {
+                self.select_pattern(LedPattern::Scanning, t.now_ms, t.events);
+            }
             self.settle(cmd, first, t);
             return;
         }
@@ -464,6 +547,9 @@ impl Unit {
 
     /// Applies the outcome of a command step (A.4: success advances, failure skips the rest).
     fn settle(&mut self, cmd: Cmd, outcome: Poll, t: &mut Tick<'_>) {
+        if cmd == Cmd::Scan && matches!(outcome, Poll::Ok | Poll::Fail(_)) {
+            self.change_pattern(LedPattern::None, t.events);
+        }
         match outcome {
             Poll::Pending => {}
             Poll::Question(question) => {
@@ -471,7 +557,7 @@ impl Unit {
                 self.seq = Seq::Question;
             }
             Poll::Ok => {
-                self.emit(t, cmd.task(), FinishedStatus::Succeeded);
+                self.emit(t.events, cmd.task(), FinishedStatus::Succeeded);
                 self.current += 1;
                 self.started = false;
                 if self.current >= self.list.len() {
@@ -482,7 +568,7 @@ impl Unit {
             }
             Poll::Fail(code) => {
                 self.error_code = code;
-                self.emit(t, cmd.task(), FinishedStatus::Failed);
+                self.emit(t.events, cmd.task(), FinishedStatus::Failed);
                 self.seq = Seq::Failed;
                 self.end_pending = true;
             }
@@ -582,12 +668,12 @@ impl Unit {
                     let strings = self.lib.reader_strings();
                     self.reader =
                         ReaderInfo { detected: true, hard_version: wide(&strings.hw), firm_version: wide(&strings.fw) };
-                    self.reader_ready = true;
                     self.led_capable = strings.led_present;
                     Poll::Ok
                 } else {
-                    self.reader = Self::blank_reader();
-                    self.reader_ready = false;
+                    if code != 1 {
+                        self.invalidate_reader();
+                    }
                     Poll::Fail(code)
                 }
             }
@@ -620,13 +706,13 @@ impl Unit {
 
     /// SDK progress can invalidate shared readiness without changing its lease or physical transport.
     pub(super) fn invalidate_reader(&mut self) {
-        self.reader_ready = false;
+        self.led_capable = false;
         self.reader = Self::blank_reader();
     }
 
     /// Cached shared-reader readiness, invalidated independently from physical initialization.
     pub(super) fn reader_ready(&self) -> bool {
-        self.reader_ready
+        self.reader.detected
     }
 
     /// Copies the aimelib result block `R` into the unit's result blocks (`+3436 .. +3616`).

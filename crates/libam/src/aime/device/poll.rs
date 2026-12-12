@@ -84,12 +84,12 @@ impl Hub {
     /// Clears the scan state and sends Start Polling (`0x1403317D0`).
     pub(super) fn start_polling(&mut self, u: usize, filter: u8, timeout_ms: u64, now: u64) {
         let timeout = self.units[u].config.command_timeout_ms;
+        self.resume_led(u);
         {
             let unit = &mut self.units[u];
             unit.filter = filter;
             unit.has_time_limit = timeout_ms != 0;
             unit.scan_deadline = now + timeout_ms;
-            unit.led_cancelled = false;
             unit.stop = false;
             unit.felica_follow = 0;
             unit.card_count = 0;

@@ -418,6 +418,23 @@ fn led_commands_carry_the_board_and_the_colour() {
 }
 
 #[test]
+fn cancelling_leds_flushes_pending_colours_until_polling_resumes() {
+    let mut rig = Rig::new();
+    assert_eq!(rig.init(), InitStep::Done);
+    rig.reader.set_led_colour([255, 0, 0]).unwrap();
+    rig.reader.set_led_colour([0, 0, 255]).unwrap();
+    rig.reader.cancel_led();
+    rig.ports.tick(rig.now + 20);
+    rig.ports.tick(rig.now + 40);
+    assert!(!rig.commands().contains(&cmd::LED_COLOUR));
+    rig.reader.start_polling(3, 5_000, rig.now + 60);
+    rig.reader.set_led_colour([0, 255, 0]).unwrap();
+    rig.ports.tick(rig.now + 80);
+    rig.ports.tick(rig.now + 100);
+    assert_eq!(rig.sim.led_colour(), [0, 255, 0]);
+}
+
+#[test]
 fn contested_ports_still_create_bindable_contexts() {
     let serial = SimSerial::new();
     serial.aime_reader(7).fail_open();

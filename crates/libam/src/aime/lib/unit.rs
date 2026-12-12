@@ -1298,9 +1298,8 @@ impl AimeLib {
         present && reader.set_led_pattern(index).is_ok()
     }
 
-    /// The unit idle check (`0x14032BF40`): no queued reader command.
     pub fn is_unit_idle(&self) -> bool {
-        self.reader.as_ref().is_none_or(|reader| !reader.busy())
+        self.reader.as_ref().is_none_or(|reader| reader.port_idle())
     }
 
     /// `true` after the last alive check (cmd 100/101) the server answered with status 1.

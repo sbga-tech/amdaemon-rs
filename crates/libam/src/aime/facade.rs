@@ -37,6 +37,7 @@ macro_rules! tick {
             now_ms: $now,
             permit: $aime.permit && !$aime.suspended,
             db_alive: $aime.net.as_ref().is_some_and(NetworkClient::is_alive),
+            network_ready: $aime.net.as_ref().is_some_and(NetworkClient::ready),
             develop: $aime.develop,
             rescan_ok: $aime.phase == 3,
             tm: crate::util::tm_from_date_time($crate::time::DateTime::from($clock.local_now())),
@@ -167,7 +168,7 @@ impl Aime {
     /// Closes the readers and drops every object (`0x140228E60`).
     fn shutdown(&mut self, now: u64) {
         for unit in &mut self.units {
-            unit.abandon(now);
+            unit.abandon(now, &mut self.events);
             unit.lib_mut().terminate(now);
         }
         self.units.clear();
@@ -380,7 +381,7 @@ impl Aime {
         }
         let now = self.now_ms;
         for unit in &mut self.units {
-            unit.abandon(now);
+            unit.abandon(now, &mut self.events);
         }
         self.db_dead = false;
         if let Some(net) = &mut self.net {
@@ -553,16 +554,7 @@ impl Aime {
         Ok(())
     }
 
-    pub(super) fn set_led(&mut self, unit: usize, rgb: [u8; 3]) -> AmResult {
-        let unit = self.unit_mut(unit).ok_or(AmError::code(AmError::INVALID_ARGUMENT))?;
-        if !unit.available() {
-            return Err(AmError::code(AmError::BUSY));
-        }
-        unit.set_led(rgb);
-        Ok(())
-    }
-
-    pub(super) fn set_led_pattern(&mut self, unit: usize, pattern: LedPattern) -> AmResult {
+    fn led_unit(&mut self, unit: usize) -> Result<(&mut Unit, &mut Vec<AimeEvent>), AmError> {
         if !self.usable() {
             return Err(AmError::code(AmError::INVALID_ARGUMENT));
         }
@@ -570,7 +562,18 @@ impl Aime {
         if !unit.available() {
             return Err(AmError::code(AmError::BUSY));
         }
-        unit.set_pattern(pattern as u32, &mut self.events);
+        Ok((unit, &mut self.events))
+    }
+
+    pub(super) fn set_led(&mut self, unit: usize, rgb: [u8; 3], now_ms: u64) -> AmResult {
+        let (unit, events) = self.led_unit(unit)?;
+        unit.set_led(rgb, now_ms, events);
+        Ok(())
+    }
+
+    pub(super) fn set_led_pattern(&mut self, unit: usize, pattern: LedPattern, now_ms: u64) -> AmResult {
+        let (unit, events) = self.led_unit(unit)?;
+        unit.set_pattern(pattern, now_ms, events);
         Ok(())
     }
 

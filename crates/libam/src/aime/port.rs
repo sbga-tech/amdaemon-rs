@@ -371,12 +371,12 @@ impl AimePort for AimeHandle {
 
     fn set_led(&mut self, unit: usize, red: u8, green: u8, blue: u8) -> AmResult {
         self.0.guard()?;
-        self.0.with(|core| core.aime.set_led(unit, [red, green, blue]))
+        self.0.with(|core| core.aime.set_led(unit, [red, green, blue], core.clock.tick_ms()))
     }
 
     fn set_led_pattern(&mut self, unit: usize, pattern: LedPattern) -> AmResult {
         self.0.guard()?;
-        self.0.with(|core| core.aime.set_led_pattern(unit, pattern))
+        self.0.with(|core| core.aime.set_led_pattern(unit, pattern, core.clock.tick_ms()))
     }
 
     fn reader_info(&self, unit: usize) -> Option<ReaderInfo> {

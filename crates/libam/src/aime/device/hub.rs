@@ -38,6 +38,7 @@ struct Port {
     asm: Assembler,
     seq: u8,
     queue: VecDeque<Queued>,
+    led_cancelled: bool,
     last_activity: u64,
     hold_ms: u64,
     /// Failed attempts at sending the head so far.
@@ -63,8 +64,6 @@ pub(super) struct Unit {
     pub stop: bool,
     /// rw flag bit of the port (`+16856`).
     pub rw: bool,
-    /// LED queue cancelled (`+16850` family): only "all off" is sent.
-    pub led_cancelled: bool,
     /// Response of the command in flight, delivered by the pump.
     pub response: Option<Response>,
     /// A command of this unit is queued or outstanding.
@@ -142,7 +141,6 @@ impl Unit {
             unit_error: false,
             stop: false,
             rw: false,
-            led_cancelled: false,
             response: None,
             pending: false,
             timer_ms: 0,
@@ -259,6 +257,7 @@ impl Hub {
                 asm: Assembler::default(),
                 seq: 0,
                 queue: VecDeque::new(),
+                led_cancelled: false,
                 last_activity: 0,
                 hold_ms: 0,
                 failed_sends: 0,
@@ -297,6 +296,22 @@ impl Hub {
         0
     }
 
+    pub(super) fn port_idle(&self, u: usize) -> bool {
+        self.ports[self.units[u].port].line.is_none()
+    }
+
+    pub(super) fn cancel_led(&mut self, u: usize) {
+        let port = &mut self.ports[self.units[u].port];
+        if !port.led_cancelled {
+            port.queue.retain(|entry| !matches!(entry.cmd, 0x80 | cmd::LED_COLOUR));
+            port.led_cancelled = true;
+        }
+    }
+
+    pub(super) fn resume_led(&mut self, u: usize) {
+        self.ports[self.units[u].port].led_cancelled = false;
+    }
+
     /// Queues a request of unit `u` (`0x140349510`). Commands from `0x80` take the extension board selector from the
     /// first payload byte (`0xFF` -> `0x18`).
     pub fn send(&mut self, u: usize, command: u8, payload: &[u8]) -> Result<(), SendError> {
@@ -316,9 +331,15 @@ impl Hub {
         let led = command == 0x80 || command == cmd::LED_COLOUR;
         let owner = (!fire_and_forget).then_some(u);
         let port = &mut self.ports[unit.port];
+        if command == cmd::LED_COLOUR && port.led_cancelled && body != [0; 3] {
+            return Ok(());
+        }
         port.seq = port.seq.wrapping_add(1);
         let frame = wire::stuff(&wire::request(dst, port.seq, command, body));
         self.any_sent = true;
+        if port.queue.len() >= QUEUE_MAX {
+            return Err(SendError::QueueFull);
+        }
         if led
             && let Some(entry) = port
                 .queue
@@ -328,9 +349,6 @@ impl Hub {
         {
             entry.frame = frame;
             return Ok(());
-        }
-        if port.queue.len() >= QUEUE_MAX {
-            return Err(SendError::QueueFull);
         }
         port.queue.push_back(Queued { frame, cmd: command, unit: wire_unit, owner, sent_at: None });
         if owner.is_some() {

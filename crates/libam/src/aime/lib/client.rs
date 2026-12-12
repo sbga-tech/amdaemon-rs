@@ -292,6 +292,10 @@ impl NetworkClient {
         self.error_code
     }
 
+    pub(in crate::aime) fn ready(&self) -> bool {
+        self.ready
+    }
+
     /// `0x140257AD0`: the DB answered the last sequence.
     pub fn is_alive(&self) -> bool {
         self.alive
