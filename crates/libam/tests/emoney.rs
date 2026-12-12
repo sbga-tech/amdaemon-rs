@@ -447,6 +447,28 @@ fn authentication_and_service_use_progress_state_not_final_payloads() {
     assert!(!cabinet.port.deal_available(), "unowned SDK progress invalidates shared reader readiness");
 }
 
+#[test]
+fn the_payment_menu_remains_available_while_aime_owns_the_reader() {
+    let mut cabinet = cabinet();
+    cabinet.frames(200);
+    script_site(&cabinet.http);
+    place_store_card(&cabinet.aime_reader);
+    script_authentication(&cabinet.sdk);
+    cabinet.port.terminal_auth().unwrap();
+    cabinet.run_until(400, |cabinet| cabinet.port.can_operate(3));
+    let brand = cabinet.port.brand(0).unwrap();
+    cabinet.aime_reader.remove_card();
+    cabinet.aime_port.start_scan_offline(0).unwrap();
+    cabinet.frames(3);
+    assert!(cabinet.port.deal_available());
+    assert!(!cabinet.port.can_operate(3));
+    assert_eq!(cabinet.port.balance(brand), Err(AmError::code(AmError::BUSY)));
+    cabinet.aime_port.cancel(0).unwrap();
+    cabinet.run_until(400, |cabinet| cabinet.port.can_operate(3));
+    cabinet.port.balance(brand).unwrap();
+    assert_eq!(cabinet.aime_port.start_scan_offline(0), Err(AmError::code(AmError::BUSY)));
+}
+
 /// Nonzero cancellation replies retain retries beyond the increment cap; acceptance disarms subsequent frames.
 #[test]
 fn cancellation_retries_until_acceptance_then_waits_without_resending() {

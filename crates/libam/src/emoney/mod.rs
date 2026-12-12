@@ -57,7 +57,6 @@ pub struct EMoneyInputs {
     pub model: Option<String>,
     /// `a6`: the active network manager reports the LAN or the location LAN as available (slots 4 and 5).
     pub online: bool,
-    /// The Aime reader lease is available (the lease token byte `+16`).
     pub reader_available: bool,
     /// Shared cached reader state is ready, independently from its owner lease.
     pub reader_ready: bool,
@@ -686,7 +685,6 @@ impl EMoney {
             && !self.suspended
             && !self.hub.blocked
             && !self.backend_mismatch()
-            && self.inputs.reader_available
             && self.inputs.reader_ready
             && !self.reader_reset_pending
             && self.inputs.display_ready
@@ -714,7 +712,7 @@ impl EMoney {
 
     /// `0x1402322C0` for task 4: `deal_available`, no foreign owner, no flow, no display session.
     pub(crate) fn can_operate(&self) -> bool {
-        self.deal_available() && self.flow.is_none() && !self.inputs.display_busy
+        self.deal_available() && self.inputs.reader_available && !self.flow_busy()
     }
 
     /// `0x14027DDA0`.
@@ -973,7 +971,7 @@ impl EMoney {
                 self.serial_sent = true;
             }
         }
-        if self.flow.is_some() || !self.inputs.reader_available || !self.inputs.online || self.inputs.display_busy {
+        if self.flow.is_some() || !self.card_reader.lease().present || !self.inputs.online || self.inputs.display_busy {
             return;
         }
         self.hub.blocked = false;

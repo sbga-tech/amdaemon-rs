@@ -1323,12 +1323,7 @@ impl EMoney {
         if !self.brands.entries[entry].balance {
             return Err(AmError::code(AmError::INVALID_ARGUMENT));
         }
-        if !self.deal_available() {
-            return Err(AmError::code(AmError::FAILED));
-        }
-        if self.flow_busy() {
-            return Err(AmError::code(AmError::BUSY));
-        }
+        self.acquire_deal()?;
         self.start(Kind::Balance { entry });
         Ok(())
     }
@@ -1364,6 +1359,16 @@ impl EMoney {
         self.start_payment(gate.coin_amount, coin, brand, 0, Some(player))
     }
 
+    fn acquire_deal(&mut self) -> AmResult<()> {
+        if !self.deal_available() {
+            return Err(AmError::code(AmError::FAILED));
+        }
+        if self.flow_busy() || !self.card_reader.acquire() {
+            return Err(AmError::code(AmError::BUSY));
+        }
+        Ok(())
+    }
+
     fn start_payment(
         &mut self,
         price: u32,
@@ -1372,12 +1377,7 @@ impl EMoney {
         item_id: u64,
         player: Option<u32>,
     ) -> AmResult<()> {
-        if !self.deal_available() {
-            return Err(AmError::code(AmError::FAILED));
-        }
-        if self.flow_busy() {
-            return Err(AmError::code(AmError::BUSY));
-        }
+        self.acquire_deal()?;
         let entry = self.brands.entry_of_brand(brand);
         let sdk_brand = deal_log::sdk_brand_of_entry(entry).unwrap_or(0);
         self.saved_deal_info = false;
