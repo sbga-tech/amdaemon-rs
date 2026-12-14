@@ -151,7 +151,7 @@ beside it and its log is named after it. The arguments are `amdaemon.exe`'s.
 
 | part of the daemon | in the embedded host |
 |---|---|
-| scheduling | the game's thread: `Daemon::step` runs one tick when the daemon's frame period has passed (66 Hz, 120 Hz with `-f`), so a faster game frame does not tick the daemon faster |
+| scheduling | the game's thread: `Daemon::step` runs one tick when the daemon's frame period has passed (66 Hz, 120 Hz with `-f`), so a faster game frame does not tick the daemon faster. `Daemon::tick` runs one tick at once, for a game that paces the daemon from its own frame: a game frame as long as the daemon's period otherwise misses the tick whenever it arrives early |
 | the client's waits | where the client waits for the daemon (between the exchanges of the pump, which a synchronous request, `Client::kill`, `execute_blocking` and `run_blocking` hold, and for readiness before a kill) the daemon gets its turn on the same thread: `App::turn` sleeps on the daemon's loop clock until the frame period has passed since the last tick, runs that tick and returns, so a request the client waits for completes without the game calling `Daemon::step`. A client without a peer (`Client::connect`, or `Status::External`) yields the time slice as before |
 | machine | composed once by `machine`; the client reads its clock |
 | exchange | `amdipc` on one `backend::ipc::LoopbackPlatform`: no operating-system object exists, so no other process can connect |

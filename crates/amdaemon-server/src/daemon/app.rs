@@ -271,6 +271,16 @@ impl App {
         Step::Running
     }
 
+    pub fn tick_now(&mut self) -> Step {
+        if let Some(end) = self.end_of_loop(false) {
+            return end;
+        }
+        let now = self.clock.now();
+        self.tick();
+        self.last_tick = Some(now);
+        Step::Running
+    }
+
     pub fn turn(&mut self) -> Step {
         if let Some(end) = self.end_of_loop(false) {
             return end;
@@ -612,6 +622,21 @@ mod tests {
         assert_eq!(app.turn(), Step::Running);
         assert_eq!(count(&trace, "am.execute"), 2);
         assert_eq!(sleeps(&trace), ["clock.sleep(8)"], "15151 - 8000 = 7151 µs rounds up to 8 ms");
+    }
+
+    #[test]
+    fn tick_now_ticks_before_the_period_has_passed() {
+        let fixture = paced(1_000_000, 1_000_000, 10);
+        let trace = fixture.trace.clone();
+        let mut app = app(fixture);
+        app.start(&parser(&["-f"])).expect("starts");
+        assert_eq!(app.step(), Step::Running);
+        assert_eq!(app.step(), Step::Running);
+        assert_eq!(count(&trace, "am.execute"), 1, "the second step comes before the 8333 µs period has passed");
+        assert_eq!(app.tick_now(), Step::Running);
+        assert_eq!(count(&trace, "am.execute"), 2);
+        assert_eq!(app.step(), Step::Running);
+        assert_eq!(count(&trace, "am.execute"), 2, "the period restarts at the forced tick");
     }
 
     #[test]

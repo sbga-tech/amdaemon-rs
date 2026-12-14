@@ -210,6 +210,10 @@ impl Daemon {
     pub fn step(&mut self) -> Status {
         self.shared.borrow_mut().advance(App::step)
     }
+
+    pub fn tick(&mut self) -> Status {
+        self.shared.borrow_mut().advance(App::tick_now)
+    }
 }
 
 impl Drop for Daemon {
