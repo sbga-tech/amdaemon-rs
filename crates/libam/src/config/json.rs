@@ -86,7 +86,7 @@ impl Json {
 
 /// Syntax failures produce result 3; nonfinite strtod output escapes as a fatal overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ParseError {
+pub enum ParseError {
     Syntax,
     Overflow,
 }
@@ -99,6 +99,8 @@ impl fmt::Display for ParseError {
         })
     }
 }
+
+impl std::error::Error for ParseError {}
 
 struct Parser<'a> {
     text: &'a [u8],

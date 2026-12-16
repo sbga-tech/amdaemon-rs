@@ -51,6 +51,10 @@ pub use self::port::{
 use crate::jvs::{InputConfig, InputRelation, OutputConfig, OutputRelation};
 use crate::sequence::SequenceConfig;
 use crate::usbio::{UsbIoNodeFunctions, UsbIoProcessConfig, UsbIoUniqueFunction};
+pub use json::ParseError;
+pub use merge::{MergeError, MergeErrorKind};
+pub use mixed::{CoinInputSite, ComPortSource, DuplicatePortNames, MixedError};
+pub use reader::{ConfigError, ValidationReason};
 
 use self::allnet::{Accounting, Auth, Wifi};
 use self::basic::{Backup, Common, Video};
@@ -67,6 +71,23 @@ use self::usb_io::UsbIo;
 /// Highest valid `am::ModelType` (`0x62`, `spec/libam/platform.md`).
 const MAX_MODEL: u8 = 0x62;
 
+/// A value validation failure (`InvalidValue`, 4).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ValidationError {
+    /// An invalid section or `condition` value.
+    #[error("{0}")]
+    Config(#[from] ConfigError),
+    /// A cross-section rule violation.
+    #[error("{0}")]
+    Mixed(#[from] MixedError),
+    /// No config file matched the board.
+    #[error("There is no file which matched in current board info.")]
+    NoMatchingBoard,
+    /// The mock loader's scripted rejection.
+    #[error("scripted rejection")]
+    Rejected,
+}
+
 /// Why a load failed. The first three are the file loader's result codes 2, 3 and 4; the others end the load
 /// before such a code exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,42 +95,64 @@ pub enum LoadError {
     /// A config file could not be opened (`CannotOpen`, 2): `Cannot open "<file>".`
     CannotOpen(String),
     /// A config file is not JSON (`InvalidFormat`, 3): `Cannot parse "<file>"...`
-    InvalidFormat(String),
-    /// A `condition`, a section value or a cross-section rule is invalid (`InvalidValue`, 4); the text is the
-    /// message the original logs.
-    InvalidValue(String),
+    InvalidFormat { file: String, source: ParseError },
+    /// A condition, section value or cross-section rule is invalid (`InvalidValue`, 4).
+    InvalidValue(ValidationError),
     /// The model type is not valid (`invalid model type.`, fatal in the original).
     InvalidModel(u8),
     /// A merge exception (`Config merge error (<file>) at "<path>". <what>`), fatal in the original and never
     /// converted into a result code. The `-m` dump is not written for it.
-    Merge(String),
+    Merge { file: String, source: MergeError },
     /// A picojson number converted to a nonfinite double; fatal before key selection and dump.
-    NumberOverflow(String),
+    NumberOverflow { file: String, source: ParseError },
 }
 
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CannotOpen(file) => write!(f, "Cannot open \"{file}\"."),
-            Self::InvalidFormat(text) => write!(f, "Cannot parse {text}"),
-            Self::InvalidValue(text) | Self::Merge(text) | Self::NumberOverflow(text) => f.write_str(text),
+            Self::InvalidFormat { file, source } => write!(f, "Cannot parse \"{file}\": {source}"),
+            Self::InvalidValue(error) => error.fmt(f),
             Self::InvalidModel(model) => write!(f, "invalid model type. ({model})"),
+            Self::Merge { file, source } => f.write_str(&source.render(file)),
+            Self::NumberOverflow { file, source } => write!(f, "\"{file}\": {source}"),
         }
     }
 }
 
-impl std::error::Error for LoadError {}
+impl std::error::Error for LoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidFormat { source, .. } | Self::NumberOverflow { source, .. } => Some(source),
+            Self::InvalidValue(error) => Some(error),
+            Self::Merge { source, .. } => Some(source),
+            Self::CannotOpen(_) | Self::InvalidModel(_) => None,
+        }
+    }
+}
 
 impl LoadError {
     /// Whether the original unwinds out of the cabinet callback instead of returning code 2/3/4.
     pub fn is_fatal(&self) -> bool {
-        matches!(self, Self::InvalidModel(_) | Self::Merge(_) | Self::NumberOverflow(_))
+        matches!(self, Self::InvalidModel(_) | Self::Merge { .. } | Self::NumberOverflow { .. })
+    }
+}
+
+impl From<ValidationError> for LoadError {
+    fn from(error: ValidationError) -> Self {
+        Self::InvalidValue(error)
     }
 }
 
 impl From<reader::ConfigError> for LoadError {
     fn from(error: reader::ConfigError) -> Self {
-        Self::InvalidValue(error.0)
+        Self::InvalidValue(ValidationError::Config(error))
+    }
+}
+
+impl From<mixed::MixedError> for LoadError {
+    fn from(error: mixed::MixedError) -> Self {
+        Self::InvalidValue(ValidationError::Mixed(error))
     }
 }
 
@@ -203,7 +246,7 @@ impl Config {
         }
         cfg.credit.fill_coin_box_assign(max_player);
 
-        mixed::validate(&mut cfg, files).map_err(LoadError::InvalidValue)?;
+        mixed::validate(&mut cfg, files)?;
         Ok(cfg)
     }
 
@@ -265,9 +308,9 @@ fn merge_files(
     let mut matched = false;
     for file in paths {
         let text = files.read(&files.map(file)).map_err(|_| LoadError::CannotOpen(file.clone()))?;
-        let root = Json::parse(&text).map_err(|error| match error {
-            json::ParseError::Syntax => LoadError::InvalidFormat(format!("\"{file}\": {error}")),
-            json::ParseError::Overflow => LoadError::NumberOverflow(format!("\"{file}\": {error}")),
+        let root = Json::parse(&text).map_err(|source| match source {
+            ParseError::Syntax => LoadError::InvalidFormat { file: file.clone(), source },
+            ParseError::Overflow => LoadError::NumberOverflow { file: file.clone(), source },
         })?;
         let condition = Condition::parse(&root)?;
         if !condition.matches(board) {
@@ -275,13 +318,9 @@ fn merge_files(
         }
         matched = true;
         merge::merge_file(tree, &root, condition.jvs_node, tag_key)
-            .map_err(|error| LoadError::Merge(error.render(file)))?;
+            .map_err(|source| LoadError::Merge { file: file.clone(), source })?;
     }
-    if matched {
-        Ok(())
-    } else {
-        Err(LoadError::InvalidValue("There is no file which matched in current board info.".to_owned()))
-    }
+    if matched { Ok(()) } else { Err(LoadError::InvalidValue(ValidationError::NoMatchingBoard)) }
 }
 
 /// `-m`: the merged tree, pretty-printed. A path that cannot be written is silently skipped.

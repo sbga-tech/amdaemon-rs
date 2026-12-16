@@ -3,7 +3,10 @@
 use std::fs;
 use std::path::Path;
 
-use libam::config::{ConfigLoadRequest, ConfigLoader, FileConfigLoader, LoadError, LoadedConfig};
+use libam::config::{
+    ConfigLoadRequest, ConfigLoader, FileConfigLoader, LoadError, LoadedConfig, MergeError, MergeErrorKind, ParseError,
+    ValidationError,
+};
 use tempfile::TempDir;
 
 /// A temporary executable directory with config files.
@@ -68,15 +71,15 @@ fn load(fixture: &Fixture, files: &[String]) -> (FileConfigLoader, Option<Loaded
 }
 
 /// Loads one config text; the validation error text when it fails.
-fn load_text(text: &str) -> Result<LoadedConfig, String> {
+fn load_text(text: &str) -> Result<LoadedConfig, LoadError> {
     let fixture = Fixture::new();
     let file = fixture.write("a.json", text);
     let (loader, loaded) = load(&fixture, &[file]);
-    loaded.ok_or_else(|| loader.error().expect("a failed load has an error").to_string())
+    loaded.ok_or_else(|| loader.error().expect("a failed load has an error").clone())
 }
 
 fn error_of(text: &str) -> String {
-    load_text(text).expect_err("the configuration must be rejected")
+    load_text(text).expect_err("the configuration must be rejected").to_string()
 }
 
 #[test]
@@ -93,7 +96,8 @@ fn missing_default_file_cannot_be_opened() {
     let fixture = Fixture::new();
     let (loader, loaded) = load(&fixture, &[]);
     assert!(loaded.is_none());
-    assert_eq!(loader.error(), Some(&LoadError::CannotOpen(fixture.path("config.json"))));
+    let default_path = format!("{}config.json", fixture.exe_dir());
+    assert_eq!(loader.error(), Some(&LoadError::CannotOpen(default_path)));
 }
 
 #[test]
@@ -215,10 +219,9 @@ fn no_matching_file_is_a_value_error() {
     let file = fixture.write("a.json", r#"{"condition":{"model_type":9}}"#);
     let (loader, loaded) = load(&fixture, &[file]);
     assert!(loaded.is_none());
-    assert_eq!(
-        loader.error(),
-        Some(&LoadError::InvalidValue("There is no file which matched in current board info.".to_owned()))
-    );
+    let error = loader.error().expect("no matching file");
+    assert_eq!(error, &LoadError::InvalidValue(ValidationError::NoMatchingBoard));
+    assert_eq!(error.to_string(), "There is no file which matched in current board info.");
 }
 
 #[test]
@@ -259,7 +262,9 @@ fn unreadable_and_malformed_files_stop_the_load() {
 
     let (loader, loaded) = load(&fixture, &[broken.clone(), good]);
     assert!(loaded.is_none());
-    assert!(matches!(loader.error(), Some(LoadError::InvalidFormat(text)) if text.contains(&broken)));
+    let error = loader.error().expect("malformed file");
+    assert_eq!(error, &LoadError::InvalidFormat { file: broken.clone(), source: ParseError::Syntax });
+    assert_eq!(error.to_string(), format!("Cannot parse \"{broken}\": invalid JSON value"));
 }
 
 #[test]
@@ -270,7 +275,7 @@ fn every_file_is_parsed_even_when_it_does_not_match() {
     let good = fixture.write("good.json", "{}");
     let (loader, loaded) = load(&fixture, &[skipped, good]);
     assert!(loaded.is_none());
-    assert!(matches!(loader.error(), Some(LoadError::InvalidFormat(_))));
+    assert!(matches!(loader.error(), Some(LoadError::InvalidFormat { source: ParseError::Syntax, .. })));
 }
 
 #[test]
@@ -279,31 +284,72 @@ fn merge_errors_are_fatal_and_name_file_and_path() {
     let file = fixture.write("b.json", r#"{"network":{"enable":1}}"#);
     let (loader, loaded) = load(&fixture, std::slice::from_ref(&file));
     assert!(loaded.is_none());
+    let error = loader.error().expect("merge error");
     assert_eq!(
-        loader.error(),
-        Some(&LoadError::Merge(format!(
-            "Config merge error ({file}) at \"network.enable\". source type is not boolean."
-        )))
+        error.to_string(),
+        format!("Config merge error ({file}) at \"network.enable\". source type is not boolean.")
     );
+    assert_eq!(
+        error,
+        &LoadError::Merge {
+            file: file.clone(),
+            source: MergeError {
+                kind: MergeErrorKind::SourceNotBoolean,
+                path: vec!["network".to_owned(), "enable".to_owned()],
+            },
+        }
+    );
+    assert!(error.is_fatal());
 
     let node_count = fixture.write("n.json", r#"{"condition":{"jvs_node":2},"jvs":{"node":[{"a":1}]}}"#);
     let (loader, _) = load(&fixture, std::slice::from_ref(&node_count));
+    let error = loader.error().expect("merge error");
     assert_eq!(
-        loader.error(),
-        Some(&LoadError::Merge(format!(
-            "Config merge error ({node_count}) at \"jvs.node\". \
-             source array size is not equals to \"condition.jvs_node\" (2)."
-        )))
+        error.to_string(),
+        format!(
+            "Config merge error ({node_count}) at \"jvs.node\". source array size is not equals to \"condition.jvs_node\" (2)."
+        )
+    );
+    assert_eq!(
+        error,
+        &LoadError::Merge {
+            file: node_count.clone(),
+            source: MergeError {
+                kind: MergeErrorKind::JvsNodeSize { jvs_node: 2 },
+                path: vec!["jvs".to_owned(), "node".to_owned()],
+            },
+        }
     );
 
     let players = fixture.write("p.json", r#"{"input":{"players":[{"a":1}]}}"#);
     let (loader, _) = load(&fixture, std::slice::from_ref(&players));
+    let error = loader.error().expect("merge error");
     assert_eq!(
-        loader.error(),
-        Some(&LoadError::Merge(format!(
-            "Config merge error ({players}) at \"input.players[0]\". source type is not array."
-        )))
+        error.to_string(),
+        format!("Config merge error ({players}) at \"input.players[0]\". source type is not array.")
     );
+    assert_eq!(
+        error,
+        &LoadError::Merge {
+            file: players.clone(),
+            source: MergeError {
+                kind: MergeErrorKind::SourceNotArray,
+                path: vec!["input".to_owned(), "players".to_owned(), "0".to_owned()],
+            },
+        }
+    );
+}
+
+#[test]
+fn errors_follow_file_order() {
+    let fixture = Fixture::new();
+    let malformed = fixture.write("bad.json", "{");
+    let missing = fixture.path("missing.json");
+    let (loader, _) = load(&fixture, &[missing.clone(), malformed.clone()]);
+    assert_eq!(loader.error(), Some(&LoadError::CannotOpen(missing.clone())));
+
+    let (loader, _) = load(&fixture, &[malformed.clone(), missing]);
+    assert_eq!(loader.error(), Some(&LoadError::InvalidFormat { file: malformed, source: ParseError::Syntax }));
 }
 
 #[test]

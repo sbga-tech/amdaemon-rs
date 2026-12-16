@@ -4,7 +4,7 @@
 //! match the whole string, which is shorter to state in code than through a regular-expression crate.
 
 use super::json::Map;
-use super::reader::{Obj, Res};
+use super::reader::{Obj, Res, ValidationReason};
 
 /// One `usb_device.required[]` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,23 +28,23 @@ impl UsbDevice {
         let Some(section) = Obj::section(root, "usb_device")? else { return Ok(out) };
         let Some(list) = section.array("required")? else { return Ok(out) };
         if list.len() > 9 {
-            return Err(list.bad("too many required definitions."));
+            return Err(list.bad(ValidationReason::TooManyRequiredDefinitions));
         }
         for i in 0..list.len() {
             let entry = list.object(i)?;
             let ids = entry.require_array("id")?;
             if ids.len() == 0 {
-                return Err(ids.bad("id is empty."));
+                return Err(ids.bad(ValidationReason::IdEmpty));
             }
             if ids.len() > 32 {
-                return Err(ids.bad("too many ids."));
+                return Err(ids.bad(ValidationReason::TooManyIds));
             }
             let mut parsed = Vec::with_capacity(ids.len());
             for k in 0..ids.len() {
-                parsed.push(parse_id(ids.string(k)?).ok_or_else(|| ids.bad("invalid id format."))?);
+                parsed.push(parse_id(ids.string(k)?).ok_or_else(|| ids.bad(ValidationReason::InvalidIdFormat))?);
             }
             let count = entry.require_number_with("count", |v| {
-                if (1.0..=4_294_967_295.0).contains(&v) { Ok(v as u32) } else { Err("out of range.") }
+                if (1.0..=4_294_967_295.0).contains(&v) { Ok(v as u32) } else { Err(ValidationReason::OutOfRange) }
             })?;
             out.required.push(UsbDeviceRequirement { ids: parsed, count });
         }

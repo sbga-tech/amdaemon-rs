@@ -4,7 +4,7 @@
 use crate::sequence::{HistogramRule, PlayAccountingTiming, SequenceConfig};
 
 use super::json::{Json, Map};
-use super::reader::{Obj, Res, bad_described, c_text, utf16_len};
+use super::reader::{Obj, Res, ValidationReason, bad_described, c_text, utf16_len};
 
 /// Section `common` (`Config+0x0`, 0xA8 bytes).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -26,23 +26,27 @@ impl Common {
         let mut out = Self::default();
         let Some(section) = Obj::section(root, "common")? else { return Ok(out) };
 
-        if let Some(v) = section.number_in("max_player", 0.0, 8.0, "out of range")? {
+        if let Some(v) = section.number_in("max_player", 0.0, 8.0, ValidationReason::OutOfRange)? {
             out.max_player = v as u32;
         }
         if let Some(language) = section.string("language")? {
             if utf16_len(language) >= 15 {
-                return Err(section.bad("language", "too large length", &Json::String(language.to_owned())));
+                return Err(section.bad(
+                    "language",
+                    ValidationReason::TooLargeLength,
+                    &Json::String(language.to_owned()),
+                ));
             }
             out.language = c_text(language).to_owned();
         }
         if let Some(ids) = section.array("custom_resource_id")? {
             if ids.len() > 4 {
-                return Err(ids.bad("too many custom resource ids"));
+                return Err(ids.bad(ValidationReason::TooManyCustomResourceIds));
             }
             for i in 0..ids.len() {
                 let id = ids.string(i)?;
                 if utf16_len(id) >= 16 {
-                    return Err(ids.bad("too large length"));
+                    return Err(ids.bad(ValidationReason::TooLargeLength));
                 }
                 out.custom_resource_ids.push(c_text(id).to_owned());
             }
@@ -87,7 +91,11 @@ pub(super) fn parse_sequence(root: &Map) -> Res<SequenceConfig> {
             "begin" => PlayAccountingTiming::Begin,
             "end" => PlayAccountingTiming::End,
             other => {
-                return Err(section.bad("play_accounting_timing", "invalid value", &Json::String(other.to_owned())));
+                return Err(section.bad(
+                    "play_accounting_timing",
+                    ValidationReason::InvalidValue,
+                    &Json::String(other.to_owned()),
+                ));
             }
         };
     }
@@ -96,21 +104,21 @@ pub(super) fn parse_sequence(root: &Map) -> Res<SequenceConfig> {
     }
     if let Some(rules) = section.array("histogram_rule")? {
         if rules.len() > HISTOGRAM_LIMIT {
-            return Err(rules.bad("too many histogram rules"));
+            return Err(rules.bad(ValidationReason::TooManyHistogramRules));
         }
         for i in 0..rules.len() {
             let rule = rules.object(i)?;
             let width = rule.require_number_with("width", |v| {
-                if (1.0..=86400.0).contains(&v) { Ok(v as u32) } else { Err("out of range") }
+                if (1.0..=86400.0).contains(&v) { Ok(v as u32) } else { Err(ValidationReason::OutOfRange) }
             })?;
             let count = rule.require_number_with("count", |v| {
-                if (1.0..=31.0).contains(&v) { Ok(v as u32) } else { Err("out of range") }
+                if (1.0..=31.0).contains(&v) { Ok(v as u32) } else { Err(ValidationReason::OutOfRange) }
             })?;
             out.histogram_rules.push(HistogramRule { width, count });
         }
         let total: u32 = out.histogram_rules.iter().map(|r| r.count).sum();
         if total as usize > HISTOGRAM_LIMIT {
-            return Err(bad_described(section.path(), "total of \"histogram_rule[].count\" is too many", "object"));
+            return Err(bad_described(section.path(), ValidationReason::HistogramTotal, "object"));
         }
     }
     Ok(out)
@@ -137,7 +145,7 @@ pub struct Resolution {
 impl Resolution {
     fn parse(object: &Obj<'_>) -> Res<Self> {
         let size = |v: f64| {
-            if (0.0..=4_294_967_295.0).contains(&v) { Ok(v as u32) } else { Err("out of range") }
+            if (0.0..=4_294_967_295.0).contains(&v) { Ok(v as u32) } else { Err(ValidationReason::OutOfRange) }
         };
         let mut out = Self::default();
         if let Some(v) = object.number_with("width", size)? {
@@ -150,7 +158,7 @@ impl Resolution {
             if (0.0..=270.0).contains(&v) && matches!(v as u16, 0 | 90 | 180 | 270) {
                 Ok(v as u16)
             } else {
-                Err("invalid angle")
+                Err(ValidationReason::InvalidAngle)
             }
         })? {
             out.angle = v;
@@ -183,13 +191,15 @@ impl Video {
                 "clone" => VideoMode::Clone,
                 "single" => VideoMode::Single,
                 "dual" => VideoMode::Dual,
-                other => return Err(section.bad("mode", "invalid mode", &Json::String(other.to_owned()))),
+                other => {
+                    return Err(section.bad("mode", ValidationReason::InvalidMode, &Json::String(other.to_owned())));
+                }
             };
         }
         let mut monitor_given = false;
         if let Some(monitors) = section.array("monitor")? {
             if monitors.len() > 2 {
-                return Err(monitors.bad("too many monitors"));
+                return Err(monitors.bad(ValidationReason::TooManyMonitors));
             }
             monitor_given = true;
             out.resolutions = [Resolution::default(); 2];
@@ -200,7 +210,7 @@ impl Video {
         for (slot, key) in ["resolution", "secondary_resolution"].into_iter().enumerate() {
             if let Some(object) = section.object(key)? {
                 if monitor_given {
-                    return Err(section.bad(key, "Cannot be set with \"video.monitor\"", &Json::Object(Map::new())));
+                    return Err(section.bad(key, ValidationReason::VideoMonitorConflict, &Json::Object(Map::new())));
                 }
                 out.resolutions[slot] = Resolution::parse(&object)?;
             }

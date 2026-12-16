@@ -15,38 +15,151 @@
 
 use super::json::{Json, Map};
 
-/// A validation failure; the text is the complete `Config error at "<path>". <msg>` message.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ConfigError(pub String);
+/// A configuration validation failure with its path and rejected value.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    #[error("Config error at \"{path}\". This key is required.")]
+    Required { path: String },
+    #[error("Config error at \"{path}\". {reason} value = {value}")]
+    Value { path: String, reason: ValidationReason, value: String },
+    #[error("\"type mismatch! call is<type>() before get<type>()\" && is<object>()")]
+    TypeMismatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ValidationReason {
+    #[error("")]
+    Empty,
+    #[error("Invalid type.")]
+    InvalidType,
+    #[error("out of range.")]
+    OutOfRange,
+    #[error("Non-zero value is invalid. Because \"player\" value is zero.")]
+    PlayerZeroButton,
+    #[error("invalid region.")]
+    InvalidRegion,
+    #[error("too large length.")]
+    TooLargeLength,
+    #[error("path is absolute.")]
+    AbsolutePath,
+    #[error("invalid brand ID.")]
+    InvalidBrandId,
+    #[error("array is empty.")]
+    ArrayEmpty,
+    #[error("too many units.")]
+    TooManyUnits,
+    #[error("too many firmware paths.")]
+    TooManyFirmwarePaths,
+    #[error("too many item IDs for coin.")]
+    TooManyCoinItemIds,
+    #[error("invalid auth type.")]
+    InvalidAuthType,
+    #[error("invalid version format.")]
+    InvalidVersionFormat,
+    #[error("unmatch data size.")]
+    UnmatchDataSize,
+    #[error("too many custom resource ids.")]
+    TooManyCustomResourceIds,
+    #[error("invalid value.")]
+    InvalidValue,
+    #[error("too many histogram rules.")]
+    TooManyHistogramRules,
+    #[error("total of \"histogram_rule[].count\" is too many.")]
+    HistogramTotal,
+    #[error("invalid angle.")]
+    InvalidAngle,
+    #[error("invalid mode.")]
+    InvalidMode,
+    #[error("too many monitors.")]
+    TooManyMonitors,
+    #[error("Cannot be set with \"video.monitor\".")]
+    VideoMonitorConflict,
+    #[error("too many ports.")]
+    TooManyPorts,
+    #[error("port[{first}] and port[{second}] are the same number.")]
+    DuplicatePort { first: usize, second: usize },
+    #[error("target array is empty.")]
+    TargetArrayEmpty,
+    #[error("too many targets.")]
+    TooManyTargets,
+    #[error("target[{first}] and target[{second}] are the same type and the same id.")]
+    DuplicateTarget { first: usize, second: usize },
+    #[error("too long product name.")]
+    TooLongProductName,
+    #[error("invalid target type.")]
+    InvalidTargetType,
+    #[error("invalid target ID.")]
+    InvalidTargetId,
+    #[error("unmatch coin box assign list size.")]
+    UnmatchCoinBoxAssignSize,
+    #[error("too many coin chute multipliers.")]
+    TooManyCoinChuteMultipliers,
+    #[error("too many game costs.")]
+    TooManyGameCosts,
+    #[error("counted coin array is empty.")]
+    CountedCoinArrayEmpty,
+    #[error("too many counted coin values.")]
+    TooManyCountedCoins,
+    #[error("invalid coin value.")]
+    InvalidCoinValue,
+    #[error("too many node configs.")]
+    TooManyNodeConfigs,
+    #[error("node array is empty.")]
+    NodeArrayEmpty,
+    #[error("too many nodes.")]
+    TooManyNodes,
+    #[error("All of the functions are disabled.")]
+    AllFunctionsDisabled,
+    #[error("invalid input ID.")]
+    InvalidInputId,
+    #[error("invalid output ID.")]
+    InvalidOutputId,
+    #[error("invalid input device type.")]
+    InvalidInputDeviceType,
+    #[error("invalid output device type.")]
+    InvalidOutputDeviceType,
+    #[error("too many relation.")]
+    TooManyRelation,
+    #[error("too many players.")]
+    TooManyPlayers,
+    #[error("too many required definitions.")]
+    TooManyRequiredDefinitions,
+    #[error("id is empty.")]
+    IdEmpty,
+    #[error("too many ids.")]
+    TooManyIds,
+    #[error("invalid id format.")]
+    InvalidIdFormat,
+    #[error("node[{first}] and node[{second}] are the same id.")]
+    DuplicateNode { first: usize, second: usize },
+    #[error("too many definitions.")]
+    TooManyDefinitions,
+    #[error("\"unique_io[{earlier}].command\" is same value ({command}).")]
+    DuplicateUniqueIoCommand { earlier: usize, command: u8 },
+    #[error("too many params.")]
+    TooManyParams,
+    #[error("Both \"input\" and \"output\" are false.")]
+    BothInputOutputFalse,
+}
 
 pub(super) type Res<T = ()> = Result<T, ConfigError>;
 
-/// `Config error at "<path>". <msg>`; the message part is omitted when empty.
-pub(super) fn error(path: &str, msg: &str) -> ConfigError {
-    if msg.is_empty() {
-        ConfigError(format!("Config error at \"{path}\"."))
-    } else {
-        ConfigError(format!("Config error at \"{path}\". {msg}"))
-    }
-}
-
 /// A failed check: `<thrown>[.] value = <v>`.
-pub(super) fn bad_value(path: &str, thrown: &str, value: &Json) -> ConfigError {
+pub(super) fn bad_value(path: &str, thrown: ValidationReason, value: &Json) -> ConfigError {
     bad_described(path, thrown, &value.describe())
 }
 
 /// [`bad_value`] with the value text already rendered.
-pub(super) fn bad_described(path: &str, thrown: &str, value: &str) -> ConfigError {
-    let dot = if thrown.is_empty() || thrown.ends_with('.') { "" } else { "." };
-    error(path, &format!("{thrown}{dot} value = {value}"))
+pub(super) fn bad_described(path: &str, thrown: ValidationReason, value: &str) -> ConfigError {
+    ConfigError::Value { path: path.to_owned(), reason: thrown, value: value.to_owned() }
 }
 
 pub(super) fn invalid_type(path: &str, value: &Json) -> ConfigError {
-    error(path, &format!("Invalid type. value = {}", value.describe()))
+    bad_described(path, ValidationReason::InvalidType, &value.describe())
 }
 
 pub(super) fn required(path: &str) -> ConfigError {
-    error(path, "This key is required.")
+    ConfigError::Required { path: path.to_owned() }
 }
 
 /// `<parent>.<key>`; the first element is bare and a key that starts with a digit is rendered `[key]`.
@@ -90,7 +203,7 @@ impl<'a> Obj<'a> {
     }
 
     /// The error for a failed check of `key`.
-    pub(super) fn bad(&self, key: &str, thrown: &str, value: &Json) -> ConfigError {
+    pub(super) fn bad(&self, key: &str, thrown: ValidationReason, value: &Json) -> ConfigError {
         bad_value(&self.key_path(key), thrown, value)
     }
 
@@ -131,7 +244,7 @@ impl<'a> Obj<'a> {
     }
 
     /// A number that must satisfy `lo <= v <= hi`, else `thrown`; yields the double.
-    pub(super) fn number_in(&self, key: &str, lo: f64, hi: f64, thrown: &str) -> Res<Option<f64>> {
+    pub(super) fn number_in(&self, key: &str, lo: f64, hi: f64, thrown: ValidationReason) -> Res<Option<f64>> {
         match self.number(key)? {
             Some(v) if v < lo || v > hi => Err(self.bad(key, thrown, &Json::Number(v))),
             other => Ok(other),
@@ -142,7 +255,7 @@ impl<'a> Obj<'a> {
     pub(super) fn number_with<T>(
         &self,
         key: &str,
-        check: impl FnOnce(f64) -> Result<T, &'static str>,
+        check: impl FnOnce(f64) -> Result<T, ValidationReason>,
     ) -> Res<Option<T>> {
         match self.number(key)? {
             None => Ok(None),
@@ -181,7 +294,7 @@ impl<'a> Obj<'a> {
     pub(super) fn require_number_with<T>(
         &self,
         key: &str,
-        check: impl FnOnce(f64) -> Result<T, &'static str>,
+        check: impl FnOnce(f64) -> Result<T, ValidationReason>,
     ) -> Res<T> {
         self.number_with(key, check)?.ok_or_else(|| self.required_error(key))
     }
@@ -217,9 +330,9 @@ impl<'a> Obj<'a> {
         let button = self
             .number_with("button", |v| {
                 if !(0.0..=64.0).contains(&v) {
-                    Err("out of range")
+                    Err(ValidationReason::OutOfRange)
                 } else if player == 0 && v as u32 != 0 {
-                    Err("Non-zero value is invalid. Because \"player\" value is zero.")
+                    Err(ValidationReason::PlayerZeroButton)
                 } else {
                     Ok(v as u32)
                 }
@@ -243,12 +356,12 @@ impl<'a> Arr<'a> {
     }
 
     /// A failed array-level check, reported at the array's own path (`value = array`).
-    pub(super) fn bad(&self, thrown: &str) -> ConfigError {
+    pub(super) fn bad(&self, thrown: ValidationReason) -> ConfigError {
         bad_value(&self.path, thrown, self.value)
     }
 
     /// A failed element check whose path still ends with the element index.
-    pub(super) fn bad_at(&self, index: usize, thrown: &str) -> ConfigError {
+    pub(super) fn bad_at(&self, index: usize, thrown: ValidationReason) -> ConfigError {
         bad_value(&format!("{}[{index}]", self.path), thrown, self.value)
     }
 
@@ -298,6 +411,55 @@ pub(super) fn c_text(text: &str) -> &str {
 }
 
 /// A check for [`Obj::number_with`]: `lo <= v <= hi`, stored as the truncating cast.
-pub(super) fn range_u32(lo: f64, hi: f64) -> impl Fn(f64) -> Result<u32, &'static str> {
-    move |v| if (lo..=hi).contains(&v) { Ok(v as u32) } else { Err("out of range") }
+pub(super) fn range_u32(lo: f64, hi: f64) -> impl Fn(f64) -> Result<u32, ValidationReason> {
+    move |v| if (lo..=hi).contains(&v) { Ok(v as u32) } else { Err(ValidationReason::OutOfRange) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_variant_fields_and_display() {
+        let err = bad_described("kind", ValidationReason::Empty, "5");
+        assert_eq!(
+            err,
+            ConfigError::Value { path: "kind".to_owned(), reason: ValidationReason::Empty, value: "5".to_owned() }
+        );
+        assert_eq!(err.to_string(), "Config error at \"kind\".  value = 5");
+    }
+
+    #[test]
+    fn typed_reason_fields_and_display() {
+        let reason = ValidationReason::DuplicatePort { first: 0, second: 1 };
+        let err = ConfigError::Value { path: "can.port".to_owned(), reason: reason.clone(), value: "array".to_owned() };
+        assert_eq!(reason.to_string(), "port[0] and port[1] are the same number.");
+        assert_eq!(
+            err.to_string(),
+            "Config error at \"can.port\". port[0] and port[1] are the same number. value = array"
+        );
+    }
+
+    #[test]
+    fn invalid_type_and_required_display() {
+        let invalid = invalid_type("x", &Json::Object(Map::new()));
+        assert_eq!(
+            invalid,
+            ConfigError::Value {
+                path: "x".to_owned(),
+                reason: ValidationReason::InvalidType,
+                value: "object".to_owned(),
+            }
+        );
+        assert_eq!(invalid.to_string(), "Config error at \"x\". Invalid type. value = object");
+        let required = required("x");
+        assert_eq!(required, ConfigError::Required { path: "x".to_owned() });
+        assert_eq!(required.to_string(), "Config error at \"x\". This key is required.");
+    }
+
+    #[test]
+    fn root_type_assertion_display() {
+        let err = ConfigError::TypeMismatch;
+        assert_eq!(err.to_string(), "\"type mismatch! call is<type>() before get<type>()\" && is<object>()");
+    }
 }

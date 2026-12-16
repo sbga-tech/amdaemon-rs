@@ -5,7 +5,7 @@
 //! without `enable` is enabled; an absent section is disabled.
 
 use super::json::{Json, Map};
-use super::reader::{Obj, Res, range_u32};
+use super::reader::{Obj, Res, ValidationReason, range_u32};
 
 /// `network.location_router_directly`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -78,7 +78,11 @@ impl Network {
                 "require" => LocationRouterDirectly::Require,
                 "allow" => LocationRouterDirectly::Allow,
                 other => {
-                    return Err(section.bad("location_router_directly", "", &Json::String(other.to_owned())));
+                    return Err(section.bad(
+                        "location_router_directly",
+                        ValidationReason::Empty,
+                        &Json::String(other.to_owned()),
+                    ));
                 }
             };
         }
@@ -112,7 +116,7 @@ fn address(object: &Obj<'_>, key: &str, empty_is_zero: bool) -> Res<u32> {
     if empty_is_zero && text.is_empty() {
         return Ok(0);
     }
-    parse_ipv4(text).ok_or_else(|| object.bad(key, "", &Json::String(text.to_owned())))
+    parse_ipv4(text).ok_or_else(|| object.bad(key, ValidationReason::Empty, &Json::String(text.to_owned())))
 }
 
 /// `a.b.c.d` with one to three ASCII digits per field, each `0..=255`; no sign, space or trailing text. The

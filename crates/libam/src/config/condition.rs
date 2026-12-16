@@ -2,7 +2,7 @@
 //! file selection"). It is not a config section and is never merged.
 
 use super::json::Json;
-use super::reader::{ConfigError, Obj, Res, bad_value};
+use super::reader::{ConfigError, Obj, Res, ValidationReason, bad_value};
 
 /// The board a config is loaded for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,21 +29,20 @@ impl Condition {
     pub(super) fn parse(root: &Json) -> Res<Self> {
         let Json::Object(map) = root else {
             // The root getter asserts `is<object>()`; this is the assert text.
-            return Err(ConfigError(
-                "\"type mismatch! call is<type>() before get<type>()\" && is<object>()".to_owned(),
-            ));
+            return Err(ConfigError::TypeMismatch);
         };
         let Some(condition) = Obj::section(map, "condition")? else {
             return Ok(Self::default());
         };
         let mut out = Self::default();
-        if let Some(v) = condition
-            .number_with("model_type", |v| if (0.0..=98.0).contains(&v) { Ok(v as u16) } else { Err("out of range") })?
-        {
+        if let Some(v) = condition.number_with("model_type", |v| {
+            if (0.0..=98.0).contains(&v) { Ok(v as u16) } else { Err(ValidationReason::OutOfRange) }
+        })? {
             out.model_type = v;
         }
         if let Some(dipsw) = condition.object("dipsw")? {
-            let byte = |v: f64| if (0.0..=255.0).contains(&v) { Ok(v as u32) } else { Err("out of range") };
+            let byte =
+                |v: f64| if (0.0..=255.0).contains(&v) { Ok(v as u32) } else { Err(ValidationReason::OutOfRange) };
             out.dip_value = dipsw.require_number_with("value", byte)? as u16;
             out.dip_mask = dipsw.require_number_with("mask", byte)?;
         }
@@ -56,15 +55,15 @@ impl Condition {
                 other => {
                     return Err(bad_value(
                         &condition.key_path("region"),
-                        "invalid region",
+                        ValidationReason::InvalidRegion,
                         &Json::String(other.to_owned()),
                     ));
                 }
             };
         }
-        if let Some(v) = condition
-            .number_with("jvs_node", |v| if (0.0..=4.0).contains(&v) { Ok(v as u32) } else { Err("out of range") })?
-        {
+        if let Some(v) = condition.number_with("jvs_node", |v| {
+            if (0.0..=4.0).contains(&v) { Ok(v as u32) } else { Err(ValidationReason::OutOfRange) }
+        })? {
             out.jvs_node = v;
         }
         Ok(out)
