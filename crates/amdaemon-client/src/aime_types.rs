@@ -47,6 +47,29 @@ impl From<AimeId> for u32 {
 #[repr(transparent)]
 pub struct AccessCode(pub [u8; 10]);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessCodeParseError {
+    StartsWithSeparator,
+    EndsWithSeparator,
+    ContinuousSeparators,
+    InvalidCharacter,
+    TooManyNumbers,
+    NotEnoughDigits,
+}
+
+impl AccessCodeParseError {
+    const fn message(self) -> &'static str {
+        match self {
+            Self::StartsWithSeparator => "the access-code source starts with a separator",
+            Self::EndsWithSeparator => "the access-code source ends with a separator",
+            Self::ContinuousSeparators => "the access-code source contains continuous separators",
+            Self::InvalidCharacter => "the access-code source contains an invalid character",
+            Self::TooManyNumbers => "the access-code source contains too many numbers",
+            Self::NotEnoughDigits => "the access-code source does not contain enough digits",
+        }
+    }
+}
+
 impl AccessCode {
     /// Raw storage size.
     pub const SIZE: usize = 10;
@@ -87,13 +110,13 @@ impl AccessCode {
     }
 
     fn try_parse(src: &U16Str, separator: Option<&U16Str>) -> Result<Self, Error> {
-        Self::parse_inner(src, separator).map_err(Error::logic)
+        Self::parse_inner(src, separator).map_err(|error| Error::logic(error.message()))
     }
     /// Checks the exact native parser without raising an error or allocating diagnostic storage.
     pub fn can_make(src: &U16Str, separator: Option<&U16Str>) -> bool {
         Self::parse_inner(src, separator).is_ok()
     }
-    fn parse_inner(src: &U16Str, separator: Option<&U16Str>) -> Result<Self, &'static str> {
+    fn parse_inner(src: &U16Str, separator: Option<&U16Str>) -> Result<Self, AccessCodeParseError> {
         let source = until_nul(src).as_slice();
         let separator = separator.map(|separator| until_nul(separator).as_slice());
         let mut code = Self::default();
@@ -106,13 +129,13 @@ impl AccessCode {
                 if separator.first() == Some(&current) {
                     if source[position..].starts_with(separator) {
                         if count == 0 {
-                            return Err("the access-code source starts with a separator");
+                            return Err(AccessCodeParseError::StartsWithSeparator);
                         }
                         if count >= Self::DIGIT_COUNT {
-                            return Err("the access-code source ends with a separator");
+                            return Err(AccessCodeParseError::EndsWithSeparator);
                         }
                         if seen_separator {
-                            return Err("the access-code source contains continuous separators");
+                            return Err(AccessCodeParseError::ContinuousSeparators);
                         }
                         seen_separator = true;
                         position += separator.len();
@@ -125,17 +148,17 @@ impl AccessCode {
                 continue;
             }
             if !(b'0' as u16..=b'9' as u16).contains(&current) {
-                return Err("the access-code source contains an invalid character");
+                return Err(AccessCodeParseError::InvalidCharacter);
             }
             if count >= Self::DIGIT_COUNT {
-                return Err("the access-code source contains too many numbers");
+                return Err(AccessCodeParseError::TooManyNumbers);
             }
             code.0[count / 2] = (code.0[count / 2] << 4) | (current - b'0' as u16) as u8;
             count += 1;
             position += 1;
         }
         if count != Self::DIGIT_COUNT {
-            return Err("the access-code source does not contain enough digits");
+            return Err(AccessCodeParseError::NotEnoughDigits);
         }
         Ok(code)
     }
@@ -170,6 +193,46 @@ impl AccessCode {
 fn push_hex(result: &mut U16String, byte: u8) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     result.push_slice([HEX[(byte >> 4) as usize] as u16, HEX[(byte & 15) as usize] as u16]);
+}
+
+#[cfg(test)]
+mod access_code_parse_tests {
+    use super::*;
+
+    fn parse_failure(src: &U16Str, separator: Option<&U16Str>) -> AccessCodeParseError {
+        match AccessCode::parse_inner(src, separator) {
+            Ok(_) => panic!("expected a parse failure"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn parse_inner_reports_each_failure_message() {
+        let separator = widestring::u16str!(",");
+        let error = parse_failure(widestring::u16str!(",01234567890123456789"), Some(separator));
+        assert_eq!(error, AccessCodeParseError::StartsWithSeparator);
+        assert_eq!(error.message(), "the access-code source starts with a separator");
+
+        let error = parse_failure(widestring::u16str!("01234567890123456789,"), Some(separator));
+        assert_eq!(error, AccessCodeParseError::EndsWithSeparator);
+        assert_eq!(error.message(), "the access-code source ends with a separator");
+
+        let error = parse_failure(widestring::u16str!("1,,2"), Some(separator));
+        assert_eq!(error, AccessCodeParseError::ContinuousSeparators);
+        assert_eq!(error.message(), "the access-code source contains continuous separators");
+
+        let error = parse_failure(widestring::u16str!("x"), None);
+        assert_eq!(error, AccessCodeParseError::InvalidCharacter);
+        assert_eq!(error.message(), "the access-code source contains an invalid character");
+
+        let error = parse_failure(widestring::u16str!("012345678901234567890"), None);
+        assert_eq!(error, AccessCodeParseError::TooManyNumbers);
+        assert_eq!(error.message(), "the access-code source contains too many numbers");
+
+        let error = parse_failure(widestring::u16str!("123"), None);
+        assert_eq!(error, AccessCodeParseError::NotEnoughDigits);
+        assert_eq!(error.message(), "the access-code source does not contain enough digits");
+    }
 }
 
 /// Sixteen bytes in stored IDm/PMm order. No validity policy is imposed.

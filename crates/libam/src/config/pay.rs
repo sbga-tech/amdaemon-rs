@@ -7,9 +7,9 @@
 //! fixed `wchar_t` buffers; after full-length validation those buffers store only the prefix before NUL.
 
 use super::json::{Json, Map};
-use super::reader::{Arr, Obj, Res, bad_value, c_text, utf16_len};
+use super::reader::{Arr, Obj, Res, ValidationReason, bad_value, c_text, utf16_len};
 
-const TOO_LARGE: &str = "too large length.";
+const TOO_LARGE: ValidationReason = ValidationReason::TooLargeLength;
 
 /// `/` replaced by `\`, the original's path normaliser.
 fn backslashes(text: &str) -> String {
@@ -31,7 +31,7 @@ fn relative_path(object: &Obj<'_>, key: &str, limit: usize) -> Res<Option<String
         return Err(object.bad(key, TOO_LARGE, &Json::String(text.to_owned())));
     }
     if is_absolute(&path) {
-        return Err(object.bad(key, "path is absolute.", &Json::String(text.to_owned())));
+        return Err(object.bad(key, ValidationReason::AbsolutePath, &Json::String(text.to_owned())));
     }
     Ok(Some(c_text(&path).to_owned()))
 }
@@ -54,12 +54,12 @@ fn resource_path(object: &Obj<'_>, exe_dir: &str) -> Res<Option<String>> {
 
 /// `display_port`: `0..=256`.
 fn display_port(object: &Obj<'_>) -> Res<u32> {
-    let check = |v: f64| if (0.0..=256.0).contains(&v) { Ok(v as u32) } else { Err("out of range") };
+    let check = |v: f64| if (0.0..=256.0).contains(&v) { Ok(v as u32) } else { Err(ValidationReason::OutOfRange) };
     Ok(object.number_with("display_port", check)?.unwrap_or(0))
 }
 
 /// A string element of an array, with its own path in a failed check.
-fn element_error(list: &Arr<'_>, index: usize, thrown: &str, text: &str) -> super::reader::ConfigError {
+fn element_error(list: &Arr<'_>, index: usize, thrown: ValidationReason, text: &str) -> super::reader::ConfigError {
     bad_value(&list.element_path(index), thrown, &Json::String(text.to_owned()))
 }
 
@@ -115,18 +115,18 @@ impl Aime {
 
         let units = section.require_array("unit")?;
         if units.len() == 0 {
-            return Err(units.bad("array is empty."));
+            return Err(units.bad(ValidationReason::ArrayEmpty));
         }
         if units.len() > 4 {
-            return Err(units.bad("too many units."));
+            return Err(units.bad(ValidationReason::TooManyUnits));
         }
         for i in 0..units.len() {
             let unit = units.object(i)?;
             let port = unit.require_number_with("port", |v| {
-                if (1.0..=256.0).contains(&v) { Ok(v as u32) } else { Err("out of range") }
+                if (1.0..=256.0).contains(&v) { Ok(v as u32) } else { Err(ValidationReason::OutOfRange) }
             })?;
             let id = unit.require_number_with("id", |v| {
-                if (1.0..=6.0).contains(&v) { Ok(v as u32) } else { Err("out of range") }
+                if (1.0..=6.0).contains(&v) { Ok(v as u32) } else { Err(ValidationReason::OutOfRange) }
             })?;
             let required = unit.bool("required")?.unwrap_or(false);
             out.units.push(AimeUnit { port, id, required });
@@ -134,7 +134,7 @@ impl Aime {
 
         if let Some(paths) = section.array("firmware_path")? {
             if paths.len() > 3 {
-                return Err(paths.bad("too many firmware paths."));
+                return Err(paths.bad(ValidationReason::TooManyFirmwarePaths));
             }
             for i in 0..paths.len() {
                 let text = paths.string(i)?;
@@ -147,7 +147,7 @@ impl Aime {
         }
         out.high_baudrate = section.bool("high_baudrate")?.unwrap_or(false);
         if let Some(v) = section.number_with("polling_interval", |v| {
-            if (1.0..=2_147_483_647.0).contains(&v) { Ok(v as u32) } else { Err("out of range") }
+            if (1.0..=2_147_483_647.0).contains(&v) { Ok(v as u32) } else { Err(ValidationReason::OutOfRange) }
         })? {
             out.polling_interval = v;
         }
@@ -187,7 +187,7 @@ impl AimePay {
         out.display_port = display_port(&section)?;
         if let Some(ids) = section.array("coin_item_id")? {
             if ids.len() > 2 {
-                return Err(ids.bad("too many item IDs for coin."));
+                return Err(ids.bad(ValidationReason::TooManyCoinItemIds));
             }
             for i in 0..ids.len() {
                 let text = ids.string(i)?;
@@ -234,15 +234,15 @@ impl EMoney {
             out.resource_path = path;
         }
         out.display_port = display_port(&section)?;
-        if let Some(v) = section
-            .number_with("aime_unit", |v| if (0.0..4.0).contains(&v) { Ok(v as u8) } else { Err("out of range.") })?
-        {
+        if let Some(v) = section.number_with("aime_unit", |v| {
+            if (0.0..4.0).contains(&v) { Ok(v as u8) } else { Err(ValidationReason::OutOfRange) }
+        })? {
             out.aime_unit = v;
         }
         if let Some(log) = section.object("log")? {
-            if let Some(v) =
-                log.number_with("level", |v| if (0.0..=4.0).contains(&v) { Ok(v as u8) } else { Err("out of range.") })?
-            {
+            if let Some(v) = log.number_with("level", |v| {
+                if (0.0..=4.0).contains(&v) { Ok(v as u8) } else { Err(ValidationReason::OutOfRange) }
+            })? {
                 out.log_level = v;
             }
             if let Some(path) = relative_path(&log, "root_path", 201)? {
@@ -253,7 +253,7 @@ impl EMoney {
             for i in 0..brands.len() {
                 let text = brands.string(i)?;
                 let Some(n) = EMONEY_BRANDS.iter().position(|b| b.eq_ignore_ascii_case(text)) else {
-                    return Err(element_error(&brands, i, "invalid brand ID.", text));
+                    return Err(element_error(&brands, i, ValidationReason::InvalidBrandId, text));
                 };
                 out.ignore_brand[n] = true;
             }
@@ -293,8 +293,9 @@ impl AbaasLog {
         }
         out.use_network = section.bool("use_network")?.unwrap_or(true);
         if let Some(log) = section.object("log")?
-            && let Some(v) =
-                log.number_with("level", |v| if (0.0..=4.0).contains(&v) { Ok(v as u8) } else { Err("out of range.") })?
+            && let Some(v) = log.number_with("level", |v| {
+                if (0.0..=4.0).contains(&v) { Ok(v as u8) } else { Err(ValidationReason::OutOfRange) }
+            })?
         {
             out.log_level = v;
         }

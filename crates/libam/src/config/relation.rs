@@ -10,22 +10,22 @@ use crate::jvs::{
 };
 
 use super::json::{Json, Map};
-use super::reader::{Arr, Obj, Res, bad_described, c_text, utf16_len};
+use super::reader::{Arr, Obj, Res, ValidationReason, bad_described, c_text, utf16_len};
 
 /// Longest relation id, in UTF-16 units (the published field is `wchar_t[24]`).
 const MAX_ID_UNITS: usize = 23;
 
 /// `0 <= v < limit`, stored as the truncating cast.
-fn below(limit: f64) -> impl Fn(f64) -> Result<u32, &'static str> {
-    move |v| if (0.0..limit).contains(&v) { Ok(v as u32) } else { Err("out of range") }
+fn below(limit: f64) -> impl Fn(f64) -> Result<u32, ValidationReason> {
+    move |v| if (0.0..limit).contains(&v) { Ok(v as u32) } else { Err(ValidationReason::OutOfRange) }
 }
 
 /// `0 <= v <= limit`.
-fn at_most(limit: f64) -> impl Fn(f64) -> Result<u32, &'static str> {
-    move |v| if (0.0..=limit).contains(&v) { Ok(v as u32) } else { Err("out of range") }
+fn at_most(limit: f64) -> impl Fn(f64) -> Result<u32, ValidationReason> {
+    move |v| if (0.0..=limit).contains(&v) { Ok(v as u32) } else { Err(ValidationReason::OutOfRange) }
 }
 
-fn parse_id(relation: &Obj<'_>, invalid: &str) -> Res<String> {
+fn parse_id(relation: &Obj<'_>, invalid: ValidationReason) -> Res<String> {
     let id = relation.require_string("id")?;
     // Unlike the fixed Config fields, the native relation copier bounds the C-string prefix (wcslen).
     let stored = c_text(id);
@@ -45,7 +45,7 @@ fn player(relation: &Obj<'_>, key: &str, limit: f64) -> Res<Option<u8>> {
             } else if (0.0..limit).contains(&v) {
                 Ok(Some(v as u8))
             } else {
-                Err("out of range")
+                Err(ValidationReason::OutOfRange)
             }
         })?
         .flatten())
@@ -57,10 +57,10 @@ fn node(relation: &Obj<'_>, key: &str, limit: f64) -> Res<u8> {
 
 /// One input relation and whether it is a JVS relation (routed to the node-count profiles).
 pub(super) fn parse_input(relation: &Obj<'_>) -> Res<(InputRelation, bool)> {
-    let id = parse_id(relation, "invalid input ID")?;
+    let id = parse_id(relation, ValidationReason::InvalidInputId)?;
     let kind = relation.require_string("type")?;
     let index = |ok: &dyn Fn(f64) -> bool| -> Res<u16> {
-        relation.require_number_with("index", |v| if ok(v) { Ok(v as u16) } else { Err("out of range") })
+        relation.require_number_with("index", |v| if ok(v) { Ok(v as u16) } else { Err(ValidationReason::OutOfRange) })
     };
     let (device, jvs) = match kind {
         "pushsw" => (InputDevice::PushSwitch { index: index(&|v| (0.0..=1.0).contains(&v))? }, false),
@@ -103,7 +103,11 @@ pub(super) fn parse_input(relation: &Obj<'_>) -> Res<(InputRelation, bool)> {
             (InputDevice::UsbRotary { index: index(&|v| (0.0..4.0).contains(&v))?, node }, false)
         }
         other => {
-            return Err(relation.bad("type", "invalid input device type", &Json::String(other.to_owned())));
+            return Err(relation.bad(
+                "type",
+                ValidationReason::InvalidInputDeviceType,
+                &Json::String(other.to_owned()),
+            ));
         }
     };
     Ok((InputRelation { id, device }, jvs))
@@ -111,10 +115,12 @@ pub(super) fn parse_input(relation: &Obj<'_>) -> Res<(InputRelation, bool)> {
 
 /// One output relation and whether it is a JVS relation.
 pub(super) fn parse_output(relation: &Obj<'_>) -> Res<(OutputRelation, bool)> {
-    let id = parse_id(relation, "invalid output ID")?;
+    let id = parse_id(relation, ValidationReason::InvalidOutputId)?;
     let kind = relation.require_string("type")?;
     let optional = |key: &str, check: &dyn Fn(f64) -> bool| -> Res<u16> {
-        Ok(relation.number_with(key, |v| if check(v) { Ok(v as u16) } else { Err("out of range") })?.unwrap_or(0))
+        Ok(relation
+            .number_with(key, |v| if check(v) { Ok(v as u16) } else { Err(ValidationReason::OutOfRange) })?
+            .unwrap_or(0))
     };
     // `jvs_general` and `usb_general`: 64 bits; `count` may reach the end of the word.
     let general = |node_key: &str| -> Res<(u16, u16, u8)> {
@@ -148,7 +154,11 @@ pub(super) fn parse_output(relation: &Obj<'_>) -> Res<(OutputRelation, bool)> {
             (OutputDevice::UsbPwm { index: optional("index", &|v| (0.0..8.0).contains(&v))?, node }, false)
         }
         other => {
-            return Err(relation.bad("type", "invalid output device type", &Json::String(other.to_owned())));
+            return Err(relation.bad(
+                "type",
+                ValidationReason::InvalidOutputDeviceType,
+                &Json::String(other.to_owned()),
+            ));
         }
     };
     Ok((OutputRelation { id, device }, jvs))
@@ -187,7 +197,7 @@ impl<R: Clone> Scratch<R> {
         parse: &impl Fn(&Obj<'_>) -> Res<(R, bool)>,
     ) -> Res<Result<(), ()>> {
         let (relation, jvs) = parse(element)?;
-        let tag = if jvs { element.require_number_with(tag_key, |v| Ok::<_, &str>(v as u64))? } else { 0 };
+        let tag = if jvs { element.require_number_with(tag_key, |v| Ok::<_, ValidationReason>(v as u64))? } else { 0 };
         Ok(self.route(set, relation, jvs, tag))
     }
 }
@@ -208,12 +218,14 @@ pub(super) fn parse_map<R: Clone>(
     if let Some(system) = section.array("system")? {
         for i in 0..system.len() {
             let element = system.object(i)?;
-            scratch.parse_element(&element, 0, tag_key, &parse)?.map_err(|()| system.bad("too many relation"))?;
+            scratch
+                .parse_element(&element, 0, tag_key, &parse)?
+                .map_err(|()| system.bad(ValidationReason::TooManyRelation))?;
         }
     }
     if let Some(players) = section.array("players")? {
         if players.len() > max_player as usize {
-            return Err(players.bad("too many players."));
+            return Err(players.bad(ValidationReason::TooManyPlayers));
         }
         for p in 0..players.len() {
             let group: Arr<'_> = players.array(p)?;
@@ -221,7 +233,7 @@ pub(super) fn parse_map<R: Clone>(
                 let element = group.object(i)?;
                 scratch
                     .parse_element(&element, p + 1, tag_key, &parse)?
-                    .map_err(|()| players.bad("too many relation"))?;
+                    .map_err(|()| players.bad(ValidationReason::TooManyRelation))?;
             }
         }
     }
@@ -232,7 +244,7 @@ pub(super) fn parse_map<R: Clone>(
         let profile_sets = std::iter::once(&profile.system).chain(&profile.players);
         for (common, profile) in common_sets.zip(profile_sets) {
             if common.as_slice().len() + profile.as_slice().len() > crate::jvs::MAX_RELATIONS {
-                return Err(bad_described(section.path(), "too many relation", "object"));
+                return Err(bad_described(section.path(), ValidationReason::TooManyRelation, "object"));
             }
         }
     }

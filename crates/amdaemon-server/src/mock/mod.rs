@@ -311,7 +311,9 @@ impl ConfigLoader for FakeLoader {
             request.exe_dir,
             request.merged_dump_path
         ));
-        self.loaded.clone().ok_or_else(|| libam::config::LoadError::InvalidValue("scripted rejection".to_owned()))
+        self.loaded
+            .clone()
+            .ok_or_else(|| libam::config::LoadError::InvalidValue(libam::config::ValidationError::Rejected))
     }
 
     fn convert(&mut self, config: &LoadedConfig, _exe_dir: &str, app_config: &mut CabinetAppConfig) -> bool {

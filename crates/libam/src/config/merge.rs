@@ -6,18 +6,62 @@
 //! an error; scalars are replaced; objects merge per key in sorted order; arrays are appended or replaced
 //! depending on the section.
 
+use std::fmt;
+
 use super::json::{Json, Map};
 
-/// A merge failure: the message and the key path, root first (array indices as decimal strings).
+/// The rule that rejected a configuration merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct MergeError {
-    what: String,
-    path: Vec<String>,
+pub enum MergeErrorKind {
+    RootNotObject,
+    TypeMismatch { source: &'static str, target: &'static str },
+    TargetTypeInvalid,
+    SourceTypeInvalid,
+    TargetNotBoolean,
+    SourceNotBoolean,
+    JvsNodeSize { jvs_node: u32 },
+    GroupNotArray { label: &'static str },
+    GroupEmpty { label: &'static str },
+    GroupTooManyNodes { label: &'static str },
+    SourceNotObject,
+    SourceNotArray,
+    TargetNotArray,
+}
+
+impl fmt::Display for MergeErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RootNotObject => f.write_str("JSON root is not object."),
+            Self::TypeMismatch { source, target } => {
+                write!(f, "source type ({source}) and target type ({target}) are not the same.")
+            }
+            Self::TargetTypeInvalid => f.write_str("target type is invalid."),
+            Self::SourceTypeInvalid => f.write_str("source type is invalid."),
+            Self::TargetNotBoolean => f.write_str("target type is not boolean."),
+            Self::SourceNotBoolean => f.write_str("source type is not boolean."),
+            Self::JvsNodeSize { jvs_node } => {
+                write!(f, "source array size is not equals to \"condition.jvs_node\" ({jvs_node}).")
+            }
+            Self::GroupNotArray { label } => write!(f, "{label} type is not array."),
+            Self::GroupEmpty { label } => write!(f, "{label} array is empty."),
+            Self::GroupTooManyNodes { label } => write!(f, "{label} array has too many node configs."),
+            Self::SourceNotObject => f.write_str("source type is not object."),
+            Self::SourceNotArray => f.write_str("source type is not array."),
+            Self::TargetNotArray => f.write_str("target type is not array."),
+        }
+    }
+}
+
+/// A merge failure and its key path, root first, with array indices as decimal strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeError {
+    pub kind: MergeErrorKind,
+    pub path: Vec<String>,
 }
 
 impl MergeError {
-    fn new(what: impl Into<String>) -> Self {
-        Self { what: what.into(), path: Vec::new() }
+    fn new(kind: MergeErrorKind) -> Self {
+        Self { kind, path: Vec::new() }
     }
 
     /// Prepends `key` to the path; an empty key is skipped.
@@ -30,6 +74,16 @@ impl MergeError {
 
     /// `Config merge error (<file>) at "<path>". <what>`, or without the ` at "<path>"` part for an empty path.
     pub(super) fn render(&self, file: &str) -> String {
+        let path = self.path_text();
+        let mut text = format!("Config merge error ({file})");
+        if !path.is_empty() {
+            text.push_str(&format!(" at \"{path}\""));
+        }
+        text.push_str(&format!(". {}", self.kind));
+        text
+    }
+
+    fn path_text(&self) -> String {
         let mut path = String::new();
         for elem in &self.path {
             // A fold step: both parts non-empty -> joined with `.` (or `[..]` for a digit start); otherwise the
@@ -44,14 +98,18 @@ impl MergeError {
                 elem.clone()
             };
         }
-        let mut text = format!("Config merge error ({file})");
-        if !path.is_empty() {
-            text.push_str(&format!(" at \"{path}\""));
-        }
-        text.push_str(&format!(". {}", self.what));
-        text
+        path
     }
 }
+
+impl fmt::Display for MergeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let path = self.path_text();
+        if path.is_empty() { write!(f, "{}", self.kind) } else { write!(f, "at \"{path}\". {}", self.kind) }
+    }
+}
+
+impl std::error::Error for MergeError {}
 
 type MergeResult<T = ()> = Result<T, MergeError>;
 
@@ -115,7 +173,7 @@ struct Tagging<'a> {
 /// appended `input` / `output` device object.
 pub(super) fn merge_file(tree: &mut Map, root: &Json, jvs_node: u32, tag_key: &str) -> MergeResult {
     let Json::Object(src) = root else {
-        return Err(MergeError::new("JSON root is not object."));
+        return Err(MergeError::new(MergeErrorKind::RootNotObject));
     };
     let tagging = Tagging { jvs_node, key: tag_key };
     for (name, kind) in SECTIONS {
@@ -139,11 +197,7 @@ fn same_type(s: &Json, d: &Json) -> MergeResult {
     if s.type_name() == d.type_name() {
         Ok(())
     } else {
-        Err(MergeError::new(format!(
-            "source type ({}) and target type ({}) are not the same.",
-            s.type_name(),
-            d.type_name()
-        )))
+        Err(MergeError::new(MergeErrorKind::TypeMismatch { source: s.type_name(), target: d.type_name() }))
     }
 }
 
@@ -151,8 +205,8 @@ fn same_type(s: &Json, d: &Json) -> MergeResult {
 fn objects<'a>(s: &'a Json, d: &'a mut Json) -> MergeResult<(&'a Map, &'a mut Map)> {
     match (s, d) {
         (Json::Object(sm), Json::Object(dm)) => Ok((sm, dm)),
-        (Json::Object(_), _) => Err(MergeError::new("target type is invalid.")),
-        _ => Err(MergeError::new("source type is invalid.")),
+        (Json::Object(_), _) => Err(MergeError::new(MergeErrorKind::TargetTypeInvalid)),
+        _ => Err(MergeError::new(MergeErrorKind::SourceTypeInvalid)),
     }
 }
 
@@ -160,8 +214,8 @@ fn objects<'a>(s: &'a Json, d: &'a mut Json) -> MergeResult<(&'a Map, &'a mut Ma
 fn arrays<'a>(s: &'a Json, d: &'a mut Json) -> MergeResult<(&'a [Json], &'a mut Vec<Json>)> {
     match (s, d) {
         (Json::Array(sa), Json::Array(da)) => Ok((sa, da)),
-        (Json::Array(_), _) => Err(MergeError::new("target type is invalid.")),
-        _ => Err(MergeError::new("source type is invalid.")),
+        (Json::Array(_), _) => Err(MergeError::new(MergeErrorKind::TargetTypeInvalid)),
+        _ => Err(MergeError::new(MergeErrorKind::SourceTypeInvalid)),
     }
 }
 
@@ -265,13 +319,13 @@ fn enable_rule(src: &Map, dst: &mut Map) -> MergeResult<bool> {
     let Some(source_enable) = src.get(b"enable".as_slice()) else {
         match dst.get(b"enable".as_slice()) {
             Some(Json::Bool(_)) | None => {}
-            Some(_) => return Err(MergeError::new("target type is not boolean.").at("enable")),
+            Some(_) => return Err(MergeError::new(MergeErrorKind::TargetNotBoolean).at("enable")),
         }
         dst.insert(b"enable".to_vec(), Json::Bool(true));
         return Ok(true);
     };
     let Json::Bool(value) = source_enable else {
-        return Err(MergeError::new("source type is not boolean.").at("enable"));
+        return Err(MergeError::new(MergeErrorKind::SourceNotBoolean).at("enable"));
     };
     with_key(src, dst, b"enable", |s, d| {
         same_type(s, d)?;
@@ -306,9 +360,7 @@ fn jvs_nodes(s: &Json, d: &mut Json, jvs_node: u32) -> MergeResult {
     };
     if jvs_node != 0 {
         if source.len() != jvs_node as usize {
-            return Err(MergeError::new(format!(
-                "source array size is not equals to \"condition.jvs_node\" ({jvs_node})."
-            )));
+            return Err(MergeError::new(MergeErrorKind::JvsNodeSize { jvs_node }));
         }
         place(source);
     } else {
@@ -322,15 +374,15 @@ fn jvs_nodes(s: &Json, d: &mut Json, jvs_node: u32) -> MergeResult {
     Ok(())
 }
 
-fn check_group(group: &Json, label: &str) -> MergeResult {
+fn check_group(group: &Json, label: &'static str) -> MergeResult {
     let Json::Array(inner) = group else {
-        return Err(MergeError::new(format!("{label} type is not array.")));
+        return Err(MergeError::new(MergeErrorKind::GroupNotArray { label }));
     };
     if inner.is_empty() {
-        return Err(MergeError::new(format!("{label} array is empty.")));
+        return Err(MergeError::new(MergeErrorKind::GroupEmpty { label }));
     }
     if inner.len() > 4 {
-        return Err(MergeError::new(format!("{label} array has too many node configs.")));
+        return Err(MergeError::new(MergeErrorKind::GroupTooManyNodes { label }));
     }
     Ok(())
 }
@@ -341,7 +393,7 @@ fn append_tagged(source: &[Json], target: &mut Vec<Json>, tagging: &Tagging<'_>)
     target.extend(source.iter().cloned());
     for (i, element) in target[old..].iter_mut().enumerate() {
         let Json::Object(object) = element else {
-            return Err(MergeError::new("source type is not object.").at(&i.to_string()));
+            return Err(MergeError::new(MergeErrorKind::SourceNotObject).at(&i.to_string()));
         };
         object.insert(tagging.key.as_bytes().to_vec(), Json::Number(f64::from(tagging.jvs_node)));
     }
@@ -363,10 +415,10 @@ fn players(s: &Json, d: &mut Json, tagging: &Tagging<'_>) -> MergeResult {
 /// One player's list of `players`.
 fn player(s: &Json, d: &mut Json, tagging: &Tagging<'_>) -> MergeResult {
     let Json::Array(sa) = s else {
-        return Err(MergeError::new("source type is not array."));
+        return Err(MergeError::new(MergeErrorKind::SourceNotArray));
     };
     let Json::Array(da) = d else {
-        return Err(MergeError::new("target type is not array."));
+        return Err(MergeError::new(MergeErrorKind::TargetNotArray));
     };
     append_tagged(sa, da, tagging)
 }

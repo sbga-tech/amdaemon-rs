@@ -5,7 +5,7 @@
 //! reading of every other key.
 
 use super::json::{Json, Map};
-use super::reader::{Obj, Res};
+use super::reader::{Obj, Res, ValidationReason};
 
 /// `allnet_auth.type`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -60,7 +60,13 @@ impl Auth {
             out.auth_type = match text {
                 "1.0" => AuthType::V1,
                 "2.0" => AuthType::V2,
-                other => return Err(section.bad("type", "invalid auth type", &Json::String(other.to_owned()))),
+                other => {
+                    return Err(section.bad(
+                        "type",
+                        ValidationReason::InvalidAuthType,
+                        &Json::String(other.to_owned()),
+                    ));
+                }
             };
         }
         if let Some(lines) = section.object("support_line")? {
@@ -73,18 +79,22 @@ impl Auth {
         out.multi_auth_method = section.bool("multi_auth_method")?.unwrap_or(false);
         if let Some(text) = section.string("develop_version")? {
             if !text.is_empty() && !is_develop_version(text) {
-                return Err(section.bad("develop_version", "invalid version format.", &Json::String(text.to_owned())));
+                return Err(section.bad(
+                    "develop_version",
+                    ValidationReason::InvalidVersionFormat,
+                    &Json::String(text.to_owned()),
+                ));
             }
             out.develop_version = text.to_owned();
         }
         if let Some(key) = section.array("lite_auth_key")? {
             if key.len() != 16 {
-                return Err(key.bad("unmatch data size."));
+                return Err(key.bad(ValidationReason::UnmatchDataSize));
             }
             for i in 0..16 {
                 let v = key.number(i)?;
                 if !(0.0..=255.0).contains(&v) {
-                    return Err(key.bad("out of range."));
+                    return Err(key.bad(ValidationReason::OutOfRange));
                 }
                 out.lite_auth_key[i] = v as u8;
             }
@@ -106,7 +116,10 @@ fn is_develop_version(text: &str) -> bool {
 fn parse_log_level(section: &Obj<'_>) -> Res<u8> {
     let Some(log) = section.object("log")? else { return Ok(0) };
     Ok(log
-        .number_with("level", |v| if (0.0..=4.0).contains(&v) { Ok(v as u8) } else { Err("out of range.") })?
+        .number_with(
+            "level",
+            |v| if (0.0..=4.0).contains(&v) { Ok(v as u8) } else { Err(ValidationReason::OutOfRange) },
+        )?
         .unwrap_or(0))
 }
 
@@ -146,7 +159,7 @@ impl Accounting {
             "A" => AccountingMode::A,
             "B1" => AccountingMode::B1,
             "B2" => AccountingMode::B2,
-            other => return Err(section.bad("mode", "", &Json::String(other.to_owned()))),
+            other => return Err(section.bad("mode", ValidationReason::Empty, &Json::String(other.to_owned()))),
         };
         out.log_level = parse_log_level(&section)?;
         Ok(out)

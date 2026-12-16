@@ -1,7 +1,7 @@
 //! Section `jvs` (`Config+0x4F358`, `spec/libam/config.md` Part F §1).
 
 use super::json::Map;
-use super::reader::{Arr, Obj, Res, bad_described, range_u32};
+use super::reader::{Arr, Obj, Res, ValidationReason, bad_described, range_u32};
 
 /// `required_function.switch_input`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,15 +63,15 @@ impl Jvs {
 
         let groups = section.require_array("node")?;
         if groups.len() > 4 {
-            return Err(groups.bad("too many node configs."));
+            return Err(groups.bad(ValidationReason::TooManyNodeConfigs));
         }
         for i in 0..groups.len() {
             let group = groups.array(i)?;
             if group.len() == 0 {
-                return Err(group.bad("node array is empty."));
+                return Err(group.bad(ValidationReason::NodeArrayEmpty));
             }
             if group.len() > 4 {
-                return Err(group.bad("too many nodes."));
+                return Err(group.bad(ValidationReason::TooManyNodes));
             }
             let mut nodes = Vec::with_capacity(group.len());
             for j in 0..group.len() {
@@ -113,7 +113,7 @@ impl JvsFunctions {
 
         let out = Self { switch_input, coin_input, analog_input, rotary_input, general_driver };
         if out == Self::default() {
-            return Err(bad_described(required.path(), "All of the functions are disabled.", "object"));
+            return Err(bad_described(required.path(), ValidationReason::AllFunctionsDisabled, "object"));
         }
         Ok(out)
     }

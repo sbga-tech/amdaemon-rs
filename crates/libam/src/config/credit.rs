@@ -1,7 +1,7 @@
 //! Section `credit` (`Config+0x4FEC0`, `spec/libam/config.md` Part E §1).
 
 use super::json::Map;
-use super::reader::{Obj, Res};
+use super::reader::{Obj, Res, ValidationReason};
 
 /// "Not given" marker of `max_credit` and of the `coin_box_assign` slots.
 pub const UNSET: u32 = 0xFFFF_FFFF;
@@ -61,13 +61,13 @@ impl Default for Credit {
 }
 
 /// `-1` exactly, or a value in `lo..=hi`; the stored integer is the truncating cast.
-fn minus_one_or(v: f64, lo: f64, hi: f64) -> Result<i32, &'static str> {
+fn minus_one_or(v: f64, lo: f64, hi: f64) -> Result<i32, ValidationReason> {
     if v == -1.0 {
         Ok(-1)
     } else if (lo..=hi).contains(&v) {
         Ok(v as i32)
     } else {
-        Err("out of range")
+        Err(ValidationReason::OutOfRange)
     }
 }
 
@@ -87,12 +87,12 @@ impl Credit {
         }
         if let Some(list) = section.array("coin_box_assign")? {
             if list.len() != max_player as usize {
-                return Err(list.bad("unmatch coin box assign list size."));
+                return Err(list.bad(ValidationReason::UnmatchCoinBoxAssignSize));
             }
             for i in 0..list.len() {
                 let v = list.number(i)?;
                 if !(0.0..4.0).contains(&v) {
-                    return Err(list.bad_at(i, "out of range."));
+                    return Err(list.bad_at(i, ValidationReason::OutOfRange));
                 }
                 out.coin_box_assign[i] = v as u32;
             }
@@ -112,11 +112,11 @@ impl Credit {
         self.freeplay = config.bool("freeplay")?;
         if let Some(list) = config.array("coin_chute_multiplier")? {
             if list.len() > 2 {
-                return Err(list.bad("too many coin chute multipliers."));
+                return Err(list.bad(ValidationReason::TooManyCoinChuteMultipliers));
             }
             for i in 0..list.len() {
-                self.coin_chute_multiplier[i] =
-                    minus_one_or(list.number(i)?, 1.0, 9.0).map_err(|_| list.bad_at(i, "out of range."))?;
+                self.coin_chute_multiplier[i] = minus_one_or(list.number(i)?, 1.0, 9.0)
+                    .map_err(|_| list.bad_at(i, ValidationReason::OutOfRange))?;
             }
         }
         if let Some(v) = config.number_with("coin_to_credit", |v| minus_one_or(v, 1.0, 99.0))? {
@@ -127,11 +127,11 @@ impl Credit {
         }
         if let Some(list) = config.array("game_cost")? {
             if list.len() > 8 {
-                return Err(list.bad("too many game costs."));
+                return Err(list.bad(ValidationReason::TooManyGameCosts));
             }
             for i in 0..list.len() {
-                self.game_cost[i] =
-                    minus_one_or(list.number(i)?, 1.0, 99.0).map_err(|_| list.bad_at(i, "out of range."))?;
+                self.game_cost[i] = minus_one_or(list.number(i)?, 1.0, 99.0)
+                    .map_err(|_| list.bad_at(i, ValidationReason::OutOfRange))?;
             }
         }
         Ok(())
@@ -160,14 +160,14 @@ impl CoinSelectorAs6db {
             return Ok(out);
         }
         out.port = selector.require_number_with("port", |v| {
-            if (1.0..=256.0).contains(&v) { Ok(v as u16) } else { Err("out of range") }
+            if (1.0..=256.0).contains(&v) { Ok(v as u16) } else { Err(ValidationReason::OutOfRange) }
         })?;
         let coins = selector.require_array("counted_coin")?;
         if coins.len() == 0 {
-            return Err(coins.bad("counted coin array is empty."));
+            return Err(coins.bad(ValidationReason::CountedCoinArrayEmpty));
         }
         if coins.len() > 2 {
-            return Err(coins.bad("too many counted coin values."));
+            return Err(coins.bad(ValidationReason::TooManyCountedCoins));
         }
         for i in 0..coins.len() {
             out.counted_coin.push(match coins.number(i)? {
@@ -175,7 +175,7 @@ impl CoinSelectorAs6db {
                 10.0 => 1,
                 100.0 => 2,
                 500.0 => 3,
-                _ => return Err(coins.bad_at(i, "invalid coin value.")),
+                _ => return Err(coins.bad_at(i, ValidationReason::InvalidCoinValue)),
             });
         }
         Ok(out)

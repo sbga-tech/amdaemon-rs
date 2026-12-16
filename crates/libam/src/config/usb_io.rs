@@ -2,7 +2,7 @@
 //! Firmware text validates full UTF-16 length before its fixed-buffer C-string copy.
 
 use super::json::{Json, Map};
-use super::reader::{Arr, Obj, Res, bad_described, c_text, range_u32, utf16_len};
+use super::reader::{Arr, Obj, Res, ValidationReason, bad_described, c_text, range_u32, utf16_len};
 
 /// `required_function.switch_input`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,10 +90,10 @@ impl UsbIo {
 
         let nodes = section.require_array("node")?;
         if nodes.len() == 0 {
-            return Err(nodes.bad("node array is empty."));
+            return Err(nodes.bad(ValidationReason::NodeArrayEmpty));
         }
         if nodes.len() > 4 {
-            return Err(nodes.bad("too many nodes."));
+            return Err(nodes.bad(ValidationReason::TooManyNodes));
         }
         for i in 0..nodes.len() {
             out.nodes.push(UsbIoNode::parse(&nodes.object(i)?)?);
@@ -103,7 +103,7 @@ impl UsbIo {
                 if out.nodes[i].id == out.nodes[j].id {
                     return Err(bad_described(
                         section.path(),
-                        &format!("node[{i}] and node[{j}] are the same id."),
+                        ValidationReason::DuplicateNode { first: i, second: j },
                         "object",
                     ));
                 }
@@ -112,7 +112,11 @@ impl UsbIo {
 
         if let Some(path) = section.string("firmware_path")? {
             if utf16_len(path) >= 261 {
-                return Err(section.bad("firmware_path", "too large length.", &Json::String(path.to_owned())));
+                return Err(section.bad(
+                    "firmware_path",
+                    ValidationReason::TooLargeLength,
+                    &Json::String(path.to_owned()),
+                ));
             }
             out.firmware_path = c_text(path).replace('/', "\\");
         }
@@ -122,25 +126,21 @@ impl UsbIo {
 }
 
 /// `timeout` / `switch_sampling`: `0..=255` or exactly `-1` (unset).
-fn byte_or_unset(v: f64) -> Result<Option<u8>, &'static str> {
+fn byte_or_unset(v: f64) -> Result<Option<u8>, ValidationReason> {
     if v == -1.0 {
         Ok(None)
     } else if (0.0..=255.0).contains(&v) {
         Ok(Some(v as u8))
     } else {
-        Err("out of range.")
+        Err(ValidationReason::OutOfRange)
     }
 }
 
 impl UsbIoNode {
     fn parse(node: &Obj<'_>) -> Res<Self> {
-        let id =
-            node.require_number_with(
-                "id",
-                |v| {
-                    if (0.0..=15.0).contains(&v) { Ok(v as u8) } else { Err("out of range.") }
-                },
-            )?;
+        let id = node.require_number_with("id", |v| {
+            if (0.0..=15.0).contains(&v) { Ok(v as u8) } else { Err(ValidationReason::OutOfRange) }
+        })?;
         let timeout = node.number_with("timeout", byte_or_unset)?.flatten();
         let switch_sampling = node.number_with("switch_sampling", byte_or_unset)?.flatten();
         let auto_output_zero = node.bool("auto_output_zero")?.unwrap_or(true);
@@ -148,7 +148,7 @@ impl UsbIoNode {
         let required_function = UsbIoFunctions::parse(&node.require_object("required_function")?)?;
         let pwm_cycle = if required_function.pwm_output.is_some() {
             node.require_number_with("pwm_cycle", |v| {
-                if (0.0..=255.0).contains(&v) { Ok(v as u8) } else { Err("out of range.") }
+                if (0.0..=255.0).contains(&v) { Ok(v as u8) } else { Err(ValidationReason::OutOfRange) }
             })?
         } else {
             1
@@ -179,12 +179,14 @@ impl UsbIoFunctions {
         };
         if let Some(list) = required.array("unique_io")? {
             if list.len() > 9 {
-                return Err(list.bad("too many definitions."));
+                return Err(list.bad(ValidationReason::TooManyDefinitions));
             }
             for i in 0..list.len() {
                 let entry = UniqueIo::parse(&list, i)?;
                 if let Some(j) = out.unique_io.iter().position(|earlier| earlier.command == entry.command) {
-                    return Err(list.bad(&format!("\"unique_io[{j}].command\" is same value ({}).", entry.command)));
+                    return Err(
+                        list.bad(ValidationReason::DuplicateUniqueIoCommand { earlier: j, command: entry.command })
+                    );
                 }
                 out.unique_io.push(entry);
             }
@@ -198,7 +200,7 @@ impl UsbIoFunctions {
             && out.pwm_output.is_none()
             && out.unique_io.is_empty();
         if all_disabled {
-            return Err(bad_described(required.path(), "All of the functions are disabled.", "object"));
+            return Err(bad_described(required.path(), ValidationReason::AllFunctionsDisabled, "object"));
         }
         Ok(out)
     }
@@ -208,17 +210,17 @@ impl UniqueIo {
     fn parse(list: &Arr<'_>, index: usize) -> Res<Self> {
         let entry = list.object(index)?;
         let command = entry.require_number_with("command", |v| {
-            if (65.0..=79.0).contains(&v) { Ok(v as u8) } else { Err("out of range.") }
+            if (65.0..=79.0).contains(&v) { Ok(v as u8) } else { Err(ValidationReason::OutOfRange) }
         })?;
         let mut params = [0; 3];
         if let Some(values) = entry.array("param")? {
             if values.len() > 3 {
-                return Err(values.bad("too many params."));
+                return Err(values.bad(ValidationReason::TooManyParams));
             }
             for (i, slot) in params.iter_mut().enumerate().take(values.len()) {
                 let v = values.number(i)?;
                 if !(0.0..=255.0).contains(&v) {
-                    return Err(values.bad_at(i, "out of range."));
+                    return Err(values.bad_at(i, ValidationReason::OutOfRange));
                 }
                 *slot = v as u8;
             }
@@ -226,7 +228,7 @@ impl UniqueIo {
         let input = entry.bool("input")?.unwrap_or(false);
         let output = entry.bool("output")?.unwrap_or(false);
         if !input && !output {
-            return Err(list.bad("Both \"input\" and \"output\" are false."));
+            return Err(list.bad(ValidationReason::BothInputOutputFalse));
         }
         Ok(Self { command, params, input, output })
     }

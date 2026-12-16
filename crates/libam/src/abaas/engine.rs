@@ -452,8 +452,8 @@ impl Engine {
                 let Some(client) = &self.client else { return Progress::Fail };
                 match Search::start(&client.folder, &env.paths.map(&client.folder)) {
                     Ok(search) => search,
-                    Err(message) => {
-                        self.queue_lib(env.clock, &message);
+                    Err(error) => {
+                        self.queue_lib(env.clock, &error.to_string());
                         return Progress::Fail;
                     }
                 }

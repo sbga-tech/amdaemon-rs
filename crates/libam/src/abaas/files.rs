@@ -17,6 +17,7 @@ use backend::{Clock, Fs};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use md5::{Digest, Md5};
+use thiserror::Error;
 
 /// Most files a polling request lists.
 pub const MAX_FILES: usize = 250;
@@ -83,6 +84,16 @@ fn list_folder(host: &Path) -> std::io::Result<Vec<(String, bool)>> {
     Ok(entries)
 }
 
+#[derive(Debug, Error)]
+pub enum SearchError {
+    #[error("cannot open {root}*")]
+    Open {
+        root: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
 /// `FileSearchSuite` (6.9.9): a depth-first walk of the log folder, one directory entry per [`Search::step`].
 #[derive(Debug)]
 pub struct Search {
@@ -95,8 +106,9 @@ pub struct Search {
 
 impl Search {
     /// Opens the root. `Err` carries the lib message of the failure (`cannot open <root>\*`).
-    pub fn start(root_cabinet: &str, root_host: &Path) -> Result<Self, String> {
-        let entries = list_folder(root_host).map_err(|_| format!("cannot open {root_cabinet}*"))?;
+    pub fn start(root_cabinet: &str, root_host: &Path) -> Result<Self, SearchError> {
+        let entries =
+            list_folder(root_host).map_err(|source| SearchError::Open { root: root_cabinet.to_owned(), source })?;
         let root = Level { host: root_host.to_path_buf(), cabinet: root_cabinet.to_owned(), entries };
         let root_bytes = encoding_rs::SHIFT_JIS.encode(root_cabinet).0.len();
         Ok(Self { stack: vec![root], found: Vec::new(), done: false, root_bytes })
@@ -362,6 +374,24 @@ mod tests {
         while !search.step(&backend::fs::NativeFs, &NativeClock, &mut messages) {}
         assert!(search.into_files().is_empty());
         assert!(messages.contains(&format!("{root}{accepted} is too long.")));
+    }
+
+    #[test]
+    fn search_start_reports_missing_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let cabinet = "missing-root";
+        let error = match Search::start(cabinet, &missing) {
+            Ok(_) => panic!("missing root must fail"),
+            Err(error) => error,
+        };
+        match &error {
+            SearchError::Open { root, source } => {
+                assert_eq!(root.as_str(), cabinet);
+                assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+            }
+        }
+        assert_eq!(error.to_string(), format!("cannot open {cabinet}*"));
     }
 
     #[test]
